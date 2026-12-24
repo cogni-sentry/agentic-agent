@@ -252,6 +252,14 @@ export function homeSecurityIssues(
   return securityIssues(snapshot, options).filter(issue => !(gapInHero && issue.id === "protection-gap"));
 }
 
+// The navigation badge must point to records the Security page can actually
+// show. Progress notices such as unscanned Skills remain visible on the home
+// issue list and in the Security page coverage summary, but they are not
+// findings and must not create a badge with an empty destination.
+export function securityNavigationCount(snapshot: Snapshot): number {
+  return securityCenter(snapshot).stats.attention;
+}
+
 export function homeSecurityPosture(
   snapshot: Snapshot,
   options: { accessPending?: boolean } = {},

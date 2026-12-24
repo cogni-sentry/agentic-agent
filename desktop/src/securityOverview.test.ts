@@ -4,6 +4,7 @@ import {
   homeSecurityPosture,
   reviewSignalLabel,
   securityIssues,
+  securityNavigationCount,
   securityValue,
 } from "./securityOverview";
 import type { Asset, Snapshot } from "./types";
@@ -124,15 +125,45 @@ describe("ordinary-user security overview", () => {
   });
 
   it("does not claim pending skills are being scanned when automatic scan is disabled", () => {
-    const issue = securityIssues(snapshot({
+    const value = snapshot({
       assets: [claude(true)],
       processes: [{ name: "Claude", policy_id: "app-claude", proxy_enabled: true, running: true, observed: true }],
       domains: [{ pattern: "*.anthropic.com", proxy_enabled: true }],
       sessions: [],
       skill_scan: { auto_scan: false, total: 18, scanned: 0, pending: 18, errors: 0 },
-    })).find(item => item.id === "skill-scan-pending");
+    });
+    const issues = securityIssues(value);
+    const issue = issues.find(item => item.id === "skill-scan-pending");
     expect(issue?.summary).toContain("自动扫描当前关闭");
     expect(issue?.impact).toContain("开启自动扫描");
+    expect(issues).toHaveLength(1);
+    expect(securityNavigationCount(value)).toBe(0);
+  });
+
+  it("counts navigation findings that the Security page can display", () => {
+    const value = snapshot({
+      assets: [claude(true)],
+      processes: [{ name: "Claude", policy_id: "app-claude", proxy_enabled: true, running: true, observed: true }],
+      domains: [{ pattern: "*.anthropic.com", proxy_enabled: true }],
+      sessions: [],
+      skill_scan: {
+        auto_scan: true,
+        total: 1,
+        scanned: 1,
+        pending: 0,
+        errors: 0,
+        items: [{
+          skill_id: "skill-risk",
+          path: "~/.codex/skills/review-helper/SKILL.md",
+          status: "completed",
+          risk_level: "medium",
+          risk_score: 55,
+          summary: "这个技能能够运行本机命令，需要确认用途。",
+          updated_at: "2026-12-18T08:00:00Z",
+        }],
+      },
+    });
+    expect(securityNavigationCount(value)).toBe(1);
   });
 
   it("treats standalone local inspection as completed rather than an unchecked security incident", () => {

@@ -1167,8 +1167,8 @@ export function aiNetworkEvents(snapshot: Snapshot): AINetworkEvent[] {
         timestamp,
         state: session.state,
         outcome: "protected" as const,
-        headline: `${app} 已完成本机安全检查`,
-        detail: "Guard 已在本机完成 AI 识别和本地规则检查。当前没有连接管理平台，因此不包含平台结合上下文给出的综合判断；这不表示这次使用已经发生风险。",
+        headline: `${app} 已完成本地识别与安全检查`,
+        detail: "Guard 已在本机完成 AI 识别和本地规则检查，然后直接访问目标服务。当前管理平台不可达，平台侧综合判断暂不可用；这不表示没有进行识别，也不表示这次使用已经发生风险。",
         route,
       };
     }

@@ -10,7 +10,7 @@ import {
   runUserAssetScan,
 } from "./api";
 import { consumerProtectionState, recommendedProtection } from "./consumer";
-import { homeSecurityIssues } from "./securityOverview";
+import { securityNavigationCount } from "./securityOverview";
 import { relativeTime } from "./lib";
 import type { Asset, ReproxyResult, Snapshot } from "./types";
 import { useGuard } from "./useGuard";
@@ -415,7 +415,7 @@ export default function App() {
   };
 
   const consumerState = snapshot ? consumerProtectionState(snapshot) : null;
-  const securityIssueCount = snapshot ? homeSecurityIssues(snapshot, { accessPending: macOSAccess.pending }).length : 0;
+  const securityIssueCount = snapshot ? securityNavigationCount(snapshot) : 0;
   const currentTitle = pageTitle(area, consumerPage, advancedPage);
 
   return (

@@ -1280,11 +1280,13 @@ describe("consumer activity language", () => {
     expect(events.map(event => event.headline)).toEqual([
       "Codex的连接已经过检查",
       "ChatGPT Desktop的本机会话已纳入本地安全检查",
-      "Claude 已完成本机安全检查",
+      "Claude 已完成本地识别与安全检查",
       "Claude的连接已被停止",
     ]);
     expect(events.find(event => event.id === "local-history")?.detail).toContain("不是网络连接");
     expect(events.find(event => event.id === "local-history")?.detail).not.toContain("保护被主动停止");
+    expect(events.find(event => event.id === "fallback")?.detail).toContain("管理平台不可达");
+    expect(events.find(event => event.id === "fallback")?.detail).toContain("不表示没有进行识别");
     expect(events.find(event => event.id === "blocked")?.detail).toContain("不能据此判断内容是否已经离开本机");
   });
 

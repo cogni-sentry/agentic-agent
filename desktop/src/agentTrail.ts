@@ -72,8 +72,8 @@ function stageFor(event: AINetworkEvent): Pick<AgentTrail, "stageLabel" | "stage
   }
   if (event.route === "local_ai_fallback") {
     return {
-      stageLabel: "本机安全检查已完成",
-      stageDetail: "Guard 已在本机完成 AI 消息识别和本地规则检查；当前没有连接管理平台，因此不包含平台综合判断。这不等于已经发生风险。",
+      stageLabel: "本地识别与安全检查已完成",
+      stageDetail: "Guard 已在本机完成 AI 消息识别和本地规则检查，然后直接访问目标服务；当前管理平台不可达，平台侧综合判断暂不可用。管理平台不可达不代表没有进行识别，也不等于已经发生风险。",
     };
   }
   if (event.outcome === "protected") {

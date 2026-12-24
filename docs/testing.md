@@ -76,7 +76,7 @@ go test ./internal/telemetry ./internal/explicit ./internal/ui ./guard
 - 单元测试不得探测或重置宿主机的真实网络连接；系统级副作用通过显式适配器注入，
   只有 Guard 守护进程装配真实实现；
 - Desktop 未打开时资源样本仍持久化；
-- 缺少管理凭据时 `/livez`、`/healthz`、独立模式和本地 AI 直连可用；
+- 缺少管理凭据时 `/livez`、`/healthz`、独立模式和本地识别后直接回源可用；
 - Desktop 色谱、图表、AI/非 AI 筛选与内容展开的 Playwright 回归。
 - Guard Web 与 Desktop 使用同一嵌入资源，入口 token 可执行本地控制，路径刷新与
   浏览器前进后退保持对应页面。

@@ -54,8 +54,9 @@ describe("agent tool-call trail", () => {
   it("explains standalone local inspection without presenting it as an unchecked incident", () => {
     const [trail] = agentTrails(snapshot("local_ai_fallback"));
     expect(trail.outcome).toBe("protected");
-    expect(trail.stageLabel).toBe("本机安全检查已完成");
-    expect(trail.stageDetail).toContain("没有连接管理平台");
+    expect(trail.stageLabel).toBe("本地识别与安全检查已完成");
+    expect(trail.stageDetail).toContain("管理平台不可达");
+    expect(trail.stageDetail).toContain("不代表没有进行识别");
     expect(trail.stageDetail).toContain("不等于已经发生风险");
   });
 

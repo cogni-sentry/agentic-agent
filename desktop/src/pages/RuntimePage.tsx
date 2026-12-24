@@ -352,7 +352,7 @@ export function RuntimePage({
                 <option value="">包含仅连接证据</option>
               </select>
               <select aria-label="路由结果" value={route} onChange={event => { setRoute(event.target.value); setPage(1); }}>
-                <option value="">全部路由</option><option value="gateway">网关</option><option value="direct">直连</option><option value="local_direct">本地识别·直连</option><option value="local_ai_gateway">本地识别·平台审核</option><option value="local_ai_fallback">本地 AI 直连</option><option value="local_history">本地会话安全检查</option><option value="learned_direct">已识别直连</option><option value="learned_fallback_gateway">直连失败·回退网关</option><option value="fallback">降级直连</option><option value="blocked">阻断</option>
+                <option value="">全部路由</option><option value="gateway">网关</option><option value="direct">直连</option><option value="local_direct">本地识别·直连</option><option value="local_ai_gateway">本地识别·平台审核</option><option value="local_ai_fallback">本地识别完成·管理平台不可达</option><option value="local_history">本地会话安全检查</option><option value="learned_direct">已识别直连</option><option value="learned_fallback_gateway">直连失败·回退网关</option><option value="fallback">降级直连</option><option value="blocked">阻断</option>
               </select>
             </>
           ) : null}

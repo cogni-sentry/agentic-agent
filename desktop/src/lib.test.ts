@@ -73,7 +73,7 @@ describe("desktop view model", () => {
     expect(sessionClassLabel("non_ai")).toBe("非 AI");
     expect(sessionClassLabel("uncertain")).toBe("非 AI");
     expect(sessionRouteLabel("local_ai_gateway")).toBe("本地识别·平台审核");
-    expect(sessionRouteLabel("local_ai_fallback")).toBe("本地 AI 直连");
+    expect(sessionRouteLabel("local_ai_fallback")).toBe("本地识别完成·管理平台不可达");
     expect(sessionRouteLabel("local_history")).toBe("本地会话安全检查");
     expect(sessionModeLabel("local_history")).toBe("本地会话解析");
     expect(sessionModeLabel("certificate_bypass")).toBe("MITM 不兼容·TLS 透传");

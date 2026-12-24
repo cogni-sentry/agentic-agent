@@ -213,7 +213,7 @@ export function sessionRequest(session: Session): string {
 }
 
 export function sessionRouteLabel(route?: string): string {
-  return ({ gateway: "安全检查", direct: "直连", learned_direct: "学习直连", learned_fallback_gateway: "学习直连失败·回退网关", fallback: "临时直连", blocked: "已阻止", local_direct: "本地非 AI 直连", local_ai_gateway: "本地识别·平台审核", local_ai_fallback: "本地 AI 直连", local_history: "本地会话安全检查" } as Record<string, string>)[route || ""] || route || "未知";
+  return ({ gateway: "安全检查", direct: "直连", learned_direct: "学习直连", learned_fallback_gateway: "学习直连失败·回退网关", fallback: "临时直连", blocked: "已阻止", local_direct: "本地非 AI 直连", local_ai_gateway: "本地识别·平台审核", local_ai_fallback: "本地识别完成·管理平台不可达", local_history: "本地会话安全检查" } as Record<string, string>)[route || ""] || route || "未知";
 }
 
 export function sessionModeLabel(mode?: string): string {
