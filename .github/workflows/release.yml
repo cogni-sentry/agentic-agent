@@ -22,6 +22,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
+      signed: ${{ steps.version.outputs.signed }}
 
     steps:
       - name: Checkout
@@ -34,6 +35,7 @@ jobs:
 
       - name: Validate tag and release configuration
         env:
+          RELEASE_SIGNING_ENABLED: ${{ vars.RELEASE_SIGNING_ENABLED }}
           AGENTICGUARD_GATEWAY: ${{ vars.AGENTICGUARD_GATEWAY }}
           AGENTICGUARD_GATEWAY_SERVER_NAME: ${{ vars.AGENTICGUARD_GATEWAY_SERVER_NAME }}
           AGENTICGUARD_APP_ID: ${{ vars.AGENTICGUARD_APP_ID }}
@@ -57,30 +59,42 @@ jobs:
           node scripts/check-docs.mjs
           node scripts/check-installer-flow.mjs
 
-          missing=0
-          for name in \
-            AGENTICGUARD_GATEWAY \
-            AGENTICGUARD_GATEWAY_SERVER_NAME \
-            AGENTICGUARD_APP_ID \
-            MACOS_APP_SIGNING_IDENTITY \
-            MACOS_INSTALLER_SIGNING_IDENTITY \
-            APPLE_API_KEY_ID \
-            APPLE_API_ISSUER_ID \
-            MACOS_SIGNING_CERTIFICATE_P12 \
-            MACOS_SIGNING_CERTIFICATE_PASSWORD \
-            APPLE_API_PRIVATE_KEY_P8 \
-            WINDOWS_SIGNING_CERTIFICATE_PFX \
-            WINDOWS_SIGNING_CERTIFICATE_PASSWORD; do
-            if [[ -z "${!name:-}" ]]; then
-              echo "::error::Missing release configuration: ${name}"
-              missing=1
-            fi
-          done
-          exit "${missing}"
+          if [[ "${RELEASE_SIGNING_ENABLED:-false}" == "true" ]]; then
+            missing=0
+            for name in \
+              AGENTICGUARD_GATEWAY \
+              AGENTICGUARD_GATEWAY_SERVER_NAME \
+              AGENTICGUARD_APP_ID \
+              MACOS_APP_SIGNING_IDENTITY \
+              MACOS_INSTALLER_SIGNING_IDENTITY \
+              APPLE_API_KEY_ID \
+              APPLE_API_ISSUER_ID \
+              MACOS_SIGNING_CERTIFICATE_P12 \
+              MACOS_SIGNING_CERTIFICATE_PASSWORD \
+              APPLE_API_PRIVATE_KEY_P8 \
+              WINDOWS_SIGNING_CERTIFICATE_PFX \
+              WINDOWS_SIGNING_CERTIFICATE_PASSWORD; do
+              if [[ -z "${!name:-}" ]]; then
+                echo "::error::Missing signed release configuration: ${name}"
+                missing=1
+              fi
+            done
+            exit "${missing}"
+          fi
+
+          echo "::notice::RELEASE_SIGNING_ENABLED is not true; building an unsigned preview"
 
       - name: Export release version
         id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "${GITHUB_OUTPUT}"
+        env:
+          RELEASE_SIGNING_ENABLED: ${{ vars.RELEASE_SIGNING_ENABLED }}
+        run: |
+          echo "version=${GITHUB_REF_NAME#v}" >> "${GITHUB_OUTPUT}"
+          if [[ "${RELEASE_SIGNING_ENABLED:-false}" == "true" ]]; then
+            echo "signed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+          fi
 
   test:
     name: Test (${{ matrix.os }})
@@ -215,6 +229,7 @@ jobs:
         run: npm --prefix desktop ci
 
       - name: Import Apple signing certificate
+        if: needs.validate.outputs.signed == 'true'
         env:
           MACOS_SIGNING_CERTIFICATE_P12: ${{ secrets.MACOS_SIGNING_CERTIFICATE_P12 }}
           MACOS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
@@ -246,6 +261,7 @@ jobs:
           rm -f "${certificate_path}"
 
       - name: Configure Apple notarization
+        if: needs.validate.outputs.signed == 'true'
         env:
           APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
@@ -260,16 +276,16 @@ jobs:
             --issuer "${APPLE_API_ISSUER_ID}" \
             --keychain "${RUNNER_TEMP}/agenticguard-signing.keychain-db"
 
-      - name: Build and sign macOS installer
+      - name: Build macOS installer
         env:
           AGENTICGUARD_VERSION: ${{ needs.validate.outputs.version }}
           AGENTICGUARD_GATEWAY: ${{ vars.AGENTICGUARD_GATEWAY }}
           AGENTICGUARD_GATEWAY_SERVER_NAME: ${{ vars.AGENTICGUARD_GATEWAY_SERVER_NAME }}
           AGENTICGUARD_APP_ID: ${{ vars.AGENTICGUARD_APP_ID }}
           AGENTICGUARD_TEAM_ID: ${{ vars.AGENTICGUARD_TEAM_ID }}
-          AGENTICGUARD_APP_IDENTITY: ${{ vars.MACOS_APP_SIGNING_IDENTITY }}
-          AGENTICGUARD_INSTALLER_IDENTITY: ${{ vars.MACOS_INSTALLER_SIGNING_IDENTITY }}
-          AGENTICGUARD_NOTARY_PROFILE: agenticguard-notary
+          AGENTICGUARD_APP_IDENTITY: ${{ needs.validate.outputs.signed == 'true' && vars.MACOS_APP_SIGNING_IDENTITY || '-' }}
+          AGENTICGUARD_INSTALLER_IDENTITY: ${{ needs.validate.outputs.signed == 'true' && vars.MACOS_INSTALLER_SIGNING_IDENTITY || '' }}
+          AGENTICGUARD_NOTARY_PROFILE: ${{ needs.validate.outputs.signed == 'true' && 'agenticguard-notary' || '' }}
           AGENTICGUARD_AUTO_INSTALL_BUILD_DEPS: "false"
         run: make package-macos
 
@@ -347,6 +363,7 @@ jobs:
         run: ./scripts/prepare-windivert.ps1
 
       - name: Import Windows signing certificate
+        if: needs.validate.outputs.signed == 'true'
         shell: pwsh
         env:
           WINDOWS_SIGNING_CERTIFICATE_PFX: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PFX }}
@@ -378,7 +395,7 @@ jobs:
             Remove-Item -LiteralPath $certificatePath -Force -ErrorAction SilentlyContinue
           }
 
-      - name: Build and sign Windows installer
+      - name: Build Windows installer
         shell: bash
         env:
           AGENTICGUARD_VERSION: ${{ needs.validate.outputs.version }}
@@ -398,8 +415,14 @@ jobs:
             throw "Windows installer was not produced"
           }
           $signature = Get-AuthenticodeSignature -LiteralPath $installer.FullName
-          if ($signature.Status -ne "Valid") {
-            throw "Windows installer signature is not valid: $($signature.Status)"
+          if ($env:AGENTICGUARD_WINDOWS_SIGNING_THUMBPRINT) {
+            if ($signature.Status -ne "Valid") {
+              throw "Windows installer signature is not valid: $($signature.Status)"
+            }
+          } elseif ($signature.Status -ne "NotSigned") {
+            throw "Unsigned preview has an unexpected signature status: $($signature.Status)"
+          } else {
+            Write-Host "Windows installer is unsigned, as expected for this preview"
           }
 
       - name: Remove temporary Windows certificate
@@ -466,12 +489,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.validate.outputs.version }}
+          SIGNED: ${{ needs.validate.outputs.signed }}
         run: |
+          title="AgenticGuard ${VERSION}"
+          if [[ "${SIGNED}" != "true" ]]; then
+            title="${title} (Unsigned Preview)"
+          fi
+
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber
+            if [[ "${SIGNED}" != "true" ]]; then
+              gh release edit "${GITHUB_REF_NAME}" \
+                --title "${title}" \
+                --prerelease
+            fi
           else
-            gh release create "${GITHUB_REF_NAME}" release-assets/* \
-              --verify-tag \
-              --title "AgenticGuard ${VERSION}" \
+            release_args=(
+              "${GITHUB_REF_NAME}"
+              release-assets/*
+              --verify-tag
+              --title "${title}"
               --generate-notes
+            )
+            if [[ "${SIGNED}" != "true" ]]; then
+              release_args+=(--prerelease)
+            fi
+            gh release create "${release_args[@]}"
           fi

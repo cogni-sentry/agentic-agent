@@ -1,17 +1,24 @@
 # GitHub Release 发布
 
 仓库使用 [Release Installers](../.github/workflows/release.yml) 在推送版本 tag 时
-构建并发布三端安装包。工作流只在 macOS、Windows 和 Linux 全部构建、签名与校验成功后
+构建并发布三端安装包。工作流只在 macOS、Windows 和 Linux 全部构建与校验成功后
 创建 Release，避免发布不完整的版本。
 
-## 发布前配置
+默认构建未签名的预览版，并把 Release 标记为 `Unsigned Preview` 和 prerelease。
+未签名预览不需要证书或签名 Secrets；macOS App 使用 ad-hoc 签名，Windows 安装器
+不带 Authenticode 签名。公开分发前仍建议配置签名，避免 macOS Gatekeeper 和
+Windows SmartScreen 警告。
+
+## 可选：启用正式签名
 
 在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 配置以下内容。
+只有启用签名时才需要设置这些内容。
 
 Repository variables：
 
 | 名称 | 说明 |
 | --- | --- |
+| `RELEASE_SIGNING_ENABLED` | 设置为 `true` 时启用 macOS 签名与公证、Windows 代码签名；不设置时发布未签名预览 |
 | `AGENTICGUARD_GATEWAY` | 写入安装包的网关地址，例如 `gateway.example:8443` |
 | `AGENTICGUARD_GATEWAY_SERVER_NAME` | 网关 TLS 服务名 |
 | `AGENTICGUARD_APP_ID` | 产品应用标识，不使用脚本里的示例值 |
@@ -32,7 +39,8 @@ Repository secrets：
 | `WINDOWS_SIGNING_CERTIFICATE_PASSWORD` | 上述 `.pfx` 的密码 |
 
 证书私钥只导入当前构建任务的临时钥匙串或当前用户证书库，任务结束后删除。工作流不会
-构建未签名制品作为降级方案；缺少任何签名配置都会在构建前失败。
+在启用签名后悄悄降级为未签名制品；`RELEASE_SIGNING_ENABLED=true` 时缺少任何签名
+配置都会在构建前失败。未设置签名开关时发布会明确标记为未签名预览。
 
 生成 Base64 单行内容：
 
