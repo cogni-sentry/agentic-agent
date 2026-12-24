@@ -1,0 +1,149 @@
+name: Build terminal client
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CI: "true"
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - macos-latest
+          - windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install Desktop dependencies
+        run: npm --prefix desktop ci
+
+      - name: Run Go tests
+        run: go test ./...
+
+      - name: Run Desktop unit tests
+        run: npm --prefix desktop test
+
+      - name: Check documentation
+        run: |
+          node scripts/check-docs.mjs
+          node scripts/check-installer-flow.mjs
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-24.04
+            guard_output: bin/guard-linux
+          - platform: macos
+            os: macos-latest
+            guard_output: bin/guard-macos
+          - platform: windows
+            os: windows-latest
+            guard_output: bin/guard-windows.exe
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Desktop dependencies
+        run: npm --prefix desktop ci
+
+      - name: Build web assets
+        run: npm --prefix desktop run build
+
+      - name: Create output directory
+        run: |
+          node -e "require('node:fs').mkdirSync('bin', { recursive: true })"
+
+      - name: Build Guard
+        run: go build -trimpath -o "${{ matrix.guard_output }}" ./guard
+
+      - name: Build Desktop
+        run: npm --prefix desktop run tauri:build
+
+      - name: Upload Guard
+        uses: actions/upload-artifact@v5
+        with:
+          name: agenticguard-${{ matrix.platform }}-guard
+          if-no-files-found: error
+          retention-days: 14
+          path: ${{ matrix.guard_output }}
+
+      - name: Upload Desktop
+        uses: actions/upload-artifact@v5
+        with:
+          name: agenticguard-${{ matrix.platform }}-desktop
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            desktop/src-tauri/target/release/AgenticGuard
+            desktop/src-tauri/target/release/AgenticGuard.exe
+            desktop/src-tauri/target/release/agenticguard-desktop
+            desktop/src-tauri/target/release/agenticguard-desktop.exe

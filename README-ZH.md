@@ -1,5 +1,12 @@
 # Agentic Agent
 
+[![开源协议：Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-D22128?logo=apache&logoColor=white)](LICENSE)
+[![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Desktop：Tauri](https://img.shields.io/badge/Desktop-Tauri-24C8DB?logo=tauri&logoColor=white)](desktop/README.md)
+![macOS](https://img.shields.io/badge/macOS-supported-000000?logo=apple&logoColor=white)
+![Linux](https://img.shields.io/badge/Linux-supported-FCC624?logo=linux&logoColor=black)
+![Windows](https://img.shields.io/badge/Windows-supported-0078D4?logo=windows&logoColor=white)
+
 [English](README.md) | [简体中文](README-ZH.md)
 
 Agentic Agent 是 AgenticGuard 的终端独立仓库，包含 Guard 数据面、管理平台下发的
@@ -157,3 +164,9 @@ make docker-build-clean
 仓库本地没有 `gateway-pki`，请设置 `AGENTICGUARD_E2E_PKI_DIR`。
 
 详细说明见[终端文档](docs/README.md)。
+
+## 开源协议
+
+Agentic Agent 采用 [Apache License 2.0](LICENSE) 开源协议。你可以依据该协议使用、
+修改、分发本项目并将其用于商业用途；分发时需保留许可证以及适用的版权和署名声明。
+第三方组件仍遵循其各自的许可证。

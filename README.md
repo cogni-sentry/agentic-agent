@@ -1,5 +1,12 @@
 # Agentic Agent
 
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-D22128?logo=apache&logoColor=white)](LICENSE)
+[![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Desktop: Tauri](https://img.shields.io/badge/Desktop-Tauri-24C8DB?logo=tauri&logoColor=white)](desktop/README.md)
+![macOS](https://img.shields.io/badge/macOS-supported-000000?logo=apple&logoColor=white)
+![Linux](https://img.shields.io/badge/Linux-supported-FCC624?logo=linux&logoColor=black)
+![Windows](https://img.shields.io/badge/Windows-supported-0078D4?logo=windows&logoColor=white)
+
 [English](README.md) | [简体中文](README-ZH.md)
 
 Agentic Agent is the standalone terminal repository for AgenticGuard. It contains the
@@ -186,3 +193,10 @@ require a test PKI; if `gateway-pki` is not available locally, set
 `AGENTICGUARD_E2E_PKI_DIR`.
 
 More documentation is available under [docs/README.md](docs/README.md).
+
+## License
+
+Agentic Agent is licensed under the [Apache License, Version 2.0](LICENSE).
+You may use, modify, distribute, and commercialize the project in accordance with
+the license. Redistributions must retain the license and applicable copyright and
+attribution notices. Third-party components remain under their respective licenses.

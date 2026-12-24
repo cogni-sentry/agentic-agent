@@ -1,0 +1,477 @@
+name: Release installers
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CI: "true"
+
+jobs:
+  validate:
+    name: Validate release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Validate tag and release configuration
+        env:
+          AGENTICGUARD_GATEWAY: ${{ vars.AGENTICGUARD_GATEWAY }}
+          AGENTICGUARD_GATEWAY_SERVER_NAME: ${{ vars.AGENTICGUARD_GATEWAY_SERVER_NAME }}
+          AGENTICGUARD_APP_ID: ${{ vars.AGENTICGUARD_APP_ID }}
+          MACOS_APP_SIGNING_IDENTITY: ${{ vars.MACOS_APP_SIGNING_IDENTITY }}
+          MACOS_INSTALLER_SIGNING_IDENTITY: ${{ vars.MACOS_INSTALLER_SIGNING_IDENTITY }}
+          APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
+          MACOS_SIGNING_CERTIFICATE_P12: ${{ secrets.MACOS_SIGNING_CERTIFICATE_P12 }}
+          MACOS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
+          APPLE_API_PRIVATE_KEY_P8: ${{ secrets.APPLE_API_PRIVATE_KEY_P8 }}
+          WINDOWS_SIGNING_CERTIFICATE_PFX: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PFX }}
+          WINDOWS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PASSWORD }}
+        run: |
+          expected_tag="v$(cat packaging/macos/VERSION)"
+          if [[ "${GITHUB_REF_NAME}" != "${expected_tag}" ]]; then
+            echo "::error::Release tag ${GITHUB_REF_NAME} does not match ${expected_tag}"
+            exit 1
+          fi
+
+          npm --prefix desktop run check:version
+          node scripts/check-docs.mjs
+          node scripts/check-installer-flow.mjs
+
+          missing=0
+          for name in \
+            AGENTICGUARD_GATEWAY \
+            AGENTICGUARD_GATEWAY_SERVER_NAME \
+            AGENTICGUARD_APP_ID \
+            MACOS_APP_SIGNING_IDENTITY \
+            MACOS_INSTALLER_SIGNING_IDENTITY \
+            APPLE_API_KEY_ID \
+            APPLE_API_ISSUER_ID \
+            MACOS_SIGNING_CERTIFICATE_P12 \
+            MACOS_SIGNING_CERTIFICATE_PASSWORD \
+            APPLE_API_PRIVATE_KEY_P8 \
+            WINDOWS_SIGNING_CERTIFICATE_PFX \
+            WINDOWS_SIGNING_CERTIFICATE_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing release configuration: ${name}"
+              missing=1
+            fi
+          done
+          exit "${missing}"
+
+      - name: Export release version
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "${GITHUB_OUTPUT}"
+
+  test:
+    name: Test (${{ matrix.os }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - macos-latest
+          - windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install Desktop dependencies
+        run: npm --prefix desktop ci
+
+      - name: Run Go tests
+        run: go test ./...
+
+      - name: Run Desktop unit tests
+        run: npm --prefix desktop test
+
+  build-linux:
+    name: Build Linux installer
+    needs:
+      - validate
+      - test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Desktop dependencies
+        run: npm --prefix desktop ci
+
+      - name: Build Linux installer
+        env:
+          AGENTICGUARD_VERSION: ${{ needs.validate.outputs.version }}
+          AGENTICGUARD_GATEWAY: ${{ vars.AGENTICGUARD_GATEWAY }}
+          AGENTICGUARD_GATEWAY_SERVER_NAME: ${{ vars.AGENTICGUARD_GATEWAY_SERVER_NAME }}
+          AGENTICGUARD_APP_ID: ${{ vars.AGENTICGUARD_APP_ID }}
+          AGENTICGUARD_TEAM_ID: ${{ vars.AGENTICGUARD_TEAM_ID }}
+        run: bash scripts/package.sh --platform linux
+
+      - name: Upload Linux installer
+        uses: actions/upload-artifact@v5
+        with:
+          name: release-linux
+          if-no-files-found: error
+          retention-days: 3
+          path: |
+            dist/AgenticGuard-${{ needs.validate.outputs.version }}-linux-*.run
+            dist/AgenticGuard-${{ needs.validate.outputs.version }}-linux-*.run.sha256
+
+  build-macos:
+    name: Build macOS installer
+    needs:
+      - validate
+      - test
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Install Desktop dependencies
+        run: npm --prefix desktop ci
+
+      - name: Import Apple signing certificate
+        env:
+          MACOS_SIGNING_CERTIFICATE_P12: ${{ secrets.MACOS_SIGNING_CERTIFICATE_P12 }}
+          MACOS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain_path="${RUNNER_TEMP}/agenticguard-signing.keychain-db"
+          certificate_path="${RUNNER_TEMP}/agenticguard-signing.p12"
+          keychain_password="$(uuidgen)"
+
+          printf '%s' "${MACOS_SIGNING_CERTIFICATE_P12}" | /usr/bin/base64 -D > "${certificate_path}"
+          chmod 600 "${certificate_path}"
+          security create-keychain -p "${keychain_password}" "${keychain_path}"
+          security set-keychain-settings -lut 21600 "${keychain_path}"
+          security unlock-keychain -p "${keychain_password}" "${keychain_path}"
+          security import "${certificate_path}" \
+            -k "${keychain_path}" \
+            -P "${MACOS_SIGNING_CERTIFICATE_PASSWORD}" \
+            -A \
+            -t cert \
+            -f pkcs12
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "${keychain_password}" \
+            "${keychain_path}" >/dev/null
+          security list-keychains -d user -s \
+            "${keychain_path}" \
+            "$HOME/Library/Keychains/login.keychain-db"
+          security default-keychain -s "${keychain_path}"
+          rm -f "${certificate_path}"
+
+      - name: Configure Apple notarization
+        env:
+          APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
+          APPLE_API_PRIVATE_KEY_P8: ${{ secrets.APPLE_API_PRIVATE_KEY_P8 }}
+        run: |
+          key_path="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY_ID}.p8"
+          printf '%s' "${APPLE_API_PRIVATE_KEY_P8}" | /usr/bin/base64 -D > "${key_path}"
+          chmod 600 "${key_path}"
+          xcrun notarytool store-credentials "agenticguard-notary" \
+            --key "${key_path}" \
+            --key-id "${APPLE_API_KEY_ID}" \
+            --issuer "${APPLE_API_ISSUER_ID}" \
+            --keychain "${RUNNER_TEMP}/agenticguard-signing.keychain-db"
+
+      - name: Build and sign macOS installer
+        env:
+          AGENTICGUARD_VERSION: ${{ needs.validate.outputs.version }}
+          AGENTICGUARD_GATEWAY: ${{ vars.AGENTICGUARD_GATEWAY }}
+          AGENTICGUARD_GATEWAY_SERVER_NAME: ${{ vars.AGENTICGUARD_GATEWAY_SERVER_NAME }}
+          AGENTICGUARD_APP_ID: ${{ vars.AGENTICGUARD_APP_ID }}
+          AGENTICGUARD_TEAM_ID: ${{ vars.AGENTICGUARD_TEAM_ID }}
+          AGENTICGUARD_APP_IDENTITY: ${{ vars.MACOS_APP_SIGNING_IDENTITY }}
+          AGENTICGUARD_INSTALLER_IDENTITY: ${{ vars.MACOS_INSTALLER_SIGNING_IDENTITY }}
+          AGENTICGUARD_NOTARY_PROFILE: agenticguard-notary
+          AGENTICGUARD_AUTO_INSTALL_BUILD_DEPS: "false"
+        run: make package-macos
+
+      - name: Create macOS checksum manifest
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          (
+            cd dist
+            shasum -a 256 \
+              "AgenticGuard-${VERSION}.pkg" \
+              "AgenticGuard-Uninstaller-${VERSION}.pkg" \
+              "AgenticGuard-${VERSION}-macos.zip" \
+              > SHA256SUMS-macos.txt
+          )
+
+      - name: Remove temporary Apple credentials
+        if: always()
+        run: |
+          rm -f \
+            "${RUNNER_TEMP}/agenticguard-signing.p12" \
+            "${RUNNER_TEMP}"/AuthKey_*.p8
+          security delete-keychain \
+            "${RUNNER_TEMP}/agenticguard-signing.keychain-db" >/dev/null 2>&1 || true
+
+      - name: Upload macOS installer
+        uses: actions/upload-artifact@v5
+        with:
+          name: release-macos
+          if-no-files-found: error
+          retention-days: 3
+          path: |
+            dist/AgenticGuard-${{ needs.validate.outputs.version }}.pkg
+            dist/AgenticGuard-Uninstaller-${{ needs.validate.outputs.version }}.pkg
+            dist/AgenticGuard-${{ needs.validate.outputs.version }}-macos.zip
+            dist/SHA256SUMS-macos.txt
+
+  build-windows:
+    name: Build Windows installer
+    needs:
+      - validate
+      - test
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis --yes --no-progress
+
+      - name: Install Desktop dependencies
+        run: npm --prefix desktop ci
+
+      - name: Prepare WinDivert
+        shell: pwsh
+        run: ./scripts/prepare-windivert.ps1
+
+      - name: Import Windows signing certificate
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERTIFICATE_PFX: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PFX }}
+          WINDOWS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PASSWORD }}
+        run: |
+          $certificatePath = Join-Path $env:RUNNER_TEMP "agenticguard-signing.pfx"
+          $certificateBytes = [Convert]::FromBase64String($env:WINDOWS_SIGNING_CERTIFICATE_PFX)
+          [IO.File]::WriteAllBytes($certificatePath, $certificateBytes)
+          try {
+            $password = ConvertTo-SecureString `
+              $env:WINDOWS_SIGNING_CERTIFICATE_PASSWORD `
+              -AsPlainText -Force
+            $certificates = Import-PfxCertificate `
+              -FilePath $certificatePath `
+              -CertStoreLocation Cert:\CurrentUser\My `
+              -Password $password
+            $certificate = $certificates |
+              Where-Object {
+                $_.HasPrivateKey -and
+                $_.EnhancedKeyUsageList.ObjectId -contains "1.3.6.1.5.5.7.3.3"
+              } |
+              Select-Object -First 1
+            if (-not $certificate) {
+              throw "The PFX does not contain a code-signing certificate with a private key"
+            }
+            "AGENTICGUARD_WINDOWS_SIGNING_THUMBPRINT=$($certificate.Thumbprint)" |
+              Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } finally {
+            Remove-Item -LiteralPath $certificatePath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Build and sign Windows installer
+        shell: bash
+        env:
+          AGENTICGUARD_VERSION: ${{ needs.validate.outputs.version }}
+          AGENTICGUARD_GATEWAY: ${{ vars.AGENTICGUARD_GATEWAY }}
+          AGENTICGUARD_GATEWAY_SERVER_NAME: ${{ vars.AGENTICGUARD_GATEWAY_SERVER_NAME }}
+          AGENTICGUARD_APP_ID: ${{ vars.AGENTICGUARD_APP_ID }}
+          AGENTICGUARD_TEAM_ID: ${{ vars.AGENTICGUARD_TEAM_ID }}
+        run: bash scripts/package.sh --platform windows
+
+      - name: Verify Windows installer signature
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem `
+            -LiteralPath dist `
+            -Filter "AgenticGuard-${{ needs.validate.outputs.version }}-windows-x64-setup.exe"
+          if (-not $installer) {
+            throw "Windows installer was not produced"
+          }
+          $signature = Get-AuthenticodeSignature -LiteralPath $installer.FullName
+          if ($signature.Status -ne "Valid") {
+            throw "Windows installer signature is not valid: $($signature.Status)"
+          }
+
+      - name: Remove temporary Windows certificate
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:AGENTICGUARD_WINDOWS_SIGNING_THUMBPRINT) {
+            Get-ChildItem Cert:\CurrentUser\My |
+              Where-Object Thumbprint -EQ $env:AGENTICGUARD_WINDOWS_SIGNING_THUMBPRINT |
+              Remove-Item -Force
+          }
+          Remove-Item `
+            -LiteralPath (Join-Path $env:RUNNER_TEMP "agenticguard-signing.pfx") `
+            -Force `
+            -ErrorAction SilentlyContinue
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v5
+        with:
+          name: release-windows
+          if-no-files-found: error
+          retention-days: 3
+          path: |
+            dist/AgenticGuard-${{ needs.validate.outputs.version }}-windows-x64-setup.exe
+            dist/AgenticGuard-${{ needs.validate.outputs.version }}-windows-x64-setup.exe.sha256
+
+  release:
+    name: Publish GitHub release
+    needs:
+      - validate
+      - test
+      - build-linux
+      - build-macos
+      - build-windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v5
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Validate release asset set
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          test -s "release-assets/AgenticGuard-${VERSION}.pkg"
+          test -s "release-assets/AgenticGuard-Uninstaller-${VERSION}.pkg"
+          test -s "release-assets/AgenticGuard-${VERSION}-macos.zip"
+          test -s "release-assets/SHA256SUMS-macos.txt"
+          test -s "release-assets/AgenticGuard-${VERSION}-windows-x64-setup.exe"
+          test -s "release-assets/AgenticGuard-${VERSION}-windows-x64-setup.exe.sha256"
+          test -s "release-assets/AgenticGuard-${VERSION}-linux-x86_64.run"
+          test -s "release-assets/AgenticGuard-${VERSION}-linux-x86_64.run.sha256"
+          (cd release-assets && sha256sum -c "AgenticGuard-${VERSION}-windows-x64-setup.exe.sha256")
+          (cd release-assets && sha256sum -c "AgenticGuard-${VERSION}-linux-x86_64.run.sha256")
+
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --verify-tag \
+              --title "AgenticGuard ${VERSION}" \
+              --generate-notes
+          fi
