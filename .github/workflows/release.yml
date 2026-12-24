@@ -49,11 +49,12 @@ jobs:
           WINDOWS_SIGNING_CERTIFICATE_PFX: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PFX }}
           WINDOWS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PASSWORD }}
         run: |
-          expected_tag="v$(cat packaging/macos/VERSION)"
-          if [[ "${GITHUB_REF_NAME}" != "${expected_tag}" ]]; then
-            echo "::error::Release tag ${GITHUB_REF_NAME} does not match ${expected_tag}"
+          release_tag="${GITHUB_REF_NAME:-}"
+          if [[ ! "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag '${release_tag:-<unknown>}' must be a Semantic Version prefixed with v (for example, v0.0.1)"
             exit 1
           fi
+          echo "::notice::Publishing ${release_tag} with installer version ${release_tag#v}"
 
           npm --prefix desktop run check:version
           node scripts/check-docs.mjs

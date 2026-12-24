@@ -68,17 +68,30 @@ Guard、Desktop 和最终 NSIS 安装器；WinDivert 保留官方驱动签名，
 
 ## 发布版本
 
-1. 同步更新 Desktop 与安装包版本，并运行 `npm --prefix desktop run check:version`。
-2. 提交版本变更。
-3. 创建与版本完全一致的 tag 并推送：
+Repository tag 是 GitHub Release 与安装包版本的唯一发布来源。发布 tag 不需要与
+`packaging/macos/VERSION` 中的本地构建默认版本相同；CI 会用 tag 去掉前缀 `v`
+后的版本覆盖三端安装包版本、制品文件名和 Release 标题。
+
+仓库内的 Desktop 与默认构建版本仍应保持一致，工作流会继续运行
+`npm --prefix desktop run check:version`，但不会要求它等于本次发布 tag。
+
+1. 确保 Desktop 与默认构建元数据内部一致：
+
+   ```bash
+   npm --prefix desktop run check:version
+   ```
+
+2. 提交需要发布的代码。
+3. 创建任意合法的 Semantic Version tag 并推送。例如：
 
 ```bash
-git tag -a v0.3.32 -m "AgenticGuard v0.3.32"
-git push origin v0.3.32
+git tag -a v0.0.1 -m "AgenticGuard v0.0.1"
+git push origin v0.0.1
 ```
 
-只有 `v<安装包版本>` 形式的 tag 可以发布。例如安装包版本为 `0.3.32` 时，tag 必须
-是 `v0.3.32`；不匹配时工作流会在构建前失败。
+Release tag 必须是以 `v` 开头的 Semantic Version，例如 `v0.0.1` 或
+`v1.2.3-rc.1`。工作流会使用该 tag 生成 `AgenticGuard-0.0.1-*` 等制品；
+格式不合法时会在构建前失败。
 
 工作流会生成以下 Release assets：
 
