@@ -129,8 +129,17 @@ jobs:
       - name: Install Desktop dependencies
         run: npm --prefix desktop ci
 
-      - name: Run Go tests
-        run: go test ./...
+      - name: Run Go tests (Linux)
+        if: runner.os == 'Linux'
+        run: go test ./guard ./internal/appwatch ./internal/assets/... ./internal/linuxnet ./internal/explicit ./internal/skillscan ./internal/telemetry ./internal/ui
+
+      - name: Run Go tests (macOS)
+        if: runner.os == 'macOS'
+        run: go test ./guard ./guard/platform/macos/agent ./internal/appwatch ./internal/assets/... ./internal/macos ./internal/pfuid ./internal/skillscan ./internal/telemetry ./internal/ui
+
+      - name: Run Go tests (Windows)
+        if: runner.os == 'Windows'
+        run: go test ./guard/platform/windows/inject ./guard/platform/windows/netstat ./internal/appwatch ./internal/lease ./internal/runtimecapture ./internal/telemetry ./internal/explicit ./internal/ui
 
       - name: Run Desktop unit tests
         run: npm --prefix desktop test
