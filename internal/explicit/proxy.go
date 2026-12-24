@@ -109,7 +109,14 @@ type Config struct {
 	// path uses OriginRelayEgressProxy for this host. False restores the
 	// proxy-free path for system proxy bypasses and when the system proxy is
 	// disabled; Guard still intercepts and classifies the connection.
-	LocalProxyRoute            func(string, string) bool
+	LocalProxyRoute func(string, string) bool
+	// LocalProxyFallbackAllowed reports whether a proxy-free route may still
+	// fall back to OriginRelayEgressProxy after a direct failure. A bypassed
+	// target may use an enabled proxy as a failover, but a disabled proxy must
+	// never be revived from stale startup configuration. A nil callback
+	// preserves the historical failover behavior for embedded callers and
+	// tests that provide only LocalProxyRoute.
+	LocalProxyFallbackAllowed  func() bool
 	OriginRelayEgressLocalAddr string
 	// OriginRelayEgressLocalAddrFunc takes precedence over the static address
 	// so long-running terminals follow DHCP/VPN interface changes.

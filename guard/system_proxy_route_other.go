@@ -4,6 +4,10 @@ package main
 
 import "context"
 
-func platformLocalProxyRouteMatcher(context.Context, string, string) func(string, string) bool {
-	return nil
+func platformLocalProxyRouteMatcher(
+	context.Context,
+	string,
+	string,
+) (func(string, string) bool, func() bool) {
+	return nil, nil
 }

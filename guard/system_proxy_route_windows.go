@@ -169,13 +169,13 @@ func platformLocalProxyRouteMatcher(
 	ctx context.Context,
 	originRelayEgressProxy string,
 	guardStateFile string,
-) func(string, string) bool {
+) (func(string, string) bool, func() bool) {
 	configuredEndpoint, ok := selectRuntimeLocalProxy(
 		[]string{originRelayEgressProxy},
 		"",
 	)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	detect := func() (windowsLocalProxyRouteState, bool) {
 		settings, found, err := detectWindowsSystemProxySettings()
@@ -216,13 +216,19 @@ func platformLocalProxyRouteMatcher(
 			}
 		}
 	}()
-	return func(host, destination string) bool {
+	useProxy := func(host, destination string) bool {
 		mu.RLock()
 		current := state
 		mu.RUnlock()
 		return current.proxyEnabled &&
 			!windowsProxyBypassMatchesHost(host, destination, current.bypassDomains)
 	}
+	fallbackAllowed := func() bool {
+		mu.RLock()
+		defer mu.RUnlock()
+		return state.proxyEnabled
+	}
+	return useProxy, fallbackAllowed
 }
 
 func readWindowsSystemProxyRestoreState(path string) (*windowsSystemProxyRestoreState, error) {

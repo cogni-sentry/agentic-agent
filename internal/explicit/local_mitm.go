@@ -2220,7 +2220,9 @@ func (p *Proxy) roundTripLocalOriginWithDestination(
 		// while an active system proxy keeps the configured proxy transport.
 		// This decision does not bypass Guard capture or policy evaluation.
 		failureKey := bypassHost + "\x00" + destination
-		if p.directOriginBypassRecentlyFailed(failureKey) && p.directHTTPTransport != nil {
+		if p.directOriginBypassRecentlyFailed(failureKey) &&
+			p.directHTTPTransport != nil &&
+			p.localOriginProxyFallbackAllowed() {
 			return p.directHTTPTransport.RoundTrip(forward)
 		}
 		var directBody *localMITMRequestBodyCounter
@@ -2264,6 +2266,7 @@ func (p *Proxy) roundTripLocalOriginWithDestination(
 			cancelDirect()
 		}
 		if p.directHTTPTransport == nil ||
+			!p.localOriginProxyFallbackAllowed() ||
 			request.Context().Err() != nil ||
 			!localOriginCanFallbackAfterDirectFailure(request, directErr, directBody) {
 			return nil, directErr
@@ -2480,6 +2483,12 @@ func (p *Proxy) directOriginBypassRecentlyFailed(key string) bool {
 		return false
 	}
 	return true
+}
+
+func (p *Proxy) localOriginProxyFallbackAllowed() bool {
+	return p == nil ||
+		p.config.LocalProxyFallbackAllowed == nil ||
+		p.config.LocalProxyFallbackAllowed()
 }
 
 func localOriginCanFallbackAfterDirectFailure(

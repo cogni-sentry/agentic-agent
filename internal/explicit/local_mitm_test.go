@@ -1915,6 +1915,56 @@ func TestLocalOriginBypassFallsBackToConfiguredProxyWhenDestinationFails(t *test
 	}
 }
 
+func TestLocalOriginBypassDoesNotFallbackToDisabledProxy(t *testing.T) {
+	var proxyCalls atomic.Int32
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(
+		writer http.ResponseWriter,
+		_ *http.Request,
+	) {
+		proxyCalls.Add(1)
+		writer.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(writer, "stale-proxy")
+	}))
+	defer proxyServer.Close()
+	proxyURL, _ := url.Parse(proxyServer.URL)
+	proxy := &Proxy{
+		config: Config{
+			LocalProxyRoute:           func(string, string) bool { return false },
+			LocalProxyFallbackAllowed: func() bool { return false },
+		},
+		directHTTPTransport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		directOriginFallback: &http.Transport{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return nil, &net.OpError{
+					Op:  "dial",
+					Net: "tcp",
+					Err: errors.New("direct route unavailable"),
+				}
+			},
+		},
+	}
+	request, err := http.NewRequest(http.MethodGet, "http://internal.example/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := proxy.roundTripLocalOriginWithDestination(
+		request,
+		"http",
+		"internal.example:80",
+		"internal.example:80",
+		nil,
+	)
+	if err == nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
+		t.Fatal("direct failure unexpectedly succeeded through a disabled proxy")
+	}
+	if calls := proxyCalls.Load(); calls != 0 {
+		t.Fatalf("disabled proxy calls=%d, want 0", calls)
+	}
+}
+
 func TestLocalOriginBypassBoundsSlowDirectSafeRequestsAndCachesFallback(t *testing.T) {
 	origin := httptest.NewServer(http.HandlerFunc(func(
 		_ http.ResponseWriter,

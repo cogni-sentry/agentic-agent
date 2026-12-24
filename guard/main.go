@@ -558,13 +558,18 @@ func runDaemon(arguments []string) error {
 		filepath.Join(filepath.Dir(*stateFile), "certificate-bypass-state.json"),
 		certificateBypassFingerprint,
 	)
-	localProxyRoute := platformLocalProxyRouteMatcher(ctx, *originRelayEgressProxy, *stateFile)
+	localProxyRoute, localProxyFallbackAllowed := platformLocalProxyRouteMatcher(
+		ctx,
+		*originRelayEgressProxy,
+		*stateFile,
+	)
 	if *disableLocalProxyDiscovery && strings.TrimSpace(*originRelayEgressProxy) != "" {
 		// With discovery disabled, the explicitly supplied local proxy is the
 		// original network path by definition. This is used by isolated tests
 		// and embedded deployments that must not probe the workstation's
 		// unrelated system proxy settings.
 		localProxyRoute = func(string, string) bool { return true }
+		localProxyFallbackAllowed = func() bool { return true }
 	}
 	proxy, err := explicit.NewProxy(explicit.Config{
 		GatewayAddress:                  *gatewayAddress,
@@ -599,6 +604,7 @@ func runDaemon(arguments []string) error {
 		OriginRelayDomains:              originRelayDomains,
 		OriginRelayEgressProxy:          *originRelayEgressProxy,
 		LocalProxyRoute:                 localProxyRoute,
+		LocalProxyFallbackAllowed:       localProxyFallbackAllowed,
 		OriginRelayEgressLocalAddrFunc:  originRelayEgressLocalAddr,
 		GuardDirectSourcePortMin:        protocol.GuardDirectSourcePortMin,
 		GuardDirectSourcePortMax:        protocol.GuardDirectSourcePortMax,

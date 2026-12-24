@@ -35,10 +35,10 @@ func platformLocalProxyRouteMatcher(
 	ctx context.Context,
 	originRelayEgressProxy string,
 	_ string,
-) func(string, string) bool {
+) (func(string, string) bool, func() bool) {
 	configuredEndpoint := localHTTPProxyEndpoint(originRelayEgressProxy, "")
 	if configuredEndpoint == "" {
-		return nil
+		return nil, nil
 	}
 	var mu sync.RWMutex
 	state, ok := detectDarwinLocalProxyRouteState(ctx, configuredEndpoint)
@@ -66,13 +66,19 @@ func platformLocalProxyRouteMatcher(
 			}
 		}
 	}()
-	return func(host, _ string) bool {
+	useProxy := func(host, _ string) bool {
 		mu.RLock()
 		current := state
 		mu.RUnlock()
 		return current.proxyEnabled &&
 			!darwinProxyBypassMatchesHost(host, current.bypassDomains)
 	}
+	fallbackAllowed := func() bool {
+		mu.RLock()
+		defer mu.RUnlock()
+		return state.proxyEnabled
+	}
+	return useProxy, fallbackAllowed
 }
 
 func detectDarwinLocalProxyRouteState(
