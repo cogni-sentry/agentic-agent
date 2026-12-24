@@ -431,6 +431,71 @@ describe("consumer app projection", () => {
     }]);
   });
 
+  it("groups the Windows Codex runtime with the ChatGPT desktop host that launched it", () => {
+    const value = snapshot({
+      assets: [
+        app({
+          id: "chatgpt-desktop",
+          name: "chatgpt-desktop",
+          display_name: "ChatGPT Desktop",
+          asset_type: "process",
+          asset_class: "ai_application",
+          process_name: "ChatGPT",
+          executable: "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe",
+          policy_id: "policy-chatgpt-desktop",
+          proxy_enabled: true,
+          running: true,
+        }),
+        app({
+          id: "codex-cli",
+          name: "codex-cli",
+          display_name: "OpenAI Codex CLI",
+          asset_type: "file",
+          category: "cli_agent",
+          asset_class: "agent",
+          process_name: "codex",
+          executable: "D:\\Users\\example\\AppData\\Local\\OpenAI\\Codex\\bin\\05cc0fd428644ef6\\codex.exe",
+          policy_id: "policy-codex-cli",
+          proxy_enabled: true,
+          running: true,
+        }),
+      ],
+      processes: [{
+        name: "codex.exe",
+        policy_id: "policy-codex-cli",
+        proxy_enabled: true,
+        running: true,
+        observed: true,
+      }],
+      sessions: [{
+        id: "codex-windows-session",
+        route: "local_ai_fallback",
+        state: "closed",
+        traffic_class: "ai",
+        process: {
+          name: "codex",
+          executable: "D:\\Users\\example\\AppData\\Local\\OpenAI\\Codex\\bin\\05cc0fd428644ef6\\codex.exe",
+          app_id: "agenticguard.network-all",
+        },
+        host: "api.deepseek.com",
+        updated_at: "2026-12-18T08:00:00Z",
+      }],
+    });
+
+    const apps = consumerApps(value);
+    expect(apps).toHaveLength(1);
+    expect(apps[0]).toMatchObject({
+      name: "ChatGPT Desktop",
+      networkRequests: 1,
+      protected: true,
+    });
+    expect(apps[0].domains.map(domain => domain.host)).toEqual(["api.deepseek.com"]);
+    expect(apps[0].historyFilters.processNames).toContain("codex");
+    expect(apps[0].historyFilters.processExecutables).toContain(
+      "d:\\users\\example\\appdata\\local\\openai\\codex\\bin\\05cc0fd428644ef6\\codex.exe",
+    );
+  });
+
   it("shows synchronized skill-scan inventory before the next full asset scan", () => {
     const value = snapshot({
       assets: [

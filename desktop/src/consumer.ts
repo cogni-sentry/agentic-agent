@@ -662,6 +662,33 @@ function skillInventoryPlugin(path: string, client: string): { name: string; pat
   return undefined;
 }
 
+function applicationExecutablePath(asset: Asset): string {
+  return normalizedResourcePath(
+    asset.executable || asset.install_path || asset.binary_path || "",
+  );
+}
+
+function isWindowsCodexDesktopAsset(asset: Asset): boolean {
+  return /\/windowsapps\/openai\.codex_[^/]+\/app\/chatgpt\.exe$/i.test(
+    applicationExecutablePath(asset),
+  );
+}
+
+function isWindowsEmbeddedCodexCliAsset(asset: Asset): boolean {
+  const executable = applicationExecutablePath(asset);
+  return /\/appdata\/local\/openai\/codex\/bin\/[^/]+\/codex\.exe$/i.test(executable);
+}
+
+function applicationGroupKey(asset: Asset, assets: Asset[]): string {
+  if (isWindowsEmbeddedCodexCliAsset(asset)) {
+    const desktop = assets.find(isWindowsCodexDesktopAsset);
+    if (desktop) {
+      return desktop.policy_id || desktop.identity || desktop.app_id || desktop.id;
+    }
+  }
+  return asset.policy_id || asset.identity || asset.app_id || asset.id;
+}
+
 export function consumerApps(snapshot: Snapshot): ConsumerApp[] {
   const assetApps = snapshot.assets.filter(asset => {
     if (assetKind(asset) !== "agent") return false;
@@ -739,7 +766,7 @@ export function consumerApps(snapshot: Snapshot): ConsumerApp[] {
   const assets = [...assetApps, ...browserApps, ...processApps];
   const groupedAssets = new Map<string, Asset[]>();
   for (const asset of assets) {
-    const key = asset.policy_id || asset.identity || asset.app_id || asset.id;
+    const key = applicationGroupKey(asset, assets);
     const current = groupedAssets.get(key) || [];
     current.push(asset);
     groupedAssets.set(key, current);
