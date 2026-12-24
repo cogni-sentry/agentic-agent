@@ -186,6 +186,29 @@ export function processLabel(process: ProcessIdentity): string {
   return "未识别的应用";
 }
 
+function applicationFamilyID(value: string): string {
+  const appID = value.trim().toLowerCase();
+  // Doubao uses separate reverse-DNS families for its shell and browser
+  // helpers even though they represent one desktop application.
+  if (
+    appID === "com.bot.neotix.doubao"
+    || appID === "com.bot.pc.doubao"
+    || appID.startsWith("com.bot.pc.doubao.")
+  ) {
+    return "com.bot.pc.doubao";
+  }
+  return appID;
+}
+
+export function applicationsShareFamily(left?: string, right?: string): boolean {
+  const leftFamily = applicationFamilyID(left || "");
+  const rightFamily = applicationFamilyID(right || "");
+  if (!leftFamily || !rightFamily) return false;
+  return leftFamily === rightFamily
+    || leftFamily.startsWith(`${rightFamily}.`)
+    || rightFamily.startsWith(`${leftFamily}.`);
+}
+
 export function sessionActorLabel(session: Pick<Session, "process">): string {
   if (!hasProcessIdentity(session.process)) return "未归属于具体应用";
   const appID = (session.process.app_id || "").trim().toLowerCase();
@@ -200,7 +223,8 @@ export function sessionActorLabel(session: Pick<Session, "process">): string {
     ["com.tencent.workbuddy", "WorkBuddy"],
     ["com.bot.pc.doubao", "豆包"],
     ["com.bot.neotix.doubao", "豆包"],
-  ].find(([family]) => appID === family || appID.startsWith(`${family}.`));
+    ["com.alibaba.tongyi", "通义千问"],
+  ].find(([family]) => applicationsShareFamily(appID, family));
   return application?.[1] || processLabel(session.process);
 }
 

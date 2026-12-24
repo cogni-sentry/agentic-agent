@@ -97,6 +97,7 @@ describe("desktop view model", () => {
     expect(sessionActorLabel({ process: { name: "WorkBuddy Helper", app_id: "com.tencent.workbuddy.mac.helper" } })).toBe("WorkBuddy");
     expect(sessionActorLabel({ process: { name: "Doubao Browser Helper", app_id: "com.bot.pc.doubao.browser.helper" } })).toBe("豆包");
     expect(sessionActorLabel({ process: { name: "Doubao", app_id: "com.bot.neotix.doubao" } })).toBe("豆包");
+    expect(sessionActorLabel({ process: { name: "Qianwen Helper", app_id: "com.alibaba.tongyi.helper" } })).toBe("通义千问");
     expect(sessionActorLabel({ process: { name: "named-local-agent" } })).toBe("named-local-agent");
   });
 

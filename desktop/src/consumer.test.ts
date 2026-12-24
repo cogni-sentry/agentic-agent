@@ -771,6 +771,91 @@ describe("consumer app projection", () => {
     expect(doubao.storage.map(item => item.client)).toEqual(["Doubao"]);
   });
 
+  it("links a Qianwen Helper MITM conversation to the canonical desktop application", () => {
+    const mainAppID = "com.alibaba.tongyi";
+    const helperAppID = "com.alibaba.tongyi.helper";
+    const helperExecutable = "/Applications/Qianwen.app/Contents/Frameworks/Qianwen Framework.framework/Versions/5.3.0.311/Helpers/Qianwen Helper.app/Contents/MacOS/Qianwen Helper";
+    const value = snapshot({
+      assets: [
+        app({
+          id: "application:macos_application|com.alibaba.tongyi",
+          name: "qianwen-desktop",
+          display_name: "通义千问",
+          asset_type: "application",
+          category: "desktop_assistant",
+          asset_class: "agent",
+          process_name: "Qianwen",
+          executable: "/Applications/Qianwen.app/Contents/MacOS/Qianwen",
+          identity: "application:macos_application|com.alibaba.tongyi",
+          app_id: mainAppID,
+          policy_id: "qianwen-policy",
+          proxy_enabled: true,
+          running: true,
+        }),
+        app({
+          id: "/opt/homebrew/bin/qwen",
+          name: "qwen-code",
+          display_name: "Qwen Code",
+          asset_type: "package",
+          category: "cli_agent",
+          asset_class: "agent",
+          process_name: "qwen",
+          executable: "/opt/homebrew/bin/qwen",
+          identity: "/opt/homebrew/bin/qwen",
+          app_id: undefined,
+          policy_id: "qwen-code-policy",
+          proxy_enabled: true,
+          running: false,
+        }),
+      ],
+      processes: [{
+        name: "Qianwen",
+        app_id: mainAppID,
+        executable: helperExecutable,
+        policy_id: "qianwen-policy",
+        proxy_enabled: true,
+        running: true,
+        observed: true,
+        status: "proxied",
+      }],
+      sessions: [{
+        id: "qianwen-chat",
+        mode: "local_mitm",
+        route: "local_direct",
+        protocol: "https",
+        state: "closed",
+        source: "127.0.0.1:50000",
+        destination: "chat2.qianwen.com:443",
+        host: "chat2.qianwen.com",
+        path: "/api/v2/chat",
+        traffic_class: "ai",
+        process: {
+          name: "Qianwen Helper",
+          app_id: helperAppID,
+          executable: helperExecutable,
+        },
+      }],
+    });
+
+    const apps = consumerApps(value);
+    const qianwen = apps.find(item => item.name === "通义千问");
+    const qwenCode = apps.find(item => item.name === "Qwen Code");
+    expect(qianwen).toMatchObject({
+      name: "通义千问",
+      networkRequests: 1,
+      services: ["千问"],
+    });
+    expect(qianwen?.historyFilters.appIds).toEqual(
+      expect.arrayContaining([mainAppID, helperAppID]),
+    );
+    expect(qianwen?.historyFilters.processNames).toEqual(
+      expect.arrayContaining(["qianwen", "qianwen helper", "通义千问"]),
+    );
+    expect(qianwen?.historyFilters.processExecutables).toContain(helperExecutable.toLowerCase());
+    expect(qianwen?.domains.map(domain => domain.host)).toContain("chat2.qianwen.com");
+    expect(qwenCode?.historyFilters.appIds).not.toContain(helperAppID);
+  });
+
   it("uses the live process state instead of stale asset liveness", () => {
     const value = snapshot({
       assets: [app({ running: true })],

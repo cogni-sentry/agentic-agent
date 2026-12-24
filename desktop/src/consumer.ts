@@ -1,4 +1,9 @@
-import { assetKind, proxyReadiness, selectedAssetDomains } from "./lib";
+import {
+  applicationsShareFamily,
+  assetKind,
+  proxyReadiness,
+  selectedAssetDomains,
+} from "./lib";
 import type { Asset, DomainSummary, Session, SkillScanItem, Snapshot } from "./types";
 
 export type ProtectionKind = "good" | "recommend" | "incomplete" | "paused" | "unavailable";
@@ -231,6 +236,8 @@ function normalized(value?: string): string {
 const KNOWN_AI_SERVICE_DOMAINS: Array<{ suffix: string; name: string }> = [
   { suffix: "deepseek.com", name: "DeepSeek" },
   { suffix: "doubao.com", name: "豆包" },
+  { suffix: "qianwen.com", name: "千问" },
+  { suffix: "qwen.ai", name: "千问" },
   { suffix: "openai.com", name: "OpenAI" },
   { suffix: "chatgpt.com", name: "ChatGPT" },
   { suffix: "anthropic.com", name: "Claude" },
@@ -451,12 +458,16 @@ function matchingSessions(snapshot: Snapshot, asset: Asset): Session[] {
     normalized(asset.display_name),
     normalized(asset.process_name),
   ].filter(Boolean));
-  const identity = normalized(asset.identity || asset.app_id);
+  const appIDs = Array.from(new Set([
+    normalized(asset.identity),
+    normalized(asset.app_id),
+  ].filter(Boolean)));
   return snapshot.sessions.filter(session => {
     if (!isAISession(session)) return false;
     const processName = normalized(session.process.name);
     const appID = normalized(session.process.app_id);
-    return (processName && names.has(processName)) || (identity && appID === identity);
+    return (processName && names.has(processName))
+      || (appID && appIDs.some(candidate => applicationsShareFamily(candidate, appID)));
   });
 }
 
@@ -475,7 +486,7 @@ function processHasAIEvidence(snapshot: Snapshot, process: Snapshot["processes"]
     const sessionAppID = normalized(session.process.app_id);
     const sessionExecutable = normalized(session.process.executable);
     return (sessionName && names.has(sessionName))
-      || (sessionAppID && appIDs.has(sessionAppID))
+      || (sessionAppID && Array.from(appIDs).some(appID => applicationsShareFamily(appID, sessionAppID)))
       || (sessionExecutable && executables.has(sessionExecutable))
       || (typeof session.process.pid === "number" && pids.has(session.process.pid));
   });
@@ -785,25 +796,55 @@ export function consumerApps(snapshot: Snapshot): ConsumerApp[] {
     const appIdSet = new Set(
       group.map(candidate => normalized(candidate.app_id)).filter(Boolean),
     );
-    if (Array.from(appIdSet).some(appID => appID.includes("doubao"))) {
-      appIdSet.add("com.bot.neotix.doubao");
-      appIdSet.add("com.bot.pc.doubao.browser.helper");
-    }
-    const appIds = Array.from(appIdSet).sort();
-    const processNames = Array.from(new Set(
+    const baseAppIDs = Array.from(appIdSet);
+    const processNames = new Set(
       group.flatMap(candidate => [
         normalized(candidate.process_name),
         normalized(candidate.name),
         normalized(candidate.display_name),
       ]).filter(Boolean),
-    )).sort();
+    );
+    const processExecutables = new Set(
+      group.map(candidate => normalized(candidate.executable)).filter(Boolean),
+    );
+    const observedProcesses = [
+      ...snapshot.processes.map(candidate => ({
+        app_id: candidate.app_id,
+        name: candidate.name,
+        executable: candidate.executable,
+      })),
+      ...snapshot.assets.map(candidate => ({
+        app_id: candidate.app_id,
+        name: candidate.process_name,
+        executable: candidate.executable,
+      })),
+      ...snapshot.sessions.map(session => ({
+        app_id: session.process.app_id,
+        name: session.process.name,
+        executable: session.process.executable,
+      })),
+    ];
+    for (const observed of observedProcesses) {
+      const appID = normalized(observed.app_id);
+      if (!appID || !baseAppIDs.some(baseAppID => applicationsShareFamily(baseAppID, appID))) {
+        continue;
+      }
+      appIdSet.add(appID);
+      const processName = normalized(observed.name);
+      if (processName) processNames.add(processName);
+      const executable = normalized(observed.executable);
+      if (executable) processExecutables.add(executable);
+    }
+    if (Array.from(appIdSet).some(appID => appID.includes("doubao"))) {
+      appIdSet.add("com.bot.neotix.doubao");
+      appIdSet.add("com.bot.pc.doubao.browser.helper");
+    }
+    const appIds = Array.from(appIdSet).sort();
     const historyFilters = {
       appIds,
       browserFamilies: isBrowser ? appIds : [],
-      processNames,
-      processExecutables: Array.from(new Set(
-        group.map(candidate => normalized(candidate.executable)).filter(Boolean),
-      )).sort(),
+      processNames: Array.from(processNames).sort(),
+      processExecutables: Array.from(processExecutables).sort(),
     };
     const matchingUses = browserUses.filter(use => group.some(candidate => candidate.id === use.browserAssetId));
     const browserHosts = matchingUses.flatMap(use => use.hosts);
