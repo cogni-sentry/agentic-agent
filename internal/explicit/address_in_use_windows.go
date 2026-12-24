@@ -1,0 +1,15 @@
+//go:build windows
+
+package explicit
+
+import (
+	"errors"
+	"syscall"
+
+	"golang.org/x/sys/windows"
+)
+
+func isAddressInUseError(err error) bool {
+	return errors.Is(err, windows.WSAEADDRINUSE) ||
+		errors.Is(err, syscall.EADDRINUSE)
+}

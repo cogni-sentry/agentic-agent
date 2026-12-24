@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>AgenticGuard Uninstaller</title>
+    <organization>com.agenticguard</organization>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true" />
+    <options customize="never" require-scripts="true" hostArchitectures="x86_64,arm64" />
+    <welcome file="welcome.html" mime-type="text/html" />
+    <readme file="readme.html" mime-type="text/html" />
+    <conclusion file="conclusion.html" mime-type="text/html" />
+    <choices-outline>
+        <line choice="default">
+            <line choice="com.agenticguard.guard.uninstaller" />
+        </line>
+    </choices-outline>
+    <choice id="default" />
+    <choice id="com.agenticguard.guard.uninstaller" visible="false">
+        <pkg-ref id="com.agenticguard.guard.uninstaller" />
+    </choice>
+    <pkg-ref id="com.agenticguard.guard.uninstaller" version="@VERSION@" onConclusion="none">com.agenticguard.guard.uninstaller.pkg</pkg-ref>
+</installer-gui-script>

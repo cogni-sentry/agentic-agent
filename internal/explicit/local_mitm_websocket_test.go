@@ -1,0 +1,727 @@
+package explicit
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"agentic-agent/internal/aitraffic"
+	"agentic-agent/internal/pki"
+	"agentic-agent/internal/protocol"
+	"agentic-agent/internal/telemetry"
+)
+
+func TestLocalMITMWebSocketReconstructsAIMessageAndAuditsItLocally(t *testing.T) {
+	authority, err := pki.EnsureLocalAuthority(t.TempDir(), "websocket-e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	originResponse := []byte(`{"role":"assistant","content":"server greeting"}`)
+	originMessages := make(chan string, 1)
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(
+		writer http.ResponseWriter,
+		request *http.Request,
+	) {
+		if !strings.EqualFold(request.Header.Get("Upgrade"), "websocket") ||
+			!strings.Contains(strings.ToLower(request.Header.Get("Connection")), "upgrade") {
+			http.Error(writer, "websocket upgrade headers missing", http.StatusBadRequest)
+			return
+		}
+		connection, readWriter := hijackWebSocketResponse(t, writer)
+		defer connection.Close()
+		_, _ = readWriter.WriteString(
+			"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+		)
+		_ = readWriter.Flush()
+		reconstructor := &aitraffic.WebSocketMessageReconstructor{}
+		for {
+			frame, err := aitraffic.ReadWebSocketFrame(readWriter, 1<<20)
+			if err != nil {
+				return
+			}
+			message, complete, err := reconstructor.Add(frame, aitraffic.MaxSessionBytes)
+			if err != nil {
+				return
+			}
+			if !complete {
+				continue
+			}
+			originMessages <- string(message)
+			_, _ = connection.Write(
+				webSocketTestFrame(0x1, true, originResponse, false),
+			)
+		}
+	}))
+	defer origin.Close()
+
+	gatewayReports := make(chan protocol.AIAuditReport, 4)
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(
+		writer http.ResponseWriter,
+		request *http.Request,
+	) {
+		var report protocol.AIAuditReport
+		if err := json.NewDecoder(request.Body).Decode(&report); err != nil {
+			t.Errorf("decode AI audit report: %v", err)
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		gatewayReports <- report
+		writeAIAuditTestDecision(writer, protocol.AIAuditDecisionAllow)
+	}))
+	defer gateway.Close()
+
+	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
+	proxy, err := NewProxy(Config{
+		GatewayOptional:      true,
+		AppID:                "com.example.websocket",
+		TerminalID:           "websocket-e2e",
+		Telemetry:            store,
+		ProcessResolver:      staticProcessResolver{process: telemetryProcess("/usr/bin/ws-client")},
+		NetworkWideIntercept: true,
+		LocalMITMCertificate: authority.Certificate,
+		LocalMITMKey:         authority.PrivateKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.directHTTPTransport = &http.Transport{
+		ForceAttemptHTTP2: false,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+			return dialTLSTestServer(origin.Listener.Addr().String())
+		},
+	}
+	gatewayTransport := &http.Transport{
+		ForceAttemptHTTP2: false,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+			return dialTLSTestServer(gateway.Listener.Addr().String())
+		},
+	}
+	proxy.gatewayForwardTransport = gatewayTransport
+	proxy.healthURL = gateway.URL + "/healthz"
+	proxy.aiAuditWait.Store(true)
+	proxy.SetReady(true)
+	proxyServer := httptest.NewServer(proxy)
+	defer proxyServer.Close()
+
+	proxyURL, _ := url.Parse(proxyServer.URL)
+	roots := x509.NewCertPool()
+	roots.AddCert(authority.Certificate)
+	clientTransport := &http.Transport{
+		Proxy:             http.ProxyURL(proxyURL),
+		ForceAttemptHTTP2: false,
+		TLSClientConfig:   &tls.Config{RootCAs: roots, ServerName: "ws.example.test"},
+	}
+	defer clientTransport.CloseIdleConnections()
+	request, err := http.NewRequest(
+		http.MethodGet,
+		"https://ws.example.test/socket",
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Connection", "Upgrade")
+	request.Header.Set("Upgrade", "websocket")
+	response, err := clientTransport.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d", response.StatusCode)
+	}
+	clientConnection, ok := response.Body.(io.ReadWriteCloser)
+	if !ok {
+		t.Fatal("WebSocket response body is not bidirectional")
+	}
+	defer clientConnection.Close()
+
+	// The first application message may arrive long after the HTTP upgrade.
+	time.Sleep(350 * time.Millisecond)
+	aiMessage := []byte(
+		`{"model":"deepseek-chat","messages":[{"role":"system","content":"rules"},` +
+			`{"role":"user","content":"hello"},{"role":"tool","content":"result"}]}`,
+	)
+	middle := len(aiMessage) / 2
+	if _, err := clientConnection.Write(
+		webSocketTestFrame(0x1, false, aiMessage[:middle], true),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := clientConnection.Write(
+		webSocketTestFrame(0x0, true, aiMessage[middle:], true),
+	); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case report := <-gatewayReports:
+		if report.Phase != protocol.AIAuditPhaseRequest ||
+			string(report.RequestBody) != string(aiMessage) {
+			t.Fatalf("Gateway audit report = %+v", report)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Gateway did not receive the reconstructed AI WebSocket audit report")
+	}
+	select {
+	case message := <-originMessages:
+		if message != string(aiMessage) {
+			t.Fatalf("origin message = %q, want %q", message, aiMessage)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("local origin did not receive the AI WebSocket message")
+	}
+	echo, err := aitraffic.ReadWebSocketFrame(clientConnection, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(echo.Payload) != string(originResponse) {
+		t.Fatalf("echo = %q", echo.Payload)
+	}
+	select {
+	case report := <-gatewayReports:
+		if report.Phase != protocol.AIAuditPhaseResponse ||
+			!strings.Contains(string(report.ResponseBody), "server greeting") {
+			t.Fatalf("Gateway response audit report = %+v", report)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Gateway did not receive the WebSocket response audit report")
+	}
+	sessions := store.QuerySessions(telemetry.SessionQuery{PageSize: 100}).Items
+	var session *telemetry.Session
+	for _, candidate := range sessions {
+		if candidate.Host == "ws.example.test" && candidate.TrafficClass == "ai" {
+			copied := candidate
+			session = &copied
+			break
+		}
+	}
+	if session == nil {
+		t.Fatalf("migrated WebSocket AI session was not recorded: %#v", sessions)
+	}
+	if session.Route != "local_ai_gateway" ||
+		session.LocalRoute != "local_ai_gateway" ||
+		session.AIContent == nil ||
+		session.AIContent.Model != "deepseek-chat" ||
+		!strings.Contains(session.AIContent.RequestPreview, "hello") ||
+		session.AIContent.RequestStructure == nil {
+		t.Fatalf("migrated WebSocket AI session = %#v", session)
+	}
+}
+
+func TestLocalMITMWebSocketLocksDirectAfterFirstNonAIMessage(t *testing.T) {
+	classifier := &localMITMSessionClassifier{}
+	reconstructor := &aitraffic.WebSocketMessageReconstructor{}
+	first := inspectLocalMITMWebSocketFrame(
+		reconstructor,
+		aitraffic.WebSocketFrame{
+			Opcode: 0x1, Fin: true,
+			Payload: []byte(`{"type":"ping","status":"ready"}`),
+		},
+		classifier,
+		"ws.example.test",
+	)
+	if first.classification.Class != aitraffic.ClassNonAI ||
+		!first.stop || !first.complete {
+		t.Fatalf("first ordinary message = %#v", first)
+	}
+	second := inspectLocalMITMWebSocketFrame(
+		reconstructor,
+		aitraffic.WebSocketFrame{
+			Opcode: 0x1, Fin: true,
+			Payload: []byte(
+				`{"messages":[{"role":"user","content":"hello"},` +
+					`{"role":"tool","content":"result","tool_call_id":"call-1"}]}`,
+			),
+		},
+		classifier,
+		"ws.example.test",
+	)
+	if second.classification.Class != aitraffic.ClassNonAI ||
+		second.payload != nil || !second.complete || !second.stop {
+		t.Fatalf("later AI-shaped message was inspected after direct decision = %#v", second)
+	}
+}
+
+func TestLocalMITMWebSocketPassesNonAIMessageDirectAfterInspection(t *testing.T) {
+	authority, err := pki.EnsureLocalAuthority(t.TempDir(), "websocket-direct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	originMessages := make(chan string, 1)
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(
+		writer http.ResponseWriter,
+		request *http.Request,
+	) {
+		if !strings.EqualFold(request.Header.Get("Upgrade"), "websocket") ||
+			!strings.Contains(strings.ToLower(request.Header.Get("Connection")), "upgrade") {
+			http.Error(writer, "websocket upgrade headers missing", http.StatusBadRequest)
+			return
+		}
+		connection, readWriter := hijackWebSocketResponse(t, writer)
+		defer connection.Close()
+		_, _ = readWriter.WriteString(
+			"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+		)
+		_ = readWriter.Flush()
+		frame, err := aitraffic.ReadWebSocketFrame(readWriter, aitraffic.MaxSessionBytes*2)
+		if err != nil {
+			return
+		}
+		originMessages <- string(frame.Payload)
+		_, _ = connection.Write(webSocketTestFrame(0x1, true, []byte("direct-echo"), false))
+	}))
+	defer origin.Close()
+	var gatewayCalls atomic.Int32
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(
+		http.ResponseWriter,
+		*http.Request,
+	) {
+		gatewayCalls.Add(1)
+	}))
+	defer gateway.Close()
+	gatewayTransport := &http.Transport{
+		ForceAttemptHTTP2: false,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+			return dialTLSTestServer(gateway.Listener.Addr().String())
+		},
+	}
+	proxy, err := NewProxy(Config{
+		GatewayOptional:      true,
+		AppID:                "com.example.websocket",
+		TerminalID:           "websocket-direct",
+		ProcessResolver:      staticProcessResolver{process: telemetryProcess("/usr/bin/ws-client")},
+		NetworkWideIntercept: true,
+		LocalMITMCertificate: authority.Certificate,
+		LocalMITMKey:         authority.PrivateKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.directHTTPTransport = &http.Transport{
+		ForceAttemptHTTP2: false,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+			return dialTLSTestServer(origin.Listener.Addr().String())
+		},
+	}
+	proxy.gatewayForwardTransport = gatewayTransport
+	proxy.SetReady(true)
+	proxyServer := httptest.NewServer(proxy)
+	defer proxyServer.Close()
+
+	proxyURL, _ := url.Parse(proxyServer.URL)
+	roots := x509.NewCertPool()
+	roots.AddCert(authority.Certificate)
+	clientTransport := &http.Transport{
+		Proxy:             http.ProxyURL(proxyURL),
+		ForceAttemptHTTP2: false,
+		TLSClientConfig:   &tls.Config{RootCAs: roots, ServerName: "www.deepseek.com"},
+	}
+	request, err := http.NewRequest(
+		http.MethodGet,
+		"https://www.deepseek.com/socket",
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Connection", "Upgrade")
+	request.Header.Set("Upgrade", "websocket")
+	response, err := clientTransport.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientConnection := response.Body.(io.ReadWriteCloser)
+	defer clientConnection.Close()
+
+	ordinary := []byte(`{"operation":"document-settings","theme":"dark"}`)
+	if _, err := clientConnection.Write(
+		webSocketTestFrame(0x1, true, ordinary, true),
+	); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case message := <-originMessages:
+		if message != string(ordinary) {
+			t.Fatalf("origin message = %q, want %q", message, ordinary)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("origin did not receive the direct WebSocket message")
+	}
+	echo, err := aitraffic.ReadWebSocketFrame(clientConnection, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(echo.Payload) != "direct-echo" {
+		t.Fatalf("echo = %q", echo.Payload)
+	}
+	if gatewayCalls.Load() != 0 {
+		t.Fatalf("Gateway received %d non-AI WebSocket connections", gatewayCalls.Load())
+	}
+}
+
+func TestLocalMITMWebSocketServerAIMessageDoesNotClassifyWithoutAIRequest(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	originWrote := make(chan struct{}, 1)
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(
+		writer http.ResponseWriter,
+		_ *http.Request,
+	) {
+		connection, readWriter := hijackWebSocketResponse(t, writer)
+		defer connection.Close()
+		_, _ = readWriter.WriteString(
+			"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+		)
+		// Response frames must remain eligible for direct replay even when a
+		// server message itself looks like an assistant response.
+		time.Sleep(20 * time.Millisecond)
+		buffered := append(
+			webSocketTestFrame(0x1, true, []byte("origin-greeting"), false),
+			webSocketTestFrame(
+				0x1,
+				true,
+				[]byte(`{"messages":[{"role":"assistant","content":"server greeting"}]}`),
+				false,
+			)...,
+		)
+		_, _ = readWriter.Write(buffered)
+		_ = readWriter.Flush()
+		originWrote <- struct{}{}
+		<-release
+	}))
+	defer origin.Close()
+	var gatewayCalls atomic.Int32
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(
+		writer http.ResponseWriter,
+		request *http.Request,
+	) {
+		gatewayCalls.Add(1)
+		var report protocol.AIAuditReport
+		if err := json.NewDecoder(request.Body).Decode(&report); err != nil {
+			t.Errorf("decode AI audit report: %v", err)
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeAIAuditTestDecision(writer, protocol.AIAuditDecisionAllow)
+	}))
+	defer gateway.Close()
+
+	clientTransport := newWebSocketMITMTestClient(
+		t, origin, gateway, "websocket-buffered-replay",
+	)
+	request, err := http.NewRequest(http.MethodGet, "https://www.deepseek.com/socket", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Connection", "Upgrade")
+	request.Header.Set("Upgrade", "websocket")
+	response, err := clientTransport.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := response.Body.(io.ReadWriteCloser)
+	defer client.Close()
+	<-originWrote
+
+	for index, want := range []string{
+		"origin-greeting",
+		`{"messages":[{"role":"assistant","content":"server greeting"}]}`,
+	} {
+		type readResult struct {
+			payload []byte
+			err     error
+		}
+		read := make(chan readResult, 1)
+		go func() {
+			frame, readErr := aitraffic.ReadWebSocketFrame(client, 1<<20)
+			read <- readResult{payload: frame.Payload, err: readErr}
+		}()
+		select {
+		case result := <-read:
+			if result.err != nil {
+				t.Fatal(result.err)
+			}
+			if string(result.payload) != want {
+				t.Fatalf("frame %d = %q, want %q", index, result.payload, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf(
+				"timed out waiting for frame %d; gateway calls=%d",
+				index, gatewayCalls.Load(),
+			)
+		}
+	}
+	if gatewayCalls.Load() != 0 {
+		t.Fatalf("server-only WebSocket message entered Gateway %d times", gatewayCalls.Load())
+	}
+}
+
+func TestLocalMITMWebSocketStopsBufferingAt8MiB(t *testing.T) {
+	if raceInstrumentationEnabled {
+		t.Skip("8 MiB WebSocket framing throughput is validated without race instrumentation")
+	}
+	release := make(chan struct{})
+	defer close(release)
+	originPayloads := make(chan int, 1)
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(
+		writer http.ResponseWriter,
+		_ *http.Request,
+	) {
+		connection, readWriter := hijackWebSocketResponse(t, writer)
+		defer connection.Close()
+		_, _ = readWriter.WriteString(
+			"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+		)
+		_ = readWriter.Flush()
+		total := 0
+		for range 2 {
+			frame, err := aitraffic.ReadWebSocketFrame(
+				readWriter,
+				aitraffic.MaxSessionBytes,
+			)
+			if err != nil {
+				return
+			}
+			total += len(frame.Payload)
+		}
+		originPayloads <- total
+		<-release
+	}))
+	defer origin.Close()
+	var gatewayCalls atomic.Int32
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(
+		http.ResponseWriter,
+		*http.Request,
+	) {
+		gatewayCalls.Add(1)
+	}))
+	defer gateway.Close()
+
+	clientTransport := newWebSocketMITMTestClient(
+		t, origin, gateway, "websocket-bounded-message",
+	)
+	request, err := http.NewRequest(http.MethodGet, "https://www.deepseek.com/socket", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Connection", "Upgrade")
+	request.Header.Set("Upgrade", "websocket")
+	response, err := clientTransport.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := response.Body.(io.ReadWriteCloser)
+	defer client.Close()
+
+	prefix := bytes.Repeat([]byte("x"), aitraffic.MaxSessionBytes)
+	tail := bytes.Repeat([]byte("y"), 4096)
+	frames := append(
+		webSocketTestFrame(0x1, false, prefix, true),
+		webSocketTestFrame(0x0, true, tail, true)...,
+	)
+	if _, err := client.Write(frames); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case length := <-originPayloads:
+		want := len(prefix) + len(tail)
+		if length != want {
+			t.Fatalf("origin payload length = %d, want %d", length, want)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("origin did not receive the pass-through frame after the 8 MiB prefix")
+	}
+	if gatewayCalls.Load() != 0 {
+		t.Fatalf("Gateway received %d non-AI WebSocket connections", gatewayCalls.Load())
+	}
+}
+
+func hijackWebSocketResponse(
+	t *testing.T,
+	writer http.ResponseWriter,
+) (net.Conn, *bufio.ReadWriter) {
+	t.Helper()
+	hijacker, ok := writer.(http.Hijacker)
+	if !ok {
+		t.Fatal("response writer cannot hijack")
+	}
+	connection, readWriter, err := hijacker.Hijack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return connection, readWriter
+}
+
+func dialTLSTestServer(address string) (net.Conn, error) {
+	raw, err := net.Dial("tcp", address)
+	if err != nil {
+		return nil, err
+	}
+	connection := tls.Client(raw, &tls.Config{InsecureSkipVerify: true})
+	if err := connection.Handshake(); err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	return connection, nil
+}
+
+func newWebSocketMITMTestClient(
+	t *testing.T,
+	origin *httptest.Server,
+	gateway *httptest.Server,
+	terminalID string,
+) *http.Transport {
+	t.Helper()
+	authority, err := pki.EnsureLocalAuthority(t.TempDir(), terminalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := NewProxy(Config{
+		GatewayOptional:      true,
+		AppID:                "com.example.websocket",
+		TerminalID:           terminalID,
+		ProcessResolver:      staticProcessResolver{process: telemetryProcess("/usr/bin/ws-client")},
+		NetworkWideIntercept: true,
+		LocalMITMCertificate: authority.Certificate,
+		LocalMITMKey:         authority.PrivateKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testTransport := func(server *httptest.Server) *http.Transport {
+		return &http.Transport{
+			ForceAttemptHTTP2: false,
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+			DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+				return dialTLSTestServer(server.Listener.Addr().String())
+			},
+		}
+	}
+	proxy.directHTTPTransport = testTransport(origin)
+	gatewayTransport := testTransport(gateway)
+	proxy.gatewayForwardTransport = gatewayTransport
+	proxy.healthURL = gateway.URL + "/healthz"
+	proxy.aiAuditWait.Store(true)
+	proxy.SetReady(true)
+	proxyServer := httptest.NewServer(proxy)
+	t.Cleanup(proxyServer.Close)
+
+	proxyURL, _ := url.Parse(proxyServer.URL)
+	roots := x509.NewCertPool()
+	roots.AddCert(authority.Certificate)
+	clientTransport := &http.Transport{
+		Proxy:             http.ProxyURL(proxyURL),
+		ForceAttemptHTTP2: false,
+		TLSClientConfig:   &tls.Config{RootCAs: roots},
+	}
+	t.Cleanup(clientTransport.CloseIdleConnections)
+	return clientTransport
+}
+
+func TestLocalMITMWebSocketPersistsReconstructedPBBP2Conversation(t *testing.T) {
+	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
+	store.Begin(telemetry.BeginOptions{
+		ID: "pbbp2-flow", Mode: "local_mitm", Route: "local_ai_gateway",
+		Protocol: "websocket", Host: "wss100-normal.doubao.com", Path: "/ws/v2",
+		Process: telemetry.ProcessInfo{Name: "msedge"},
+	})
+	store.SetClassification(
+		"pbbp2-flow", "ai", "confirmed", "registered provider", nil,
+		"local_ai_gateway",
+	)
+	proxy := &Proxy{config: Config{Telemetry: store}}
+	var request, response *telemetry.AIContentStructure
+
+	proxy.recordLocalMITMWebSocketContent(
+		"pbbp2-flow", pbbp2TestString("测试问题"), 0x2,
+		true, &request, &response,
+	)
+	proxy.recordLocalMITMWebSocketContent(
+		"pbbp2-flow", pbbp2TestString("我是"), 0x2,
+		false, &request, &response,
+	)
+	proxy.recordLocalMITMWebSocketContent(
+		"pbbp2-flow", pbbp2TestString("豆包"), 0x2,
+		false, &request, &response,
+	)
+
+	session, found := store.SessionByID("pbbp2-flow")
+	if !found || session.AIContent == nil ||
+		session.AIContent.RequestStructure == nil ||
+		session.AIContent.ResponseStructure == nil {
+		t.Fatalf("stored PBBP2 session = %#v found=%t", session, found)
+	}
+	req := session.AIContent.RequestStructure.Messages
+	resp := session.AIContent.ResponseStructure.Messages
+	if len(req) != 1 || req[0].Role != "user" || req[0].Content != "测试问题" ||
+		len(resp) != 1 || resp[0].Role != "assistant" || resp[0].Content != "我是豆包" {
+		t.Fatalf("PBBP2 structures: request=%#v response=%#v", req, resp)
+	}
+}
+
+func pbbp2TestString(value string) []byte {
+	var length [binary.MaxVarintLen64]byte
+	count := binary.PutUvarint(length[:], uint64(len(value)))
+	result := []byte{0x0a}
+	result = append(result, length[:count]...)
+	return append(result, value...)
+}
+
+func webSocketTestFrame(
+	opcode byte,
+	final bool,
+	payload []byte,
+	masked bool,
+) []byte {
+	first := opcode
+	if final {
+		first |= 0x80
+	}
+	maskBit := byte(0)
+	if masked {
+		maskBit = 0x80
+	}
+	header := []byte{first}
+	switch {
+	case len(payload) < 126:
+		header = append(header, maskBit|byte(len(payload)))
+	case len(payload) <= 0xffff:
+		header = append(header, maskBit|126, byte(len(payload)>>8), byte(len(payload)))
+	default:
+		header = append(header, maskBit|127)
+		var length [8]byte
+		binary.BigEndian.PutUint64(length[:], uint64(len(payload)))
+		header = append(header, length[:]...)
+	}
+	if !masked {
+		return append(header, payload...)
+	}
+	mask := [4]byte{0x10, 0x20, 0x30, 0x40}
+	header = append(header, mask[:]...)
+	for index, value := range payload {
+		header = append(header, value^mask[index%len(mask)])
+	}
+	return header
+}
+
+func telemetryProcess(executable string) telemetry.ProcessInfo {
+	return telemetry.ProcessInfo{
+		Name: strings.TrimPrefix(strings.TrimPrefix(executable, "/usr/bin/"), "/"), Executable: executable,
+	}
+}

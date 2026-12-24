@@ -1,0 +1,2766 @@
+package explicit
+
+import (
+	"bufio"
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/klauspost/compress/zstd"
+	"golang.org/x/net/http2"
+
+	"agentic-agent/internal/aimatch"
+	"agentic-agent/internal/aitraffic"
+	"agentic-agent/internal/flowid"
+	"agentic-agent/internal/protocol"
+	"agentic-agent/internal/streamio"
+	"agentic-agent/internal/telemetry"
+)
+
+const (
+	// Terminal-local classification uses the shared per-session budget in
+	// aitraffic. This smaller limit only stops broken readers that repeatedly
+	// return (0, nil) without making data progress.
+	localMITMSampleNoProgressReads = 6
+	localMITMSampleBytes           = 8 << 20
+	localMITMRequestCaptureBytes   = 8 << 20
+	// Large provider histories are captured to disk first. Inspecting up to
+	// this bounded size recovers the stable session and an incremental delta
+	// without keeping the original multi-megabyte request in memory.
+	localAIAuditPostCaptureInspectBytes = 32 << 20
+	localMITMResponseSampleBytes        = 8 << 20
+	localMITMResponseDecodeBytes        = 8 << 20
+	// A loopback VPN/enterprise proxy can accept an HTTP request and then stop
+	// responding. Bound only idempotent requests so a stuck local route can
+	// fall back to a directly reachable origin instead of leaving pages loading.
+	localOriginProxySafeHeaderTimeout = 3 * time.Second
+	localOriginDirectBypassFailureTTL = 5 * time.Minute
+)
+
+type terminalCertificateIssuer interface {
+	TLSConfigForHost(host string) (*tls.Config, error)
+}
+
+type localMITMConnection struct {
+	target      string
+	destination string
+	source      string
+	process     telemetry.ProcessInfo
+	origin      *localMITMOriginState
+	classifier  *localMITMSessionClassifier
+	classifiers *localMITMSessionClassifiers
+}
+
+type localMITMOriginState struct {
+	direct atomic.Bool
+}
+
+type localMITMOriginCancelReadCloser struct {
+	body   io.ReadCloser
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+type localMITMOriginCancelReadWriteCloser struct {
+	body   io.ReadWriteCloser
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (reader *localMITMOriginCancelReadWriteCloser) Read(buffer []byte) (int, error) {
+	return reader.body.Read(buffer)
+}
+
+func (reader *localMITMOriginCancelReadWriteCloser) Write(buffer []byte) (int, error) {
+	return reader.body.Write(buffer)
+}
+
+func (reader *localMITMOriginCancelReadWriteCloser) Close() error {
+	err := reader.body.Close()
+	reader.once.Do(reader.cancel)
+	return err
+}
+
+func (reader *localMITMOriginCancelReadCloser) Read(buffer []byte) (int, error) {
+	return reader.body.Read(buffer)
+}
+
+func (reader *localMITMOriginCancelReadCloser) Close() error {
+	err := reader.body.Close()
+	reader.once.Do(reader.cancel)
+	return err
+}
+
+type localMITMForwardContext struct {
+	request          *http.Request
+	classification   aitraffic.Result
+	flowID           string
+	route            string
+	host             string
+	target           string
+	scheme           string
+	classifier       *localMITMSessionClassifier
+	inspectWebSocket bool
+}
+
+type originalUpstreamProxyContextKey struct{}
+
+func withOriginalUpstreamProxy(
+	ctx context.Context,
+	request *http.Request,
+) context.Context {
+	if ctx == nil || request == nil {
+		return ctx
+	}
+	proxyAddress := strings.TrimSpace(
+		request.Header.Get(protocol.HeaderOriginalProxy),
+	)
+	if proxyAddress == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, originalUpstreamProxyContextKey{}, proxyAddress)
+}
+
+func originalUpstreamProxy(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	value, _ := ctx.Value(originalUpstreamProxyContextKey{}).(string)
+	return strings.TrimSpace(value)
+}
+
+func newLocalOriginTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
+		DisableCompression:    true,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 0,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			ClientSessionCache: tls.NewLRUClientSessionCache(256),
+		},
+	}
+}
+
+// configureLocalOriginDirectPorts makes every proxy-free origin socket leave
+// Guard from the same bounded, non-ephemeral source-port pool used by the
+// transparent bridge. PF can then exempt Guard's own sockets without opening a
+// process-name, UID, VPN-interface or loopback-address bypass for applications.
+func configureLocalOriginDirectPorts(
+	transport *http.Transport,
+	minimum, maximum int,
+) {
+	if transport == nil || minimum <= 0 || maximum < minimum || maximum > 65535 {
+		return
+	}
+	transport.DialContext = func(
+		ctx context.Context,
+		network, address string,
+	) (net.Conn, error) {
+		return dialReservedSourcePort(
+			ctx,
+			network,
+			address,
+			30*time.Second,
+			minimum,
+			maximum,
+			nil,
+		)
+	}
+}
+
+func dialReservedSourcePort(
+	ctx context.Context,
+	network, address string,
+	timeout time.Duration,
+	minimum, maximum int,
+	sourceIP net.IP,
+) (net.Conn, error) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	plainDialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	if sourceIP != nil {
+		plainDialer.LocalAddr = &net.TCPAddr{IP: sourceIP}
+	}
+	if minimum <= 0 || maximum < minimum || maximum > 65535 {
+		return plainDialer.DialContext(ctx, network, address)
+	}
+	portCount := maximum - minimum + 1
+	attempts := min(64, portCount)
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		port := protocol.NextSourcePortInRange(minimum, maximum)
+		dialer := &net.Dialer{
+			Timeout:   timeout,
+			KeepAlive: 30 * time.Second,
+			LocalAddr: &net.TCPAddr{IP: sourceIP, Port: port},
+		}
+		connection, err := dialer.DialContext(ctx, network, address)
+		if err == nil {
+			return connection, nil
+		}
+		lastErr = err
+		if !isAddressInUseError(err) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+func (p *Proxy) dialDirectOrigin(
+	ctx context.Context,
+	network, address string,
+	timeout time.Duration,
+) (net.Conn, error) {
+	minimum, maximum := 0, 0
+	if p != nil {
+		minimum = p.config.GuardDirectSourcePortMin
+		maximum = p.config.GuardDirectSourcePortMax
+	}
+	return dialReservedSourcePort(
+		ctx,
+		network,
+		address,
+		timeout,
+		minimum,
+		maximum,
+		nil,
+	)
+}
+
+func configureLocalOriginRootCAs(transport *http.Transport, roots *x509.CertPool) {
+	if transport == nil || transport.TLSClientConfig == nil || roots == nil {
+		return
+	}
+	transport.TLSClientConfig.RootCAs = roots.Clone()
+}
+
+// configureLocalOriginTransportProxy lets terminal-local origin forwarding use
+// the same loopback HTTP proxy that provides VPN/system-proxy egress. Network
+// capture excludes this reserved source-port range, so CONNECT through the
+// local proxy cannot be redirected back into Guard. Restricting this path to a
+// loopback proxy prevents a non-loopback proxy from creating a capture loop.
+func configureLocalOriginTransportProxy(transport *http.Transport, proxyAddress string) bool {
+	if transport == nil || strings.TrimSpace(proxyAddress) == "" {
+		return false
+	}
+	proxyURL, err := parseRelayEgressProxy(proxyAddress)
+	if err != nil || !isLoopbackProxyHost(proxyURL.Hostname()) {
+		return false
+	}
+	transport.Proxy = http.ProxyURL(proxyURL)
+	transport.DialContext = func(ctx context.Context, _, address string) (net.Conn, error) {
+		return dialReservedLoopbackProxy(ctx, address, nil)
+	}
+	return true
+}
+
+func (p *Proxy) localOriginTransportForProxy(
+	proxyAddress string,
+) (*http.Transport, error) {
+	address := strings.TrimSpace(proxyAddress)
+	if address == "" {
+		return nil, errors.New("upstream proxy endpoint is empty")
+	}
+	if !strings.Contains(address, "://") {
+		address = "http://" + address
+	}
+	proxyURL, err := parseRelayEgressProxy(address)
+	if err != nil {
+		return nil, fmt.Errorf("parse upstream proxy endpoint: %w", err)
+	}
+	key := proxyURL.String()
+	if cached, ok := p.originalProxyTransports.Load(key); ok {
+		return cached.(*http.Transport), nil
+	}
+	if p.directHTTPTransport == nil {
+		return nil, errors.New("local origin transport is unavailable")
+	}
+	transport := p.directHTTPTransport.Clone()
+	transport.Proxy = http.ProxyURL(proxyURL)
+	minimum := p.config.GuardDirectSourcePortMin
+	maximum := p.config.GuardDirectSourcePortMax
+	transport.DialContext = func(
+		ctx context.Context,
+		network, destination string,
+	) (net.Conn, error) {
+		// The proxy connection originates from Guard. Use the reserved Guard
+		// source-port pool so transparent capture can exempt its own socket
+		// without excluding application traffic that also targets this proxy.
+		return dialReservedSourcePort(
+			ctx,
+			network,
+			destination,
+			30*time.Second,
+			minimum,
+			maximum,
+			nil,
+		)
+	}
+	actual, _ := p.originalProxyTransports.LoadOrStore(key, transport)
+	if actual != transport {
+		transport.CloseIdleConnections()
+	}
+	return actual.(*http.Transport), nil
+}
+
+// handleLocalMITMConnect terminates TLS at the terminal and classifies each
+// HTTP request. Only content matching a known model message schema is
+// forwarded to the Gateway as structured HTTP; all non-matching requests stay
+// on the terminal's direct path.
+func (p *Proxy) handleLocalMITMConnect(
+	w http.ResponseWriter,
+	request *http.Request,
+	target string,
+	process telemetry.ProcessInfo,
+) {
+	if p == nil || p.localMITMIssuer == nil || p.directHTTPTransport == nil {
+		p.reportInternalFailure("local MITM is not fully configured")
+		http.Error(w, "local MITM is not configured", http.StatusServiceUnavailable)
+		return
+	}
+	host, port, err := net.SplitHostPort(target)
+	if err != nil || strings.TrimSpace(host) == "" {
+		http.Error(w, "invalid TLS target", http.StatusBadRequest)
+		return
+	}
+	clientConn, readWriter, err := p.hijackOnce(w, request)
+	if err != nil {
+		http.Error(w, "connection hijacking is unavailable", http.StatusInternalServerError)
+		return
+	}
+	if !alreadyResponded(request) {
+		if _, err := io.WriteString(readWriter, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			_ = clientConn.Close()
+			return
+		}
+		if err := readWriter.Flush(); err != nil {
+			_ = clientConn.Close()
+			return
+		}
+		markResponded(request)
+	}
+	bufferedClient := streamio.NewBufferedConn(clientConn, readWriter.Reader)
+	tlsConfig, err := p.localMITMIssuer.TLSConfigForHost(host)
+	if err != nil {
+		log.Printf("local MITM certificate for %q: %v", host, err)
+		p.reportInternalFailure("local MITM certificate initialization failed: " + err.Error())
+		_ = clientConn.Close()
+		return
+	}
+	serverTLS := tls.Server(bufferedClient, tlsConfig)
+	handshakeContext, cancelHandshake := context.WithTimeout(
+		context.WithoutCancel(request.Context()),
+		15*time.Second,
+	)
+	err = serverTLS.HandshakeContext(handshakeContext)
+	cancelHandshake()
+	if err != nil {
+		log.Printf("local MITM handshake target=%q: %v", target, err)
+		if isClientMITMRejection(err) &&
+			p.config.CertificateRejectedHandler != nil {
+			p.config.CertificateRejectedHandler(host, telemetry.ApplicationIdentity(process))
+		}
+		_ = clientConn.Close()
+		return
+	}
+	defer serverTLS.Close()
+	if p.config.CertificateAcceptedHandler != nil {
+		p.config.CertificateAcceptedHandler(host, telemetry.ApplicationIdentity(process))
+	}
+
+	state := serverTLS.ConnectionState()
+	serverName := normalizeLocalMITMHost(state.ServerName)
+	if serverName == "" {
+		serverName = normalizeLocalMITMHost(host)
+	}
+	if serverName == "" {
+		return
+	}
+	destination := strings.TrimSpace(request.Header.Get(protocol.HeaderDestination))
+	if destination == "" {
+		destination = target
+	}
+	connection := localMITMConnection{
+		target:      net.JoinHostPort(serverName, port),
+		destination: destination,
+		source:      localMITMSource(request),
+		process:     telemetry.ApplicationIdentity(process),
+		origin:      &localMITMOriginState{},
+		classifiers: &localMITMSessionClassifiers{},
+	}
+	ctx := context.WithValue(
+		context.WithoutCancel(request.Context()),
+		resolvedProcessIdentityContextKey{},
+		connection.process,
+	)
+	ctx = withOriginalUpstreamProxy(ctx, request)
+	if state.NegotiatedProtocol == http2.NextProtoTLS {
+		p.serveLocalMITMHTTP2(ctx, serverTLS, connection)
+		return
+	}
+	p.serveLocalMITMHTTP1(ctx, serverTLS, connection, "https")
+}
+
+func isClientMITMRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var networkError net.Error
+	if errors.As(err, &networkError) && networkError.Timeout() {
+		return false
+	}
+	var alert tls.AlertError
+	if errors.As(err, &alert) {
+		switch uint8(alert) {
+		case 42: // bad_certificate
+			return true
+		case 48, 49, 116: // unknown_ca, access_denied, certificate_required
+			return true
+		case 51: // decrypt_error: common when a pinned client rejects the synthetic handshake
+			return true
+		default:
+			return false
+		}
+	}
+	message := strings.ToLower(err.Error())
+	return errors.Is(err, io.EOF) ||
+		strings.Contains(message, "unknown certificate") ||
+		strings.Contains(message, "bad certificate") ||
+		strings.Contains(message, "certificate required") ||
+		strings.Contains(message, "error decrypting message") ||
+		strings.Contains(message, "bad record mac") ||
+		strings.Contains(message, "connection reset") ||
+		strings.Contains(message, "broken pipe")
+}
+
+// isOriginTLSCompatibilityFailure identifies failures while Guard validates
+// the real origin certificate. A client may still trust that legacy or
+// enterprise certificate directly, so terminating TLS here would turn a
+// working connection into a synthetic 502. Record the evidence through the
+// adaptive bypass handler and preserve raw TLS for later retry connections.
+func isOriginTLSCompatibilityFailure(err error) bool {
+	var verificationError *tls.CertificateVerificationError
+	return errors.As(err, &verificationError)
+}
+
+func (p *Proxy) serveLocalMITMHTTP1(
+	ctx context.Context,
+	connection net.Conn,
+	meta localMITMConnection,
+	scheme string,
+) {
+	reader := bufio.NewReader(connection)
+	for {
+		request, err := http.ReadRequest(reader)
+		if err != nil {
+			return
+		}
+		request = request.WithContext(ctx)
+		if localMITMExpectsContinue(request) {
+			if _, err := io.WriteString(connection, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+				_ = request.Body.Close()
+				return
+			}
+			// The client has been told it may send the body. Do not make the
+			// upstream transport wait for a second interim response.
+			request.Header.Del("Expect")
+		}
+		forwarded := &localMITMForwardContext{
+			request: request.Clone(context.WithoutCancel(ctx)),
+		}
+		if strings.EqualFold(request.Header.Get("Upgrade"), "websocket") {
+			forwarded.request.Body = nil
+			forwarded.request.GetBody = nil
+		}
+		response, closeConnection, err := p.forwardLocalMITMRequestWithContext(
+			request, scheme, meta, forwarded,
+		)
+		if err != nil {
+			_, _ = io.WriteString(connection, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+			return
+		}
+		if response.StatusCode == http.StatusSwitchingProtocols {
+			p.relayLocalMITMUpgrade(
+				ctx,
+				connection,
+				reader,
+				response,
+				meta,
+				forwarded,
+			)
+			return
+		}
+		closeConnection = prepareLocalMITMHTTP1Response(response, closeConnection)
+		if err := response.Write(connection); err != nil {
+			_ = response.Body.Close()
+			return
+		}
+		_ = response.Body.Close()
+		if closeConnection || request.Close {
+			return
+		}
+	}
+}
+
+// The origin transport prefers HTTP/2, while this path serves a client that
+// negotiated HTTP/1.1. http.Response.Write preserves the upstream protocol
+// version, which writes an invalid "HTTP/2.0" status line and omits chunked
+// framing when the upstream HTTP/2 response has no Content-Length. Normalize
+// the response to the protocol actually used on the client connection so Go
+// applies valid HTTP/1.1 framing and connection semantics. It returns whether
+// the downstream connection must close after the response is written.
+func prepareLocalMITMHTTP1Response(response *http.Response, closeConnection bool) bool {
+	if response.Close {
+		closeConnection = true
+	}
+	for _, value := range response.Header.Values("Connection") {
+		for _, token := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "close") {
+				closeConnection = true
+			}
+		}
+	}
+	// Hop-by-hop headers from the origin describe the Guard-to-origin
+	// connection, not the client-to-Guard connection. In particular, leaving
+	// an upstream "Connection: close" header on a persistent downstream
+	// response tells clients to wait for EOF that the proxy does not send.
+	removeHopHeaders(response.Header)
+	response.Proto = "HTTP/1.1"
+	response.ProtoMajor = 1
+	response.ProtoMinor = 1
+	response.Close = closeConnection
+	if response.ContentLength < 0 && response.Body != nil && response.Body != http.NoBody &&
+		response.StatusCode >= 200 && response.StatusCode != http.StatusNoContent &&
+		response.StatusCode != http.StatusNotModified &&
+		(response.Request == nil || response.Request.Method != http.MethodHead) &&
+		!chunkedEncoding(response.TransferEncoding) {
+		// Response.Write does not choose chunked framing automatically when
+		// ContentLength is unknown. Without an explicit final chunk a client
+		// cannot tell that the response ended while the connection is kept
+		// alive for another request.
+		response.TransferEncoding = []string{"chunked"}
+	}
+	return closeConnection
+}
+
+func chunkedEncoding(encodings []string) bool {
+	for _, encoding := range encodings {
+		if strings.EqualFold(strings.TrimSpace(encoding), "chunked") {
+			return true
+		}
+	}
+	return false
+}
+
+func localMITMExpectsContinue(request *http.Request) bool {
+	if request == nil {
+		return false
+	}
+	for _, value := range request.Header.Values("Expect") {
+		for _, token := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "100-continue") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *Proxy) handleLocalPlainConnect(
+	w http.ResponseWriter,
+	request *http.Request,
+	target string,
+	process telemetry.ProcessInfo,
+) {
+	clientConn, readWriter, err := p.hijackOnce(w, request)
+	if err != nil {
+		http.Error(w, "connection hijacking is unavailable", http.StatusInternalServerError)
+		return
+	}
+	if !alreadyResponded(request) {
+		if _, err := io.WriteString(readWriter, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			_ = clientConn.Close()
+			return
+		}
+		if err := readWriter.Flush(); err != nil {
+			_ = clientConn.Close()
+			return
+		}
+		markResponded(request)
+	}
+	destination := strings.TrimSpace(request.Header.Get(protocol.HeaderDestination))
+	if destination == "" {
+		destination = target
+	}
+	ctx := context.WithValue(
+		context.WithoutCancel(request.Context()),
+		resolvedProcessIdentityContextKey{},
+		telemetry.ApplicationIdentity(process),
+	)
+	ctx = withOriginalUpstreamProxy(ctx, request)
+	p.serveLocalMITMHTTP1(
+		ctx,
+		streamio.NewBufferedConn(clientConn, readWriter.Reader),
+		newLocalPlainMITMConnection(
+			target,
+			destination,
+			localMITMSource(request),
+			process,
+		),
+		"http",
+	)
+}
+
+func newLocalPlainMITMConnection(
+	target string,
+	destination string,
+	source string,
+	process telemetry.ProcessInfo,
+) localMITMConnection {
+	return localMITMConnection{
+		target: target, destination: destination, source: source,
+		process: telemetry.ApplicationIdentity(process),
+		origin:  &localMITMOriginState{}, classifiers: &localMITMSessionClassifiers{},
+	}
+}
+
+func localMITMSource(request *http.Request) string {
+	if request == nil {
+		return ""
+	}
+	if source := strings.TrimSpace(request.Header.Get(protocol.HeaderSource)); source != "" {
+		return source
+	}
+	return request.RemoteAddr
+}
+
+func (p *Proxy) serveLocalMITMHTTP2(
+	ctx context.Context,
+	connection net.Conn,
+	meta localMITMConnection,
+) {
+	server := &http2.Server{
+		MaxConcurrentStreams: 256,
+		IdleTimeout:          2 * time.Minute,
+	}
+	server.ServeConn(connection, &http2.ServeConnOpts{
+		Context: ctx,
+		Handler: http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			defer p.recoverInternalFailure("HTTP/2 local MITM stream")
+			response, _, err := p.forwardLocalMITMRequest(request, "https", meta)
+			if err != nil {
+				http.Error(writer, "local MITM upstream failed", http.StatusBadGateway)
+				return
+			}
+			defer response.Body.Close()
+			removeHopHeaders(response.Header)
+			for key, values := range response.Header {
+				for _, value := range values {
+					writer.Header().Add(key, value)
+				}
+			}
+			writer.WriteHeader(response.StatusCode)
+			_, _ = copyLocalMITMResponse(writer, response.Body)
+		}),
+	})
+}
+
+func copyLocalMITMResponse(writer http.ResponseWriter, body io.Reader) (int64, error) {
+	flusher, _ := writer.(http.Flusher)
+	buffer := make([]byte, 32<<10)
+	var total int64
+	for {
+		count, readErr := body.Read(buffer)
+		if count > 0 {
+			written, writeErr := writer.Write(buffer[:count])
+			total += int64(written)
+			if writeErr != nil {
+				return total, writeErr
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return total, nil
+			}
+			return total, readErr
+		}
+	}
+}
+
+func (p *Proxy) forwardLocalMITMRequest(
+	request *http.Request,
+	scheme string,
+	meta localMITMConnection,
+) (*http.Response, bool, error) {
+	return p.forwardLocalMITMRequestWithContext(request, scheme, meta, nil)
+}
+
+func (p *Proxy) forwardLocalMITMRequestWithContext(
+	request *http.Request,
+	scheme string,
+	meta localMITMConnection,
+	forwardContext *localMITMForwardContext,
+) (*http.Response, bool, error) {
+	host := normalizeLocalMITMHost(request.Host)
+	if host == "" {
+		host = normalizeLocalMITMHost(meta.target)
+	}
+	if host == "" {
+		return nil, true, errors.New("HTTP request host is unavailable")
+	}
+	target := meta.target
+	if _, _, err := net.SplitHostPort(target); err != nil {
+		port := "443"
+		if strings.EqualFold(strings.TrimSpace(scheme), "http") {
+			port = "80"
+		}
+		target = net.JoinHostPort(host, port)
+	}
+	if isWebSocketHandshake(request) {
+		enableLocalMITMWebSocketInspection(request)
+	}
+	webSocket := isWebSocketHandshake(request)
+	sessionIdentity := p.aiChatSessionIdentity(request, meta.process)
+	chatSessionID := strings.TrimSpace(
+		request.Header.Get(protocol.HeaderChatSessionID),
+	)
+	classifier := meta.classifier
+	if classifier == nil {
+		classifier = meta.classifiers.forRequest(
+			request.Method,
+			host,
+			request.URL.Path,
+			webSocket,
+		)
+	}
+	if forwardContext != nil {
+		forwardContext.host = host
+		forwardContext.target = target
+		forwardContext.scheme = scheme
+		forwardContext.classifier = classifier
+		if forwardContext.request == nil {
+			forwardContext.request = request.Clone(request.Context())
+		}
+	}
+	reservation, classification, inspect := classifier.beginRequest()
+	var sample []byte
+	var inspectionBody []byte
+	inspectionDecoded := false
+	inspectionTruncated := false
+	var body io.ReadCloser
+	sampleComplete := false
+	var requestContent telemetry.RequestContentAnalysis
+	requestContentAnalyzed := false
+	var incrementInspection *aiRequestIncrementInspection
+	var incrementPlan *aiRequestIncrementPlan
+	incrementPending := false
+	incrementSubmitted := false
+	incrementStateKey := ""
+	defer func() {
+		if incrementPending && !incrementSubmitted {
+			p.finishIncrementalAIAudit(incrementStateKey, false)
+		}
+	}()
+	if inspect {
+		var bodyErr error
+		var truncated bool
+		sample, body, truncated, bodyErr = sampleLocalMITMRequest(
+			request.Body,
+			request.ContentLength,
+			reservation.limit(),
+			localMITMSampleNoProgressReads,
+		)
+		if bodyErr != nil {
+			classification = reservation.finish(0, aitraffic.Result{
+				Class:      aitraffic.ClassNonAI,
+				Confidence: aitraffic.ConfidenceConfirmed,
+				Reason:     "request body could not be inspected; no known model message schema matched",
+			}, host)
+			return nil, true, fmt.Errorf("sample request body: %w", bodyErr)
+		}
+		request.Body = body
+		inspectionBody = sample
+		if len(sample) > 0 {
+			if decoded, decodedTruncated, ok := decodeCapturedAIResponse(
+				sample, request.Header.Get("Content-Encoding"),
+			); ok {
+				inspectionBody = decoded
+				inspectionDecoded = true
+				inspectionTruncated = decodedTruncated
+			}
+		}
+		sampleComplete = !truncated &&
+			(request.ContentLength < 0 ||
+				int64(len(sample)) == request.ContentLength)
+		if sampleComplete && inspectionDecoded &&
+			plainLocalMITMContentEncoding(request.Header.Get("Content-Encoding")) {
+			incrementInspection, _ = inspectAIRequestIncrementWithIdentity(
+				request, host, inspectionBody, sessionIdentity,
+			)
+			if plan, ok := p.tryAcquireAIIncrementalRequest(incrementInspection); ok {
+				classification = plan.classification
+				incrementPlan = &plan
+				incrementPending = true
+				incrementStateKey = plan.stateKey
+				if strings.TrimSpace(
+					request.Header.Get(protocol.HeaderChatSessionID),
+				) == "" && incrementInspection.sessionID != "" {
+					request.Header.Set(
+						protocol.HeaderChatSessionID,
+						incrementInspection.sessionID,
+					)
+				}
+			}
+		}
+		if incrementPlan == nil {
+			classifyBody := sample
+			if inspectionDecoded {
+				classifyBody = inspectionBody
+			}
+			classification = aitraffic.Classify(aitraffic.Request{
+				Method: request.Method, Host: host, Path: request.URL.Path,
+				Accept:        request.Header.Get("Accept"),
+				ContentType:   request.Header.Get("Content-Type"),
+				UserAgent:     request.Header.Get("User-Agent"),
+				Body:          classifyBody,
+				BodyTruncated: truncated || inspectionTruncated,
+				WebSocket:     webSocket,
+			})
+		}
+		if webSocket && classification.Class != aitraffic.ClassAI {
+			classification = reservation.finishDeferred(len(sample), classification, host)
+		} else {
+			classification = reservation.finish(len(sample), classification, host)
+		}
+	}
+	if forwardContext != nil && webSocket {
+		forwardContext.inspectWebSocket = classifier.streamInspectionPending()
+	}
+	defer func() {
+		if body != nil {
+			_ = body.Close()
+		}
+	}()
+	if classification.Class == aitraffic.ClassAI {
+		if sampleComplete && incrementPlan == nil {
+			requestContent = telemetry.AnalyzeRequestContent(inspectionBody)
+			requestContent.Truncated = requestContent.Truncated || inspectionTruncated
+			requestContentAnalyzed = true
+		}
+		sessionID := chatSessionID
+		if sessionID == "" && incrementInspection != nil {
+			sessionID = incrementInspection.sessionID
+		}
+		if sessionID == "" {
+			for _, name := range []string{
+				"X-Session-ID", "X-Codex-Session-ID", "X-OpenAI-Session-ID",
+				"X-Conversation-ID", "Session-ID", "session_id",
+				"conversation_id", "thread_id",
+			} {
+				if value := strings.TrimSpace(request.Header.Get(name)); value != "" && len(value) <= 256 {
+					sessionID = value
+					break
+				}
+			}
+		}
+		if sessionID == "" {
+			if requestContentAnalyzed {
+				sessionID = requestContent.SessionID
+			} else {
+				sessionID = telemetry.RequestSessionID(inspectionBody)
+			}
+		}
+		if sessionID == "" && len(inspectionBody) > 0 {
+			sessionID = deriveAIChatSessionID(
+				request, host, inspectionBody, sessionIdentity,
+			)
+		}
+		if sessionID != "" {
+			chatSessionID = sessionID
+			request.Header.Set(protocol.HeaderChatSessionID, sessionID)
+		}
+	}
+	if p.config.Telemetry != nil && classification.Class == aitraffic.ClassAI {
+		p.config.Telemetry.RecordNetworkAIAsset(
+			host,
+			classification.Provider,
+			classification.Protocol,
+			meta.process,
+			classification.Reason,
+			classification.Evidence,
+			time.Now().UTC(),
+		)
+	}
+	route := "local_direct"
+	if classification.Class == aitraffic.ClassAI {
+		if p.localGatewayPathAvailable() {
+			route = "local_ai_gateway"
+		} else {
+			route = "local_ai_fallback"
+			log.Printf(
+				"local AI route: management path unavailable; forwarding directly host=%q process=%q",
+				host, meta.process.Executable,
+			)
+		}
+	}
+	flowID := flowid.NewFallback()
+	if forwardContext != nil {
+		forwardContext.classification = classification
+		forwardContext.flowID = flowID
+		forwardContext.route = route
+	}
+	if p.config.Telemetry != nil {
+		p.config.Telemetry.BeginWithOptions(flowID, telemetry.BeginOptions{
+			Mode: "local_mitm", Route: route, Protocol: scheme,
+			Source: meta.source, Destination: target,
+			GuardEndpoint: p.config.GatewayAddress,
+			Process:       meta.process, Method: request.Method,
+			Host: host, Path: request.URL.Path,
+		})
+		p.config.Telemetry.SetClassification(
+			flowID, string(classification.Class),
+			string(classification.Confidence), classification.Reason,
+			classification.Evidence, route,
+		)
+		if classification.Class == aitraffic.ClassAI {
+			if sessionID := strings.TrimSpace(request.Header.Get(protocol.HeaderChatSessionID)); sessionID != "" {
+				p.config.Telemetry.SetChatSessionID(flowID, sessionID)
+			}
+			if requestContentAnalyzed {
+				p.config.Telemetry.SetAIContent(flowID, telemetry.AIContent{
+					Model: requestContent.Model, RequestPreview: requestContent.Preview,
+					RequestStructure: requestContent.Structure,
+					Truncated:        requestContent.Truncated,
+				})
+			}
+		}
+		p.config.Telemetry.UpdateProcess(flowID, meta.process)
+	}
+	started := time.Now()
+	var requestCounter *localMITMRequestBodyCounter
+	provider := strings.TrimSpace(classification.Provider)
+	if provider == "" {
+		provider = host
+	}
+	aiProtocol := strings.TrimSpace(classification.Protocol)
+	requestAuditBytes := request.ContentLength
+	var requestAuditBody []byte
+	var requestAuditTruncated bool
+	var requestAuditIncremental bool
+	var requestAuditMessageCount int
+	var requestAuditDeltaStateKey string
+	var requestAuditCaptureID string
+	var requestAuditCaptureFile string
+	var requestAuditCaptureSHA256 string
+	var requestAuditCaptureBytes int64
+	var requestRegexResult *aimatch.Result
+	if classification.Class == aitraffic.ClassAI && request.Body != nil {
+		var captureErr error
+		if incrementPlan != nil {
+			requestAuditBody = incrementPlan.body
+			requestAuditIncremental = incrementPlan.incremental
+			requestAuditMessageCount = incrementPlan.messageCount
+			requestAuditDeltaStateKey = incrementPlan.stateKey
+		} else if sampleComplete {
+			// The classifier already read the complete body and installed a
+			// replay reader. Reuse those bytes instead of consuming the replay
+			// and copying the same multi-megabyte request a second time.
+			requestAuditBody = sample
+			requestAuditTruncated = false
+		} else {
+			body, restored, truncated, bodyErr := bufferLocalMITMBodyForAudit(
+				request.Body,
+				localMITMRequestCaptureBytes,
+			)
+			request.Body = restored
+			requestAuditBody = body
+			requestAuditTruncated = truncated
+			captureErr = bodyErr
+		}
+		requestAnalysisBody := inspectionBody
+		requestAnalysisTruncated := inspectionTruncated
+		requestAnalysisDecoded := sampleComplete && inspectionDecoded
+		if incrementPlan != nil {
+			// Incremental plans replace the full request with only the
+			// messages appended to the baseline.
+			requestAnalysisBody = requestAuditBody
+			requestAnalysisTruncated = requestAuditTruncated
+			requestAnalysisDecoded = true
+		}
+		if !requestAnalysisDecoded {
+			if decoded, decodedTruncated, ok := decodeCapturedAIResponse(
+				requestAuditBody, request.Header.Get("Content-Encoding"),
+			); ok {
+				requestAnalysisBody = decoded
+				requestAnalysisTruncated = decodedTruncated
+				requestAnalysisDecoded = true
+			}
+		}
+		if !incrementPending && !requestAuditTruncated {
+			if incrementInspection == nil &&
+				plainLocalMITMContentEncoding(request.Header.Get("Content-Encoding")) {
+				incrementInspection, _ = inspectAIRequestIncrementWithIdentity(
+					request, host, requestAuditBody, sessionIdentity,
+				)
+			}
+			if plan, ok := p.tryAcquireAIIncrementalRequest(incrementInspection); ok {
+				incrementPlan = &plan
+				incrementPending = true
+				incrementStateKey = plan.stateKey
+				requestAuditBody = plan.body
+				requestAuditIncremental = plan.incremental
+				requestAuditMessageCount = plan.messageCount
+				requestAuditDeltaStateKey = plan.stateKey
+				if strings.TrimSpace(
+					request.Header.Get(protocol.HeaderChatSessionID),
+				) == "" && incrementInspection.sessionID != "" {
+					request.Header.Set(
+						protocol.HeaderChatSessionID,
+						incrementInspection.sessionID,
+					)
+				}
+			}
+		}
+		if chatSessionID == "" && !requestAuditTruncated &&
+			strings.TrimSpace(
+				request.Header.Get(protocol.HeaderChatSessionID),
+			) == "" {
+			identityBody := requestAuditBody
+			if requestAnalysisDecoded {
+				identityBody = requestAnalysisBody
+			}
+			chatSessionID = deriveAIChatSessionID(
+				request, host, identityBody, sessionIdentity,
+			)
+			if chatSessionID != "" {
+				request.Header.Set(
+					protocol.HeaderChatSessionID,
+					chatSessionID,
+				)
+			}
+		}
+		if requestAuditBytes < 0 {
+			if incrementInspection != nil && incrementInspection.bodyBytes > 0 {
+				requestAuditBytes = int64(incrementInspection.bodyBytes)
+			} else {
+				requestAuditBytes = int64(len(requestAuditBody))
+			}
+		}
+		if captureErr != nil {
+			log.Printf(
+				"local AI request capture failed host=%q: %v; continuing locally",
+				host,
+				captureErr,
+			)
+		}
+		if !requestContentAnalyzed {
+			analysisBody := requestAuditBody
+			if requestAnalysisDecoded {
+				analysisBody = requestAnalysisBody
+			}
+			requestContent = telemetry.AnalyzeRequestContent(analysisBody)
+			requestContent.Truncated =
+				requestContent.Truncated || requestAnalysisTruncated
+			requestContentAnalyzed = true
+		}
+		requestStructure := requestContent.Structure
+		if p.config.Telemetry != nil && (!sampleComplete || incrementPlan != nil) {
+			p.config.Telemetry.SetAIContent(flowID, telemetry.AIContent{
+				Model:            requestContent.Model,
+				RequestPreview:   requestContent.Preview,
+				RequestStructure: requestStructure,
+				Truncated:        requestAuditTruncated || requestContent.Truncated,
+			})
+			if sessionID := requestContent.SessionID; sessionID != "" {
+				chatSessionID = sessionID
+				p.config.Telemetry.SetChatSessionID(flowID, sessionID)
+				request.Header.Set(protocol.HeaderChatSessionID, sessionID)
+			}
+		}
+		reason := ""
+		if captureErr != nil {
+			reason = "request_capture_error"
+		} else if requestAuditTruncated {
+			reason = "request_capture_truncated"
+		}
+		requestMatchHeaders := localAIAuditHeaders(request.Header)
+		requestMatchBody, requestDecodeErr := decodeLocalAIReportBody(
+			requestAuditBody, requestMatchHeaders,
+		)
+		if requestDecodeErr != nil {
+			reason = "request_decode_unavailable"
+		}
+		requestMatchComplete := !requestAuditTruncated &&
+			captureErr == nil && requestDecodeErr == nil
+		requestMatchSHA256 := ""
+		if requestMatchComplete {
+			requestMatchSHA256 = localContentSHA256(requestMatchBody)
+		}
+		result := localAIReportRegexResult(
+			flowID+":request", aimatch.DirectionRequest, aiProtocol,
+			requestMatchBody, nil, requestMatchHeaders, nil, 0,
+			requestMatchComplete, reason, requestMatchSHA256,
+		)
+		requestRegexResult = &result
+		if p.config.Telemetry != nil {
+			p.config.Telemetry.SetAIRequestMatch(flowID, &result)
+		}
+		if requestAuditTruncated && captureErr == nil {
+			restoredBody, capturedRequest, captured, captureErr :=
+				p.captureCompleteRequestBody(
+					request.Body, flowID+":request",
+					request.Header.Get("Content-Encoding"),
+				)
+			request.Body = restoredBody
+			if captureErr != nil {
+				log.Printf(
+					"local AI request lossless capture failed flow=%q: %v; forwarding restored request and reporting coverage gap",
+					flowID, captureErr,
+				)
+				requestAuditBody = nil
+				requestAuditTruncated = true
+			} else if captured {
+				requestAuditBody = nil
+				requestAuditBytes = capturedRequest.Bytes
+				requestAuditTruncated = false
+				requestAuditCaptureID = capturedRequest.ID
+				requestAuditCaptureFile = capturedRequest.Path
+				requestAuditCaptureSHA256 = capturedRequest.SHA256
+				if capturedRequest.Bytes <= localAIAuditPostCaptureInspectBytes {
+					inspectedBody, readErr := os.ReadFile(capturedRequest.Path)
+					if readErr != nil {
+						log.Printf(
+							"read captured AI request for inspection flow=%q: %v",
+							flowID, readErr,
+						)
+					} else {
+						if incrementInspection == nil {
+							incrementInspection, _ =
+								inspectDecodedAIRequestIncrementWithIdentity(
+									request, host, inspectedBody, sessionIdentity,
+								)
+						}
+						if chatSessionID == "" {
+							if incrementInspection != nil {
+								chatSessionID = incrementInspection.sessionID
+							}
+							if chatSessionID == "" {
+								chatSessionID = deriveAIChatSessionID(
+									request, host, inspectedBody, sessionIdentity,
+								)
+							}
+						}
+						if !incrementPending && incrementInspection != nil {
+							if plan, ok := p.tryAcquireAIIncrementalRequest(
+								incrementInspection,
+							); ok {
+								incrementPlan = &plan
+								incrementPending = true
+								incrementStateKey = plan.stateKey
+								requestAuditBody = plan.body
+								requestAuditIncremental = plan.incremental
+								requestAuditMessageCount = plan.messageCount
+								requestAuditDeltaStateKey = plan.stateKey
+								requestAuditTruncated = false
+								requestAuditCaptureID = ""
+								requestAuditCaptureFile = ""
+								requestAuditCaptureSHA256 = ""
+							}
+						}
+					}
+				}
+				if chatSessionID == "" {
+					if captureFile, openErr := openLocalAICapture(capturedRequest); openErr == nil {
+						chatSessionID = deriveAIChatSessionIDFromReader(
+							captureFile, request, host, sessionIdentity,
+						)
+						_ = captureFile.Close()
+					} else {
+						log.Printf(
+							"open captured AI request for session identity flow=%q: %v",
+							flowID, openErr,
+						)
+					}
+				}
+				if chatSessionID != "" {
+					request.Header.Set(
+						protocol.HeaderChatSessionID, chatSessionID,
+					)
+					if p.config.Telemetry != nil {
+						p.config.Telemetry.SetChatSessionID(
+							flowID, chatSessionID,
+						)
+					}
+				}
+				capture := aimatch.Capture{
+					ID: flowID + ":request", Direction: aimatch.DirectionRequest,
+					Protocol: aiProtocol, ContentType: request.Header.Get("Content-Type"),
+					Complete:      true,
+					ContentSHA256: capturedRequest.SHA256,
+				}
+				if result, matchErr := analyzeLocalAICaptureRegex(
+					capturedRequest.Path, capture, requestMatchHeaders, nil, 0,
+				); matchErr == nil {
+					if p.config.Telemetry != nil {
+						p.config.Telemetry.SetAIRequestMatch(flowID, &result)
+					}
+					requestRegexResult = &result
+				} else {
+					log.Printf("stream complete AI request for local match flow=%q failed: %v", flowID, matchErr)
+				}
+			}
+		}
+		if captureErr != nil && requestAuditCaptureID == "" {
+			requestAuditBody = nil
+			requestAuditTruncated = true
+		}
+		if !incrementPending && incrementInspection != nil {
+			incrementStateKey, requestAuditMessageCount =
+				p.reserveFullAIAuditBaseline(incrementInspection, classification)
+			if incrementStateKey != "" {
+				incrementPending = true
+				requestAuditDeltaStateKey = incrementStateKey
+				requestAuditIncremental = false
+			}
+		}
+		if requestAuditCaptureID == "" &&
+			!requestAuditTruncated &&
+			len(requestAuditBody) > localAIAuditInlineBodyBytes &&
+			(strings.TrimSpace(request.Header.Get("Content-Encoding")) == "" ||
+				strings.EqualFold(strings.TrimSpace(request.Header.Get("Content-Encoding")), "identity")) {
+			capturedRequest, captureErr := p.writeLocalAICapture(
+				flowID+":request", bytes.NewReader(requestAuditBody),
+			)
+			if captureErr != nil {
+				log.Printf(
+					"local AI request report capture failed flow=%q: %v; keeping bounded inline report",
+					flowID, captureErr,
+				)
+			} else {
+				requestAuditBody = nil
+				requestAuditTruncated = false
+				requestAuditCaptureID = capturedRequest.ID
+				requestAuditCaptureFile = capturedRequest.Path
+				requestAuditCaptureSHA256 = capturedRequest.SHA256
+				requestAuditCaptureBytes = capturedRequest.Bytes
+			}
+		}
+		report := localAIAuditReport(
+			request,
+			host,
+			scheme,
+			target,
+			flowID,
+			flowID,
+			protocol.AIAuditPhaseRequest,
+			provider,
+			aiProtocol,
+			requestAuditBody,
+			requestAuditBytes,
+			requestAuditTruncated,
+		)
+		if chatSessionID != "" {
+			report.ChatSessionID = chatSessionID
+		}
+		report.RequestCaptureID = requestAuditCaptureID
+		report.RequestCaptureFile = requestAuditCaptureFile
+		report.RequestCaptureSHA256 = requestAuditCaptureSHA256
+		report.RequestCaptureBytes = requestAuditCaptureBytes
+		if requestRegexResult != nil && requestRegexResult.ContentSHA256 != "" {
+			report.AIRegexResults = append(report.AIRegexResults, *requestRegexResult)
+		}
+		report.RequestIncremental = requestAuditIncremental
+		report.RequestMessageCount = requestAuditMessageCount
+		if p.localAIAuditWaitEnabled() && p.localGatewayPathAvailable() {
+			outcome := p.submitLocalAIAudit(request.Context(), request, report)
+			p.finishIncrementalAIAudit(requestAuditDeltaStateKey, outcome.delivered())
+			incrementSubmitted = true
+			if outcome.blocked() {
+				if p.config.Telemetry != nil {
+					p.config.Telemetry.End(flowID, telemetry.EndOptions{
+						State:        "closed",
+						Route:        route,
+						StatusCode:   http.StatusForbidden,
+						RequestBytes: requestAuditBytes,
+						Error:        outcome.Reason,
+					})
+				}
+				return blockedLocalAIResponse(request, outcome.Reason), request.Close, nil
+			}
+		} else {
+			if len(report.RequestBody) > localAIAuditAsyncBodyBytes {
+				report.RequestBody = report.RequestBody[:localAIAuditAsyncBodyBytes]
+				report.RequestTruncated = true
+			}
+			p.queueLocalAIAudit(request, report, requestAuditDeltaStateKey)
+			incrementSubmitted = true
+		}
+	}
+	// HTTP/2's server sends the interim response when the inbound body is first
+	// read. By this point the bounded probe/audit has completed, so the outgoing
+	// origin request must not repeat the Expect negotiation.
+	request.Header.Del("Expect")
+	if request.Body != nil {
+		requestCounter = &localMITMRequestBodyCounter{ReadCloser: request.Body}
+		request.Body = requestCounter
+	}
+	var response *http.Response
+	var err error
+	if route == "local_direct" {
+		response, err = p.roundTripLocalOriginWithDestination(
+			request,
+			scheme,
+			target,
+			meta.destination,
+			meta.origin,
+		)
+	} else {
+		response, err = p.roundTripLocalOriginWithDestination(
+			request,
+			scheme,
+			target,
+			meta.destination,
+			meta.origin,
+		)
+	}
+	requestBytes := int64(len(sample))
+	if requestCounter != nil && requestCounter.bytes.Load() > requestBytes {
+		requestBytes = requestCounter.bytes.Load()
+	}
+	if err != nil {
+		originTLSIncompatible := isOriginTLSCompatibilityFailure(err)
+		if originTLSIncompatible && p.config.OriginTLSIncompatibleHandler != nil {
+			p.config.OriginTLSIncompatibleHandler(host, meta.process)
+		}
+		if route == "local_direct" &&
+			!clientRequestCanceled(request, err) &&
+			!originTLSIncompatible &&
+			localMITMOriginFailureRequiresFailOpen(err) {
+			p.noteNetworkWideFailure(
+				"local MITM origin connection failed for "+target+": "+err.Error(),
+				meta.process,
+				target,
+			)
+		}
+		if p.config.Telemetry != nil {
+			state := "error"
+			errorText := err.Error()
+			if clientRequestCanceled(request, err) {
+				// Browser/application cancellation (navigation, superseded SSE,
+				// tab close) is a normal terminal event, not an abnormal AI
+				// session. Keep it visible as closed without raising a red
+				// group-level error.
+				state = "closed"
+				errorText = ""
+			}
+			p.config.Telemetry.End(flowID, telemetry.EndOptions{
+				State: state, Route: route, RequestBytes: requestBytes, Error: errorText,
+			})
+		}
+		return nil, true, err
+	}
+	if classification.Class == aitraffic.ClassAI &&
+		response != nil &&
+		response.Body != nil &&
+		response.Body != http.NoBody &&
+		response.StatusCode != http.StatusSwitchingProtocols &&
+		p.localAIAuditWaitEnabled() &&
+		p.localGatewayPathAvailable() {
+		contentEncoding := response.Header.Get("Content-Encoding")
+		responseAuditBody, responseCapture, responseCaptured, captureErr :=
+			p.captureCompleteResponseBeforeDelivery(
+				response, flowID+":response", contentEncoding,
+				localMITMResponseSampleBytes,
+			)
+		responseTruncated := !responseCaptured
+		decodedResponse := responseCaptured
+		responseCaptureID := ""
+		responseCaptureFile := ""
+		responseCaptureSHA256 := ""
+		if responseCaptured && responseCapture.Bytes <= int64(localAIAuditInlineBodyBytes) {
+			_ = os.Remove(responseCapture.Path)
+			responseTruncated = false
+		} else if responseCaptured {
+			responseTruncated = responseCapture.Bytes > int64(len(responseAuditBody))
+			responseCaptureID = responseCapture.ID
+			responseCaptureFile = responseCapture.Path
+			responseCaptureSHA256 = responseCapture.SHA256
+		}
+		if captureErr != nil {
+			log.Printf(
+				"local AI response complete capture failed host=%q: %v; no partial response will be reported",
+				host,
+				captureErr,
+			)
+		}
+		responseAuditBytes := response.ContentLength
+		if responseAuditBytes < 0 {
+			responseAuditBytes = int64(len(responseAuditBody))
+		}
+		report := localAIAuditReport(
+			request,
+			host,
+			scheme,
+			target,
+			flowID,
+			flowID,
+			protocol.AIAuditPhaseResponse,
+			provider,
+			aiProtocol,
+			requestAuditBody,
+			requestAuditBytes,
+			requestAuditTruncated,
+		)
+		if chatSessionID != "" {
+			report.ChatSessionID = chatSessionID
+		}
+		report.RequestCaptureID = requestAuditCaptureID
+		report.RequestCaptureFile = requestAuditCaptureFile
+		report.RequestCaptureSHA256 = requestAuditCaptureSHA256
+		report.ResponseCaptureID = responseCaptureID
+		report.ResponseCaptureFile = responseCaptureFile
+		report.ResponseCaptureSHA256 = responseCaptureSHA256
+		if responseCaptured {
+			report.ResponseCaptureBytes = responseCapture.Bytes
+		}
+		report.RequestIncremental = requestAuditIncremental
+		report.RequestMessageCount = requestAuditMessageCount
+		report.ResponseStatusCode = response.StatusCode
+		report.ResponseHeaders = localAIAuditHeaders(response.Header)
+		if decodedResponse {
+			delete(report.ResponseHeaders, "Content-Encoding")
+			decodedLength := int64(len(responseAuditBody))
+			if responseCaptured {
+				decodedLength = responseCapture.Bytes
+			}
+			report.ResponseHeaders["Content-Length"] = []string{strconv.FormatInt(decodedLength, 10)}
+		}
+		reason := ""
+		if captureErr != nil {
+			reason = "response_capture_error"
+		} else if !decodedResponse {
+			reason = "response_decode_unavailable"
+		} else if responseTruncated {
+			reason = "response_capture_truncated"
+		}
+		analysisBody := responseAuditBody
+		analysisFile := ""
+		analysisComplete := decodedResponse && !responseTruncated && captureErr == nil
+		if responseCaptured {
+			analysisFile = responseCapture.Path
+			analysisComplete = true
+			reason = ""
+		}
+		var result aimatch.Result
+		if analysisFile != "" {
+			var matchErr error
+			result, matchErr = analyzeLocalAICaptureRegex(
+				analysisFile, aimatch.Capture{
+					ID: flowID + ":response", Direction: aimatch.DirectionResponse,
+					Protocol: aiProtocol, ContentType: response.Header.Get("Content-Type"),
+					Complete:      analysisComplete,
+					CaptureReason: reason, ContentSHA256: responseCaptureSHA256,
+				},
+				nil, localAIAuditHeaders(response.Header), response.StatusCode,
+			)
+			if matchErr != nil {
+				result = localAIReportRegexResult(
+					flowID+":response", aimatch.DirectionResponse, aiProtocol,
+					nil, nil, nil, localAIAuditHeaders(response.Header),
+					response.StatusCode, false, "capture_file_read_failed", "",
+				)
+			}
+		} else {
+			analysisHeaders := localAIAuditHeaders(response.Header)
+			if decodedResponse {
+				delete(analysisHeaders, "Content-Encoding")
+			}
+			responseMatchSHA256 := ""
+			if decodedResponse && !responseTruncated && captureErr == nil {
+				responseMatchSHA256 = localContentSHA256(analysisBody)
+			}
+			result = localAIReportRegexResult(
+				flowID+":response", aimatch.DirectionResponse, aiProtocol,
+				nil, analysisBody, nil, analysisHeaders, response.StatusCode,
+				analysisComplete, reason, responseMatchSHA256,
+			)
+		}
+		if p.config.Telemetry != nil {
+			p.config.Telemetry.SetAIResponseMatch(flowID, &result)
+		}
+		report.AIRegexResults = append(report.AIRegexResults, result)
+		if responseCaptureID == "" {
+			report.ResponseBody = responseAuditBody
+		}
+		if responseCaptured {
+			responseAuditBytes = responseCapture.Bytes
+		}
+		report.ResponseBodyBytes = responseAuditBytes
+		report.ResponseTruncated = responseTruncated
+		outcome := p.submitLocalAIAudit(request.Context(), request, report)
+		if outcome.blocked() {
+			_ = response.Body.Close()
+			if p.config.Telemetry != nil {
+				p.config.Telemetry.End(flowID, telemetry.EndOptions{
+					State:        "closed",
+					Route:        route,
+					StatusCode:   http.StatusForbidden,
+					RequestBytes: requestBytes,
+					Error:        outcome.Reason,
+				})
+			}
+			return blockedLocalAIResponse(request, outcome.Reason), request.Close, nil
+		}
+	}
+	if classification.Class == aitraffic.ClassAI &&
+		response != nil && response.Body != nil &&
+		shouldCaptureAIResponse(response.Header.Get("Content-Type"), response.Header.Get("Content-Encoding")) {
+		contentEncoding := response.Header.Get("Content-Encoding")
+		var responseCaptureStage *os.File
+		if captureStore, storeErr := p.localAICaptureStore(); storeErr == nil {
+			responseCaptureStage, storeErr = captureStore.Stage()
+			if storeErr != nil {
+				log.Printf("create AI response capture stage flow=%q failed: %v", flowID, storeErr)
+			}
+		} else {
+			log.Printf("open AI response capture store flow=%q failed: %v", flowID, storeErr)
+		}
+		response.Body = newLocalMITMCompleteResponseCapture(
+			response.Body,
+			localMITMResponseSampleBytes,
+			responseCaptureStage,
+			func(raw []byte, totalBytes int64, rawCapturePath string, captureComplete bool) {
+				body := []byte(nil)
+				decoded := false
+				truncated := true
+				responseCaptureID := ""
+				responseCaptureFile := ""
+				responseCaptureSHA256 := ""
+				analysisBody := body
+				analysisFile := ""
+				analysisComplete := false
+				if captureComplete && totalBytes > int64(localAIAuditInlineBodyBytes) {
+					capture, previewBody, captureErr := p.publishLocalAICaptureStream(
+						flowID+":response", rawCapturePath, contentEncoding,
+					)
+					_ = os.Remove(rawCapturePath)
+					if captureErr == nil {
+						body = previewBody
+						decoded = true
+						truncated = capture.Bytes > int64(len(previewBody))
+						responseCaptureID = capture.ID
+						responseCaptureFile = capture.Path
+						responseCaptureSHA256 = capture.SHA256
+						totalBytes = capture.Bytes
+						analysisFile = capture.Path
+						analysisComplete = true
+					} else {
+						log.Printf(
+							"publish complete AI response capture flow=%q failed: %v; no partial response will be reported",
+							flowID, captureErr,
+						)
+					}
+				} else if captureComplete {
+					_ = os.Remove(rawCapturePath)
+					var decodedTruncated bool
+					body, decodedTruncated, decoded = decodeCapturedAIResponse(raw, contentEncoding)
+					truncated = decodedTruncated
+					if !decoded {
+						body = append([]byte(nil), raw...)
+					}
+					analysisBody = body
+					analysisComplete = decoded && !truncated
+				} else if rawCapturePath != "" {
+					_ = os.Remove(rawCapturePath)
+				}
+				var responseRegexResult *aimatch.Result
+				if p.config.Telemetry != nil {
+					preview, _ := telemetry.ResponseContentPreview(body)
+					structure := telemetry.ResponseStructure(body, preview)
+					if decoded {
+						p.config.Telemetry.RecordAIResponse(
+							flowID,
+							preview,
+							structure,
+							truncated,
+							telemetry.AIUpstreamError(body),
+						)
+						if strings.Contains(strings.ToLower(host), "doubao.com") {
+							responseSessionID := telemetry.DoubaoResponseSessionID(body)
+							if responseSessionID != "" &&
+								(chatSessionID == "" || strings.HasPrefix(chatSessionID, "ai-session-")) {
+								chatSessionID = responseSessionID
+								request.Header.Set(protocol.HeaderChatSessionID, responseSessionID)
+								p.config.Telemetry.SetChatSessionID(flowID, responseSessionID)
+							}
+						}
+						if model := telemetry.ResponseModel(body); model != "" {
+							p.config.Telemetry.SetAIContent(flowID, telemetry.AIContent{
+								Model: model,
+							})
+						}
+					}
+				}
+				reason := ""
+				if !decoded {
+					reason = "response_decode_unavailable"
+				} else if !analysisComplete {
+					reason = "response_capture_truncated"
+				}
+				var result aimatch.Result
+				if analysisFile != "" {
+					var matchErr error
+					result, matchErr = analyzeLocalAICaptureRegex(
+						analysisFile, aimatch.Capture{
+							ID: flowID + ":response", Direction: aimatch.DirectionResponse,
+							Protocol: aiProtocol, ContentType: response.Header.Get("Content-Type"),
+							Complete:      analysisComplete,
+							CaptureReason: reason, ContentSHA256: responseCaptureSHA256,
+						},
+						nil, localAIAuditHeaders(response.Header), response.StatusCode,
+					)
+					if matchErr != nil {
+						result = localAIReportRegexResult(
+							flowID+":response", aimatch.DirectionResponse, aiProtocol,
+							nil, nil, nil, localAIAuditHeaders(response.Header),
+							response.StatusCode, false, "capture_file_read_failed", "",
+						)
+					}
+				} else {
+					analysisHeaders := localAIAuditHeaders(response.Header)
+					if decoded {
+						delete(analysisHeaders, "Content-Encoding")
+					}
+					responseMatchSHA256 := ""
+					if decoded && !truncated {
+						responseMatchSHA256 = localContentSHA256(analysisBody)
+					}
+					result = localAIReportRegexResult(
+						flowID+":response", aimatch.DirectionResponse, aiProtocol,
+						nil, analysisBody, nil, analysisHeaders, response.StatusCode,
+						analysisComplete, reason, responseMatchSHA256,
+					)
+				}
+				responseRegexResult = &result
+				if p.config.Telemetry != nil {
+					p.config.Telemetry.SetAIResponseMatch(flowID, &result)
+				}
+				if p.localAIAuditWaitEnabled() && p.localGatewayPathAvailable() {
+					return
+				}
+				report := localAIAuditReport(
+					request,
+					host,
+					scheme,
+					target,
+					flowID,
+					flowID,
+					protocol.AIAuditPhaseResponse,
+					provider,
+					aiProtocol,
+					requestAuditBody,
+					requestAuditBytes,
+					requestAuditTruncated,
+				)
+				if chatSessionID != "" {
+					report.ChatSessionID = chatSessionID
+				}
+				report.RequestCaptureID = requestAuditCaptureID
+				report.RequestCaptureFile = requestAuditCaptureFile
+				report.RequestCaptureSHA256 = requestAuditCaptureSHA256
+				if responseRegexResult != nil && responseRegexResult.ContentSHA256 != "" {
+					report.AIRegexResults = append(report.AIRegexResults, *responseRegexResult)
+				}
+				report.RequestIncremental = requestAuditIncremental
+				report.RequestMessageCount = requestAuditMessageCount
+				report.ResponseCaptureID = responseCaptureID
+				report.ResponseCaptureFile = responseCaptureFile
+				report.ResponseCaptureSHA256 = responseCaptureSHA256
+				if responseCaptureID != "" {
+					report.ResponseCaptureBytes = totalBytes
+				}
+				report.ResponseStatusCode = response.StatusCode
+				report.ResponseHeaders = localAIAuditHeaders(response.Header)
+				reportBody := body
+				if responseCaptureID == "" && len(reportBody) > localAIAuditAsyncBodyBytes {
+					reportBody = reportBody[:localAIAuditAsyncBodyBytes]
+					truncated = true
+				}
+				if decoded {
+					delete(report.ResponseHeaders, "Content-Encoding")
+				}
+				if responseCaptureID == "" {
+					report.ResponseBody = append([]byte(nil), reportBody...)
+				}
+				if totalBytes <= 0 {
+					totalBytes = response.ContentLength
+				}
+				if totalBytes < 0 {
+					totalBytes = int64(len(raw))
+				}
+				report.ResponseBodyBytes = totalBytes
+				report.ResponseTruncated = truncated
+				p.queueLocalAIAudit(request, report)
+			},
+		)
+	}
+	if response != nil && response.Body != nil &&
+		response.StatusCode != http.StatusSwitchingProtocols &&
+		response.ContentLength < 0 {
+		response.Body = newLocalMITMResponseCounter(
+			response.Body,
+			func(responseBytes int64) {
+				if p.config.Telemetry != nil {
+					p.config.Telemetry.UpdateResponseBytes(flowID, responseBytes)
+				}
+			},
+		)
+	}
+	if p.config.Telemetry != nil {
+		p.config.Telemetry.End(flowID, telemetry.EndOptions{
+			State: "closed", Route: route, StatusCode: response.StatusCode,
+			RequestBytes:  requestBytes,
+			ResponseBytes: int64(max(0, int(response.ContentLength))),
+		})
+		p.config.Telemetry.RecordLatency(flowID, time.Since(started))
+	}
+	return response, request.Close, nil
+}
+
+func terminalSessionID(body []byte) string {
+	// Only complete JSON is authoritative. Explicit request headers remain the
+	// earlier fallback for truncated or malformed bodies.
+	return telemetry.RequestSessionID(body)
+}
+
+type localMITMRequestBodyCounter struct {
+	io.ReadCloser
+	bytes atomic.Int64
+}
+
+type localMITMRequestCapture struct {
+	reader    io.ReadCloser
+	buffer    bytes.Buffer
+	limit     int
+	bytes     int64
+	truncated bool
+	mu        sync.Mutex
+	done      chan struct{}
+	doneOnce  sync.Once
+}
+
+func newLocalMITMRequestCapture(reader io.ReadCloser, limit int) *localMITMRequestCapture {
+	return &localMITMRequestCapture{reader: reader, limit: limit, done: make(chan struct{})}
+}
+
+func (capture *localMITMRequestCapture) Read(buffer []byte) (int, error) {
+	count, err := capture.reader.Read(buffer)
+	if count > 0 {
+		capture.mu.Lock()
+		capture.bytes += int64(count)
+		if remaining := capture.limit - capture.buffer.Len(); remaining > 0 {
+			take := min(count, remaining)
+			_, _ = capture.buffer.Write(buffer[:take])
+			if take < count {
+				capture.truncated = true
+			}
+		} else {
+			capture.truncated = true
+		}
+		capture.mu.Unlock()
+	}
+	if err != nil {
+		capture.finish()
+	}
+	return count, err
+}
+
+// Close is deliberately a no-op so a Gateway transport failure before body
+// delivery can still replay the same request through local fallback.
+func (capture *localMITMRequestCapture) Close() error {
+	capture.finish()
+	return nil
+}
+
+func (capture *localMITMRequestCapture) finish() {
+	capture.doneOnce.Do(func() { close(capture.done) })
+}
+
+func (capture *localMITMRequestCapture) Snapshot(ctx context.Context) ([]byte, int64, bool) {
+	if capture == nil {
+		return nil, 0, false
+	}
+	waitContext, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	select {
+	case <-capture.done:
+	case <-waitContext.Done():
+	}
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	return append([]byte(nil), capture.buffer.Bytes()...), capture.bytes, capture.truncated
+}
+
+type localMITMResponsePreview struct {
+	body    io.ReadCloser
+	buffer  bytes.Buffer
+	limit   int
+	bytes   int64
+	once    sync.Once
+	onClose func([]byte, int64)
+}
+
+type localMITMResponseCounter struct {
+	body   io.ReadCloser
+	bytes  atomic.Int64
+	once   sync.Once
+	onDone func(int64)
+}
+
+func newLocalMITMResponseCounter(
+	body io.ReadCloser,
+	onDone func(int64),
+) io.ReadCloser {
+	return &localMITMResponseCounter{body: body, onDone: onDone}
+}
+
+func (reader *localMITMResponseCounter) Read(buffer []byte) (int, error) {
+	count, err := reader.body.Read(buffer)
+	if count > 0 {
+		reader.bytes.Add(int64(count))
+	}
+	if errors.Is(err, io.EOF) {
+		reader.finish()
+	}
+	return count, err
+}
+
+func (reader *localMITMResponseCounter) Close() error {
+	reader.finish()
+	return reader.body.Close()
+}
+
+func (reader *localMITMResponseCounter) finish() {
+	reader.once.Do(func() {
+		if reader.onDone != nil {
+			reader.onDone(reader.bytes.Load())
+		}
+	})
+}
+
+func newLocalMITMResponsePreview(body io.ReadCloser, limit int, onClose func([]byte, int64)) io.ReadCloser {
+	return &localMITMResponsePreview{body: body, limit: limit, onClose: onClose}
+}
+
+func localContentSHA256(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+type localMITMCompleteResponseCapture struct {
+	body      io.ReadCloser
+	limit     int
+	preview   bytes.Buffer
+	stage     *os.File
+	stagePath string
+	total     int64
+	writeErr  error
+	once      sync.Once
+	onClose   func([]byte, int64, string, bool)
+}
+
+func newLocalMITMCompleteResponseCapture(
+	body io.ReadCloser,
+	limit int,
+	stage *os.File,
+	onClose func([]byte, int64, string, bool),
+) io.ReadCloser {
+	stagePath := ""
+	if stage != nil {
+		stagePath = stage.Name()
+	}
+	return &localMITMCompleteResponseCapture{
+		body: body, limit: limit, stage: stage, stagePath: stagePath, onClose: onClose,
+	}
+}
+
+func (reader *localMITMCompleteResponseCapture) Read(buffer []byte) (int, error) {
+	count, err := reader.body.Read(buffer)
+	if count > 0 {
+		reader.total += int64(count)
+		if reader.preview.Len() < reader.limit {
+			remaining := reader.limit - reader.preview.Len()
+			if count < remaining {
+				remaining = count
+			}
+			_, _ = reader.preview.Write(buffer[:remaining])
+		}
+		if reader.stage != nil && reader.writeErr == nil {
+			written, writeErr := reader.stage.Write(buffer[:count])
+			if writeErr != nil {
+				reader.writeErr = writeErr
+			} else if written != count {
+				reader.writeErr = io.ErrShortWrite
+			}
+		}
+	}
+	if errors.Is(err, io.EOF) {
+		reader.finish(true)
+	} else if err != nil {
+		reader.finish(false)
+	}
+	return count, err
+}
+
+func (reader *localMITMCompleteResponseCapture) Close() error {
+	reader.finish(false)
+	return reader.body.Close()
+}
+
+func (reader *localMITMCompleteResponseCapture) finish(readComplete bool) {
+	reader.once.Do(func() {
+		complete := readComplete && reader.writeErr == nil && reader.stage != nil
+		if reader.stage != nil {
+			if syncErr := reader.stage.Sync(); syncErr != nil {
+				complete = false
+				reader.writeErr = syncErr
+			}
+			if closeErr := reader.stage.Close(); closeErr != nil {
+				complete = false
+				reader.writeErr = closeErr
+			}
+		}
+		if reader.onClose != nil {
+			reader.onClose(
+				append([]byte(nil), reader.preview.Bytes()...),
+				reader.total, reader.stagePath, complete,
+			)
+		}
+		if !complete && reader.stagePath != "" {
+			_ = os.Remove(reader.stagePath)
+		}
+	})
+}
+
+func (reader *localMITMResponsePreview) Read(buffer []byte) (int, error) {
+	count, err := reader.body.Read(buffer)
+	if count > 0 {
+		reader.bytes += int64(count)
+		if reader.buffer.Len() < reader.limit {
+			remaining := reader.limit - reader.buffer.Len()
+			if count < remaining {
+				remaining = count
+			}
+			_, _ = reader.buffer.Write(buffer[:remaining])
+		}
+	}
+	if errors.Is(err, io.EOF) {
+		reader.finish()
+	}
+	return count, err
+}
+
+func (reader *localMITMResponsePreview) Close() error {
+	reader.finish()
+	return reader.body.Close()
+}
+
+func (reader *localMITMResponsePreview) finish() {
+	reader.once.Do(func() {
+		if reader.onClose != nil {
+			reader.onClose(
+				append([]byte(nil), reader.buffer.Bytes()...),
+				reader.bytes,
+			)
+		}
+	})
+}
+
+func shouldCaptureAIResponse(contentType, contentEncoding string) bool {
+	if !supportedAIResponseEncoding(contentEncoding) {
+		return false
+	}
+	contentType = strings.ToLower(contentType)
+	return strings.Contains(contentType, "json") ||
+		strings.Contains(contentType, "text/event-stream") ||
+		strings.HasPrefix(contentType, "text/")
+}
+
+func supportedAIResponseEncoding(value string) bool {
+	for _, encoding := range strings.Split(strings.ToLower(strings.TrimSpace(value)), ",") {
+		switch strings.TrimSpace(encoding) {
+		case "", "identity", "gzip", "x-gzip", "deflate", "zstd":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func plainLocalMITMContentEncoding(value string) bool {
+	value = strings.ToLower(strings.TrimSpace(value))
+	return value == "" || value == "identity"
+}
+
+func decodeCapturedAIResponse(raw []byte, contentEncoding string) ([]byte, bool, bool) {
+	encodings := strings.Split(strings.ToLower(strings.TrimSpace(contentEncoding)), ",")
+	decoded := raw
+	truncated := false
+	for index := len(encodings) - 1; index >= 0; index-- {
+		encoding := strings.TrimSpace(encodings[index])
+		switch encoding {
+		case "", "identity":
+			continue
+		case "gzip", "x-gzip":
+			reader, err := gzip.NewReader(bytes.NewReader(decoded))
+			if err != nil {
+				return nil, false, false
+			}
+			next, cut, ok := readBoundedAIResponse(reader)
+			_ = reader.Close()
+			if !ok {
+				return nil, false, false
+			}
+			truncated = truncated || cut
+			decoded = next
+		case "deflate":
+			reader, err := zlib.NewReader(bytes.NewReader(decoded))
+			if err == nil {
+				next, cut, ok := readBoundedAIResponse(reader)
+				_ = reader.Close()
+				if ok {
+					truncated = truncated || cut
+					decoded = next
+					continue
+				}
+			}
+			rawReader := flate.NewReader(bytes.NewReader(decoded))
+			next, cut, ok := readBoundedAIResponse(rawReader)
+			_ = rawReader.Close()
+			if !ok {
+				return nil, false, false
+			}
+			truncated = truncated || cut
+			decoded = next
+		case "zstd":
+			reader, err := zstd.NewReader(
+				bytes.NewReader(decoded),
+				zstd.WithDecoderMaxMemory(64<<20),
+				zstd.WithDecoderConcurrency(1),
+			)
+			if err != nil {
+				return nil, false, false
+			}
+			next, cut, ok := readBoundedAIResponse(reader)
+			reader.Close()
+			if !ok {
+				return nil, false, false
+			}
+			truncated = truncated || cut
+			decoded = next
+		default:
+			return nil, false, false
+		}
+	}
+	return decoded, truncated, len(decoded) > 0
+}
+
+func readBoundedAIResponse(reader io.Reader) ([]byte, bool, bool) {
+	limited := io.LimitReader(reader, localMITMResponseDecodeBytes+1)
+	decoded, err := io.ReadAll(limited)
+	truncated := false
+	if len(decoded) > localMITMResponseDecodeBytes {
+		decoded = decoded[:localMITMResponseDecodeBytes]
+		truncated = true
+	}
+	if len(decoded) == 0 && err != nil {
+		return nil, false, false
+	}
+	return decoded, truncated, true
+}
+
+func (reader *localMITMRequestBodyCounter) Read(buffer []byte) (int, error) {
+	count, err := reader.ReadCloser.Read(buffer)
+	reader.bytes.Add(int64(count))
+	return count, err
+}
+
+// A failed RoundTrip may close the body it was given. The wrapper's close is
+// deliberately a no-op so the terminal can still replay an untouched body
+// through its direct fallback. The original body is closed by the caller.
+func (reader *localMITMRequestBodyCounter) Close() error {
+	return nil
+}
+
+func (p *Proxy) roundTripLocalOrigin(
+	request *http.Request,
+	scheme string,
+	target string,
+) (*http.Response, error) {
+	return p.roundTripLocalOriginWithState(request, scheme, target, nil)
+}
+
+func (p *Proxy) roundTripLocalOriginWithState(
+	request *http.Request,
+	scheme string,
+	target string,
+	state *localMITMOriginState,
+) (*http.Response, error) {
+	return p.roundTripLocalOriginWithDestination(request, scheme, target, target, state)
+}
+
+func (p *Proxy) roundTripLocalOriginWithDestination(
+	request *http.Request,
+	scheme string,
+	target string,
+	destination string,
+	state *localMITMOriginState,
+) (*http.Response, error) {
+	if p == nil || p.directHTTPTransport == nil {
+		return nil, errors.New("local origin transport is unavailable")
+	}
+	forward := request.Clone(request.Context())
+	forward.RequestURI = ""
+	forward.Header = request.Header.Clone()
+	removeMetadataHeaders(forward.Header)
+	removeProxyHeaders(forward.Header)
+	upgradeConnection := append([]string(nil), forward.Header.Values("Connection")...)
+	upgradeProtocol := append([]string(nil), forward.Header.Values("Upgrade")...)
+	removeHopHeaders(forward.Header)
+	if strings.EqualFold(strings.TrimSpace(request.Header.Get("Upgrade")), "websocket") {
+		for _, value := range upgradeConnection {
+			forward.Header.Add("Connection", value)
+		}
+		for _, value := range upgradeProtocol {
+			forward.Header.Add("Upgrade", value)
+		}
+	}
+	originAuthority, hostHeader := localOriginAuthority(request.Host, target)
+	forward.URL = &url.URL{
+		Scheme:   scheme,
+		Host:     originAuthority,
+		Path:     request.URL.Path,
+		RawPath:  request.URL.RawPath,
+		RawQuery: request.URL.RawQuery,
+	}
+	forward.Host = hostHeader
+	if proxyAddress := originalUpstreamProxy(request.Context()); proxyAddress != "" {
+		transport, transportErr := p.localOriginTransportForProxy(proxyAddress)
+		if transportErr != nil {
+			return nil, transportErr
+		}
+		// The application reached this request through an explicitly supplied
+		// non-loopback HTTP proxy. Keep that exact original egress for both
+		// audited and non-AI traffic instead of silently bypassing the proxy or
+		// treating its listening port as the origin port.
+		response, responseErr := transport.RoundTrip(forward)
+		if responseErr != nil {
+			return nil, responseErr
+		}
+		if localOriginProxyRetrySafeStatus(forward.Method, response) {
+			if response.Body != nil {
+				_ = response.Body.Close()
+			}
+			return nil, fmt.Errorf("configured upstream proxy returned %s", response.Status)
+		}
+		return response, nil
+	}
+	if p.config.LocalProxyRoute == nil &&
+		localOriginDestinationRequiresPinning(target, destination) {
+		transport := p.directOriginTransportForDestination(target, destination)
+		if transport == nil {
+			return nil, errors.New("local origin destination transport is unavailable")
+		}
+		response, err := transport.RoundTrip(forward)
+		if err != nil {
+			return nil, err
+		}
+		return response, nil
+	}
+	bypassHost := normalizeLocalMITMHost(request.Host)
+	if bypassHost == "" {
+		bypassHost = normalizeLocalMITMHost(hostHeader)
+	}
+	if p.directOriginFallback != nil &&
+		p.config.LocalProxyRoute != nil &&
+		!p.config.LocalProxyRoute(bypassHost, destination) {
+		// Preserve the application's original network path after interception:
+		// proxy bypasses and a disabled system proxy must use a direct socket,
+		// while an active system proxy keeps the configured proxy transport.
+		// This decision does not bypass Guard capture or policy evaluation.
+		failureKey := bypassHost + "\x00" + destination
+		if p.directOriginBypassRecentlyFailed(failureKey) && p.directHTTPTransport != nil {
+			return p.directHTTPTransport.RoundTrip(forward)
+		}
+		var directBody *localMITMRequestBodyCounter
+		if forward.Body != nil {
+			directBody = &localMITMRequestBodyCounter{ReadCloser: forward.Body}
+			forward.Body = directBody
+		}
+		directRequest := forward
+		var cancelDirect context.CancelFunc
+		var directHeaderTimer *time.Timer
+		if localOriginRetryWithoutProxySafe(request) {
+			// A bypass-route GET/HEAD may otherwise spend the transport's full
+			// TLS timeout on a direct path that is unavailable from Guard before
+			// falling back to the already configured local proxy. Bound only
+			// replay-safe methods; requests with bodies keep the original path
+			// until a concrete dial error proves they were not sent.
+			directContext, cancel := context.WithCancel(forward.Context())
+			cancelDirect = cancel
+			directHeaderTimer = time.AfterFunc(localOriginProxySafeHeaderTimeout, cancelDirect)
+			directRequest = forward.Clone(directContext)
+		}
+		response, directErr := p.directOriginTransportForDestination(target, destination).RoundTrip(directRequest)
+		if directHeaderTimer != nil && !directHeaderTimer.Stop() {
+			// The header deadline won the race against the direct transport.
+			// Treat it as a failed attempt so the configured proxy can serve a
+			// replay-safe request and no partially canceled response escapes.
+			if response != nil && response.Body != nil {
+				_ = response.Body.Close()
+			}
+			response = nil
+			directErr = context.DeadlineExceeded
+		}
+		if directErr == nil {
+			p.directOriginBypassFailed.Delete(failureKey)
+			if cancelDirect != nil {
+				return retainLocalOriginResponseContext(response, cancelDirect), nil
+			}
+			return response, nil
+		}
+		if cancelDirect != nil {
+			cancelDirect()
+		}
+		if p.directHTTPTransport == nil ||
+			request.Context().Err() != nil ||
+			!localOriginCanFallbackAfterDirectFailure(request, directErr, directBody) {
+			return nil, directErr
+		}
+		p.directOriginBypassFailed.Store(
+			failureKey,
+			time.Now().Add(localOriginDirectBypassFailureTTL),
+		)
+		log.Printf(
+			"local origin original direct path failed; falling back to configured local proxy host=%q destination=%q error=%v",
+			hostHeader,
+			destination,
+			directErr,
+		)
+		return p.directHTTPTransport.RoundTrip(forward)
+	}
+	if state != nil && state.direct.Load() && p.directOriginFallback != nil {
+		response, err := p.directOriginTransportForDestination(target, destination).RoundTrip(forward)
+		if err == nil {
+			return response, nil
+		}
+		return nil, err
+	}
+	if localOriginRetryWithoutProxySafe(request) && p.directOriginFallback != nil {
+		return p.roundTripLocalOriginHedged(
+			request, forward, hostHeader, target, destination, state,
+		)
+	}
+	response, err := p.directHTTPTransport.RoundTrip(forward)
+	if err == nil && localOriginProxyRetrySafeStatus(forward.Method, response) {
+		if response.Body != nil {
+			_ = response.Body.Close()
+		}
+		return nil, fmt.Errorf("configured local proxy returned %s", response.Status)
+	}
+	return response, err
+}
+
+type localOriginRoundTripResult struct {
+	response *http.Response
+	err      error
+}
+
+// roundTripLocalOriginHedged keeps the original local-proxy request alive
+// after the safe-header deadline. If it has not produced headers, a proxy-free
+// GET/HEAD starts in parallel; the first usable response wins and the other
+// request is canceled. Canceling the original request at the deadline made a
+// cold but healthy VPN proxy look broken and could turn a near-ready 4-second
+// first response into another full timeout. Errors are still detected
+// immediately (connection refusal and 502/503/504), so a dead proxy pays no
+// additional hedge delay.
+func (p *Proxy) roundTripLocalOriginHedged(
+	request, forward *http.Request,
+	hostHeader, target, destination string,
+	state *localMITMOriginState,
+) (*http.Response, error) {
+	primaryContext, cancelPrimary := context.WithCancel(request.Context())
+	primaryRequest := forward.Clone(primaryContext)
+	primary := make(chan localOriginRoundTripResult, 1)
+	go func() {
+		response, err := p.directHTTPTransport.RoundTrip(primaryRequest)
+		primary <- localOriginRoundTripResult{response: response, err: err}
+	}()
+	timer := time.NewTimer(localOriginProxySafeHeaderTimeout)
+	defer timer.Stop()
+
+	primaryPending := true
+	var primaryErr error
+	select {
+	case result := <-primary:
+		primaryPending = false
+		if response, err := normalizeLocalOriginProxyResult(forward.Method, result); err == nil {
+			return retainLocalOriginResponseContext(response, cancelPrimary), nil
+		} else {
+			primaryErr = err
+			cancelPrimary()
+		}
+	case <-timer.C:
+		// Keep the cold proxy request alive while starting the direct hedge.
+	}
+
+	fallbackRequest := forward.Clone(request.Context())
+	fallbackRequest.Body = http.NoBody
+	fallbackRequest.ContentLength = 0
+	fallbackRequest.GetBody = nil
+	fallbackContext, cancelFallback := context.WithCancel(request.Context())
+	fallbackRequest = fallbackRequest.Clone(fallbackContext)
+	fallback := make(chan localOriginRoundTripResult, 1)
+	go func() {
+		response, err := p.directOriginTransportForDestination(target, destination).
+			RoundTrip(fallbackRequest)
+		fallback <- localOriginRoundTripResult{response: response, err: err}
+	}()
+
+	fallbackPending := true
+	var fallbackErr error
+	for primaryPending || fallbackPending {
+		var result localOriginRoundTripResult
+		var fromPrimary bool
+		select {
+		case result = <-primary:
+			primaryPending = false
+			fromPrimary = true
+		case result = <-fallback:
+			fallbackPending = false
+		}
+		if fromPrimary {
+			response, err := normalizeLocalOriginProxyResult(forward.Method, result)
+			if err == nil {
+				cancelFallback()
+				if fallbackPending {
+					drainLocalOriginRoundTrip(fallback)
+				}
+				return retainLocalOriginResponseContext(response, cancelPrimary), nil
+			}
+			primaryErr = err
+			cancelPrimary()
+			continue
+		}
+		if result.err == nil && result.response != nil {
+			cancelPrimary()
+			if primaryPending {
+				drainLocalOriginRoundTrip(primary)
+			}
+			if state != nil {
+				state.direct.Store(true)
+			}
+			reason := primaryErr
+			if reason == nil {
+				reason = errors.New("slow local proxy header response")
+			}
+			log.Printf(
+				"local origin reached directly after configured local proxy failed host=%q target=%q error=%v",
+				hostHeader, target, reason,
+			)
+			return retainLocalOriginResponseContext(result.response, cancelFallback), nil
+		}
+		fallbackErr = result.err
+		if fallbackErr == nil {
+			fallbackErr = errors.New("direct fallback returned no response")
+		}
+	}
+	cancelPrimary()
+	cancelFallback()
+	if primaryErr == nil {
+		primaryErr = fallbackErr
+	}
+	log.Printf(
+		"local origin direct fallback failed host=%q target=%q proxy_error=%v direct_error=%v",
+		hostHeader, target, primaryErr, fallbackErr,
+	)
+	if primaryErr == nil {
+		primaryErr = errors.New("configured local proxy and direct fallback both failed")
+	}
+	return nil, primaryErr
+}
+
+func normalizeLocalOriginProxyResult(
+	method string,
+	result localOriginRoundTripResult,
+) (*http.Response, error) {
+	if result.err != nil {
+		return nil, result.err
+	}
+	if result.response == nil {
+		return nil, errors.New("configured local proxy returned no response")
+	}
+	if localOriginProxyRetrySafeStatus(method, result.response) {
+		if result.response.Body != nil {
+			_ = result.response.Body.Close()
+		}
+		return nil, fmt.Errorf("configured local proxy returned %s", result.response.Status)
+	}
+	return result.response, nil
+}
+
+func retainLocalOriginResponseContext(
+	response *http.Response,
+	cancel context.CancelFunc,
+) *http.Response {
+	if response != nil && response.Body != nil {
+		if stream, ok := response.Body.(io.ReadWriteCloser); ok {
+			response.Body = &localMITMOriginCancelReadWriteCloser{
+				body: stream, cancel: cancel,
+			}
+			return response
+		}
+		response.Body = &localMITMOriginCancelReadCloser{
+			body: response.Body, cancel: cancel,
+		}
+		return response
+	}
+	cancel()
+	return response
+}
+
+func drainLocalOriginRoundTrip(results <-chan localOriginRoundTripResult) {
+	go func() {
+		result := <-results
+		if result.response != nil && result.response.Body != nil {
+			_ = result.response.Body.Close()
+		}
+	}()
+}
+
+func (p *Proxy) directOriginBypassRecentlyFailed(key string) bool {
+	value, ok := p.directOriginBypassFailed.Load(key)
+	if !ok {
+		return false
+	}
+	expires, ok := value.(time.Time)
+	if !ok || !time.Now().Before(expires) {
+		p.directOriginBypassFailed.Delete(key)
+		return false
+	}
+	return true
+}
+
+func localOriginCanFallbackAfterDirectFailure(
+	request *http.Request,
+	err error,
+	body *localMITMRequestBodyCounter,
+) bool {
+	if localOriginRetryWithoutProxySafe(request) {
+		return true
+	}
+	if body != nil && body.bytes.Load() != 0 {
+		return false
+	}
+	var operation *net.OpError
+	return errors.As(err, &operation) && strings.EqualFold(operation.Op, "dial")
+}
+
+func localOriginDestinationRequiresPinning(target, destination string) bool {
+	if strings.EqualFold(strings.TrimSpace(target), strings.TrimSpace(destination)) {
+		return false
+	}
+	targetHost, _, targetErr := net.SplitHostPort(strings.TrimSpace(target))
+	destinationHost, _, destinationErr := net.SplitHostPort(strings.TrimSpace(destination))
+	if targetErr != nil || destinationErr != nil {
+		return false
+	}
+	return net.ParseIP(strings.Trim(targetHost, "[]")) != nil &&
+		net.ParseIP(strings.Trim(destinationHost, "[]")) != nil
+}
+
+// directOriginTransportForDestination preserves the address that the
+// application originally resolved for its connection. Re-resolving a hostname
+// through Guard can select a different address than the OS/VPN route that the
+// system-proxy decision was based on. TLS still uses the request hostname for
+// SNI and certificate verification because the URL and Host header are left
+// unchanged; only the dialed socket address is pinned.
+func (p *Proxy) directOriginTransportForDestination(
+	target string,
+	destination string,
+) *http.Transport {
+	if p == nil {
+		return nil
+	}
+	base := p.directOriginFallback
+	if base == nil {
+		base = p.directHTTPTransport
+	}
+	if base == nil {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(target), strings.TrimSpace(destination)) {
+		return base
+	}
+	targetHost, _, targetErr := net.SplitHostPort(strings.TrimSpace(target))
+	if targetErr != nil || strings.TrimSpace(targetHost) == "" {
+		return base
+	}
+	host, port, err := net.SplitHostPort(strings.TrimSpace(destination))
+	if err != nil || strings.TrimSpace(host) == "" {
+		return base
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return base
+	}
+	dialDestination := net.JoinHostPort(ip.String(), port)
+	if cached, ok := p.directOriginDestinations.Load(dialDestination); ok {
+		return cached.(*http.Transport)
+	}
+	transport := base.Clone()
+	transport.Proxy = nil
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		timeout := 30 * time.Second
+		if p.directHTTPTransport != nil {
+			timeout = localOriginProxySafeHeaderTimeout
+		}
+		return dialReservedSourcePort(
+			ctx,
+			network,
+			dialDestination,
+			timeout,
+			p.config.GuardDirectSourcePortMin,
+			p.config.GuardDirectSourcePortMax,
+			nil,
+		)
+	}
+	actual, _ := p.directOriginDestinations.LoadOrStore(dialDestination, transport)
+	if actual != transport {
+		transport.CloseIdleConnections()
+	}
+	return actual.(*http.Transport)
+}
+
+func localOriginProxyRetrySafeStatus(method string, response *http.Response) bool {
+	if response == nil {
+		return false
+	}
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	switch response.StatusCode {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func localOriginRetryWithoutProxySafe(request *http.Request) bool {
+	if request == nil {
+		return false
+	}
+	return request.Body == nil ||
+		request.Body == http.NoBody ||
+		request.ContentLength == 0
+}
+
+// localOriginAuthority keeps a trustworthy DNS identity when transparent
+// capture reached Guard by destination IP. Reusing the IP as URL host makes
+// Go verify the origin certificate against the IP and also drops the HTTP Host
+// identity, which breaks IP-addressed CDNs and enterprise reverse proxies.
+func localOriginAuthority(requestHost, target string) (string, string) {
+	targetHost, targetPort, err := net.SplitHostPort(strings.TrimSpace(target))
+	if err != nil {
+		return target, target
+	}
+	hostHeader := strings.TrimSpace(requestHost)
+	requestHostname := normalizeLocalMITMHost(hostHeader)
+	if net.ParseIP(targetHost) != nil &&
+		requestHostname != "" &&
+		net.ParseIP(requestHostname) == nil {
+		authority := net.JoinHostPort(requestHostname, targetPort)
+		return authority, hostHeader
+	}
+	if hostHeader == "" {
+		hostHeader = target
+	}
+	return target, hostHeader
+}
+
+func (p *Proxy) localGatewayPathAvailable() bool {
+	// Platform availability controls whether plaintext AI messages are
+	// submitted for an audit decision. It never controls origin connectivity:
+	// the terminal always dials the origin itself and never asks the gateway to
+	// return the original model response.
+	return p != nil && p.Ready()
+}
+
+func sampleLocalMITMRequest(
+	body io.ReadCloser,
+	contentLength int64,
+	limit int,
+	maxNoProgressReads int,
+) ([]byte, io.ReadCloser, bool, error) {
+	if body == nil {
+		return nil, nil, false, nil
+	}
+	if limit <= 0 {
+		limit = localMITMSampleBytes
+	}
+	if maxNoProgressReads <= 0 {
+		maxNoProgressReads = localMITMSampleNoProgressReads
+	}
+	capacity := limit
+	if contentLength >= 0 && contentLength < int64(capacity) {
+		capacity = int(contentLength)
+	}
+	raw := make([]byte, 0, capacity)
+	buffer := make([]byte, min(limit, 8<<10))
+	zeroProgressReads := 0
+	sawEOF := false
+	for len(raw) < limit {
+		want := min(len(buffer), limit-len(raw))
+		count, err := body.Read(buffer[:want])
+		if count > 0 {
+			raw = append(raw, buffer[:count]...)
+			zeroProgressReads = 0
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				sawEOF = true
+				break
+			}
+			_ = body.Close()
+			return nil, nil, false, err
+		}
+		if count == 0 {
+			// A zero-length progress read is not a data packet. Bound retries
+			// so a broken body implementation cannot spin forever.
+			zeroProgressReads++
+			if zeroProgressReads >= maxNoProgressReads {
+				break
+			}
+		}
+	}
+	knownComplete := contentLength >= 0 && int64(len(raw)) >= contentLength
+	truncated := !sawEOF && !knownComplete && len(raw) >= limit
+	remaining := io.Reader(bytes.NewReader(raw))
+	if !sawEOF {
+		// Replay every captured byte, then continue the unread tail.
+		remaining = io.MultiReader(bytes.NewReader(raw), body)
+	} else {
+		_ = body.Close()
+	}
+	// Both the returned sample and the replay reader treat this buffer as
+	// immutable. Returning it directly avoids an extra full-body allocation.
+	return raw, io.NopCloser(remaining), truncated, nil
+}
+
+func normalizeLocalMITMHost(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if host, _, err := net.SplitHostPort(value); err == nil {
+		value = host
+	}
+	return strings.TrimSuffix(strings.Trim(value, "[]"), ".")
+}
+
+func (p *Proxy) localMITMEnabled(target string) bool {
+	if p == nil || p.localMITMIssuer == nil {
+		return false
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(target))
+	if err != nil || strings.TrimSpace(host) == "" {
+		return false
+	}
+	if p.isManagementEndpoint(host) || p.protocolPassForTarget(host, target) {
+		return false
+	}
+	return true
+}
+
+func (p *Proxy) bypassLocalMITM(
+	target string,
+	process telemetry.ProcessInfo,
+	claimedByBridge bool,
+) bool {
+	if p == nil || p.config.CertificateBypass == nil {
+		return false
+	}
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		return false
+	}
+	host = normalizeLocalMITMHost(host)
+	if host == "" {
+		return false
+	}
+	process = telemetry.ApplicationIdentity(process)
+	if !claimedByBridge &&
+		strings.TrimSpace(process.Executable) == "" &&
+		strings.TrimSpace(process.Name) == "" &&
+		strings.TrimSpace(process.AppID) == "" {
+		// Explicit system-proxy clients can be short-lived or otherwise opaque
+		// to process lookup. A host-wide fallback learned from one unidentified
+		// transparent-bridge client must not disable MITM for every one of
+		// them; doing so sends ordinary traffic through the opaque fallback
+		// path and makes unrelated sites fail together.
+		return false
+	}
+	if claimedByBridge {
+		// The network-wide bridge already claimed the pre-inspection lease
+		// before opening the trusted Unix CONNECT. Waiting again here waits on
+		// the same lease until it times out because no MITM handshake can start
+		// until this function returns.
+		if !p.config.CertificateBypass.ShouldBypass(process, host) {
+			return false
+		}
+	} else {
+		if !p.config.CertificateBypass.BypassBeforeInspection(
+			process,
+			host,
+			localMITMCertificateInspectionWait,
+		) {
+			return false
+		}
+	}
+	log.Printf(
+		"local MITM certificate incompatibility bypass for target=%q process=%q",
+		net.JoinHostPort(host, connectPort(target)),
+		process.Executable,
+	)
+	return true
+}

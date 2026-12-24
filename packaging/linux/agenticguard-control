@@ -1,0 +1,498 @@
+#!/bin/sh
+set -eu
+
+BIN="${AGENTICGUARD_BIN:-/usr/local/agenticguard/bin/guard}"
+CONTROL_BIN="${AGENTICGUARD_CONTROL_BIN:-/usr/local/agenticguard/bin/agenticguard-control}"
+ENV_FILE="${AGENTICGUARD_ENV_FILE:-/usr/local/agenticguard/config/install.env}"
+RUNTIME_DIR="${AGENTICGUARD_RUNTIME_DIR:-/var/lib/agenticguard}"
+PID_FILE="$RUNTIME_DIR/guard.pid"
+WATCH_PID_FILE="$RUNTIME_DIR/network-watch.pid"
+LOG_FILE="${AGENTICGUARD_LOG_FILE:-/var/log/agenticguard/guard.log}"
+HEALTH_URL="${GUARD_HEALTH_URL:-http://127.0.0.1:18080/healthz}"
+IMPORT_CREDENTIALS="/usr/local/lib/agenticguard/import-credentials.sh"
+SYSTEMD_UNIT="${AGENTICGUARD_SYSTEMD_UNIT:-agenticguard-guard-runtime.service}"
+LEGACY_SYSTEMD_UNIT="${AGENTICGUARD_LEGACY_SYSTEMD_UNIT:-agenticguard-guard.service}"
+CURL="${AGENTICGUARD_CURL:-curl}"
+NFT="${AGENTICGUARD_NFT:-nft}"
+SYSTEMCTL="${AGENTICGUARD_SYSTEMCTL:-systemctl}"
+HEALTH_ATTEMPTS="${AGENTICGUARD_HEALTH_ATTEMPTS:-960}"
+NETWORK_WATCH="${AGENTICGUARD_NETWORK_WATCH:-true}"
+CGROUP_RELEASE="${AGENTICGUARD_CGROUP_RELEASE:-/usr/local/agenticguard/bin/agenticguard-cgroup-release}"
+
+usage() {
+    echo "usage: agenticguard-control start|stop|status|configure|import-credentials" >&2
+    exit 64
+}
+
+healthy() {
+    "$CURL" --noproxy '*' --silent --fail --max-time 1 "$HEALTH_URL" >/dev/null 2>&1
+}
+
+managed_process() {
+    [ -r "$PID_FILE" ] || return 1
+    pid="$(tr -d '[:space:]' <"$PID_FILE")"
+    case "$pid" in *[!0-9]*|'') return 1 ;; esac
+    command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+    case "$command" in "$BIN run "*) return 0 ;; *) return 1 ;; esac
+}
+
+systemd_unit_available() {
+    unit="${1:-$SYSTEMD_UNIT}"
+    [ -x "$SYSTEMCTL" ] || command -v "$SYSTEMCTL" >/dev/null 2>&1 &&
+        "$SYSTEMCTL" cat "$unit" >/dev/null 2>&1
+}
+
+active_systemd_unit() {
+    for unit in "$SYSTEMD_UNIT" "$LEGACY_SYSTEMD_UNIT"; do
+        [ -n "$unit" ] || continue
+        if systemd_unit_available "$unit" &&
+            "$SYSTEMCTL" is-active --quiet "$unit"; then
+            printf '%s\n' "$unit"
+            return 0
+        fi
+    done
+    return 1
+}
+
+systemd_unit_active() {
+    [ -n "$(active_systemd_unit 2>/dev/null || true)" ]
+}
+
+read_pid_file() {
+    [ -r "$1" ] || return 1
+    value="$(tr -d '[:space:]' <"$1")"
+    case "$value" in *[!0-9]*|'') return 1 ;; esac
+    printf '%s\n' "$value"
+}
+
+wait_for_health() {
+    attempts=0
+    while [ "$attempts" -lt "$HEALTH_ATTEMPTS" ]; do
+        healthy && return 0
+        sleep 0.25
+        attempts=$((attempts + 1))
+    done
+    return 1
+}
+
+cleanup_native_rules() {
+    if [ -x "$NFT" ] || command -v "$NFT" >/dev/null 2>&1; then
+        "$NFT" delete table inet agenticguard_guard >/dev/null 2>&1 || true
+    fi
+}
+
+valid_http_proxy() {
+    case "$1" in
+        http://*|https://*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+detect_system_http_proxy() {
+    for value in "${http_proxy:-}" "${HTTP_PROXY:-}" "${https_proxy:-}" "${HTTPS_PROXY:-}"; do
+        if valid_http_proxy "$value"; then
+            printf '%s\n' "$value"
+            return 0
+        fi
+    done
+
+    console_user="$(stat -c %U /dev/console 2>/dev/null || true)"
+    if [ -z "$console_user" ] || [ "$console_user" = "root" ]; then
+        console_user="${SUDO_USER:-}"
+    fi
+    if [ -z "$console_user" ] || [ "$console_user" = "root" ]; then
+        return 0
+    fi
+
+    if command -v runuser >/dev/null 2>&1 && command -v gsettings >/dev/null 2>&1; then
+        mode="$(runuser -u "$console_user" -- gsettings get org.gnome.system.proxy mode 2>/dev/null || true)"
+        host="$(runuser -u "$console_user" -- gsettings get org.gnome.system.proxy.http host 2>/dev/null || true)"
+        port="$(runuser -u "$console_user" -- gsettings get org.gnome.system.proxy.http port 2>/dev/null || true)"
+        mode="${mode#\'}"
+        mode="${mode%\'}"
+        host="${host#\'}"
+        host="${host%\'}"
+        if [ "$mode" = "manual" ] && [ -n "$host" ] && [ "$host" != "''" ]; then
+            printf 'http://%s:%s\n' "$host" "$port"
+            return 0
+        fi
+    fi
+    return 0
+}
+
+network_watch() {
+    target_pid="$1"
+    failures=0
+    while kill -0 "$target_pid" 2>/dev/null; do
+        current_pid="$(read_pid_file "$PID_FILE" 2>/dev/null || true)"
+        [ "$current_pid" = "$target_pid" ] || return 0
+        if healthy; then
+            failures=0
+        else
+            failures=$((failures + 1))
+            if [ "$failures" -ge 3 ]; then
+                echo "Guard liveness failed 3 times; terminating unresponsive Guard to remove network hooks" >&2
+                kill -TERM "$target_pid" 2>/dev/null || true
+                sleep 1
+                kill -KILL "$target_pid" 2>/dev/null || true
+                cleanup_native_rules
+                return 0
+            fi
+        fi
+        sleep 2
+    done
+    cleanup_native_rules
+}
+
+start_network_watch() {
+    [ "$NETWORK_WATCH" = "true" ] || return 0
+    target_pid="$1"
+    existing="$(read_pid_file "$WATCH_PID_FILE" 2>/dev/null || true)"
+    if [ -n "$existing" ] && kill -0 "$existing" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$WATCH_PID_FILE"
+    nohup "$CONTROL_BIN" __network-watch "$target_pid" </dev/null >>"$LOG_FILE" 2>&1 &
+    printf '%s\n' "$!" >"$WATCH_PID_FILE"
+}
+
+stop_network_watch() {
+    watch_pid="$(read_pid_file "$WATCH_PID_FILE" 2>/dev/null || true)"
+    if [ -n "$watch_pid" ]; then
+        kill -TERM "$watch_pid" 2>/dev/null || true
+        attempts=0
+        while kill -0 "$watch_pid" 2>/dev/null && [ "$attempts" -lt 20 ]; do
+            sleep 0.1
+            attempts=$((attempts + 1))
+        done
+        kill -KILL "$watch_pid" 2>/dev/null || true
+    fi
+    rm -f "$WATCH_PID_FILE"
+}
+
+start_guard() {
+    force_direct="${1:-false}"
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+    if [ ! -r "$GUARD_TRANSPORT_CA" ] || [ ! -r "$GUARD_CLIENT_CERT" ] || [ ! -r "$GUARD_CLIENT_KEY" ]; then
+        echo "Management credentials are not configured; starting local-only terminal mode" >&2
+    fi
+    active_unit="$(active_systemd_unit 2>/dev/null || true)"
+    if healthy && [ -n "$active_unit" ]; then
+        return 0
+    fi
+    if healthy && managed_process; then
+        start_network_watch "$(read_pid_file "$PID_FILE")"
+        return 0
+    fi
+    network_intercept="${GUARD_NETWORK_INTERCEPT:-true}"
+    if [ "$force_direct" = "true" ]; then
+        network_intercept=false
+    fi
+    # Management-plane reachability is not a prerequisite for local MITM.
+    # /healthz describes only the local data plane; when the Gateway is down
+    # Guard keeps classifying plaintext traffic and routes AI directly.
+
+    if healthy; then
+        echo "Guard is healthy but is not managed by this controller" >&2
+        exit 1
+    fi
+    start_unit=""
+    if systemd_unit_available "$SYSTEMD_UNIT"; then
+        start_unit="$SYSTEMD_UNIT"
+    elif systemd_unit_available "$LEGACY_SYSTEMD_UNIT"; then
+        start_unit="$LEGACY_SYSTEMD_UNIT"
+    fi
+    if [ -n "$start_unit" ]; then
+        "$SYSTEMCTL" start "$start_unit"
+        if wait_for_health; then
+            return 0
+        fi
+        echo "Guard systemd service did not become healthy: $start_unit" >&2
+        "$SYSTEMCTL" stop "$start_unit" >/dev/null 2>&1 || true
+        cleanup_native_rules
+        return 1
+    fi
+
+    mkdir -p "$RUNTIME_DIR" "$(dirname "$LOG_FILE")"
+    cleanup_native_rules
+    chmod 0700 "$RUNTIME_DIR"
+    rm -f "$PID_FILE"
+
+    origin_relay_egress="${GUARD_ORIGIN_RELAY_EGRESS_PROXY:-}"
+    if [ "${GUARD_ORIGIN_RELAY_PROXY_AUTO:-false}" = "true" ] &&
+        { [ -z "$origin_relay_egress" ] || [ "$origin_relay_egress" = "auto" ]; }; then
+        origin_relay_egress="$(detect_system_http_proxy)"
+    fi
+    local_intercept_proxy="$(detect_system_http_proxy)"
+
+    set -- run \
+        --listen "$GUARD_LISTEN" \
+        --ui-listen "$GUARD_UI_LISTEN" \
+        --gateway "$GUARD_GATEWAY" \
+        --gateway-ca "$GUARD_TRANSPORT_CA" \
+        --client-cert "$GUARD_CLIENT_CERT" \
+        --client-key "$GUARD_CLIENT_KEY" \
+        --local-mitm-dir "${GUARD_LOCAL_MITM_DIR:-}" \
+        --app-id "$GUARD_APP_ID" \
+        --state-file "$GUARD_STATE_FILE" \
+        --state-db "$GUARD_STATE_DB" \
+        --db-max-bytes "${GUARD_DB_MAX_BYTES:-1073741824}" \
+        --db-retention "${GUARD_DB_RETENTION:-168h}" \
+        --db-retain-sessions "${GUARD_DB_RETAIN_SESSIONS:-0}" \
+        --bridge-socket "$GUARD_BRIDGE_SOCKET" \
+        --heartbeat-interval "$GUARD_HEARTBEAT_INTERVAL" \
+        --heartbeat-timeout "$GUARD_HEARTBEAT_TIMEOUT" \
+        --heartbeat-failures "$GUARD_HEARTBEAT_FAILURES" \
+        --gateway-connect-retries "$GUARD_GATEWAY_CONNECT_RETRIES" \
+        --asset-discovery="$GUARD_ASSET_DISCOVERY" \
+        --asset-interval "$GUARD_ASSET_INTERVAL" \
+        --asset-full-interval "$GUARD_ASSET_FULL_INTERVAL" \
+        --asset-timeout "$GUARD_ASSET_TIMEOUT" \
+        --asset-cpu-budget "${GUARD_ASSET_CPU_BUDGET:-10}" \
+        --network-intercept="$network_intercept" \
+        --network-intercept-mode "${GUARD_NETWORK_INTERCEPT_MODE:-auto}" \
+        --network-intercept-cgroup "${GUARD_NETWORK_INTERCEPT_CGROUP:-/sys/fs/cgroup}" \
+        --pass-through-tcp-ports "${GUARD_PASS_THROUGH_TCP_PORTS:-22,3389}"
+    case "$local_intercept_proxy" in
+        http://127.*:*|https://127.*:*|http://localhost:*|https://localhost:*)
+            set -- "$@" --network-intercept-local-proxy "$local_intercept_proxy"
+            ;;
+    esac
+    if [ "${GUARD_ORIGIN_RELAY_ENABLED:-true}" = "true" ]; then
+        set -- "$@" --origin-relay
+        if [ -n "$origin_relay_egress" ] && [ "$origin_relay_egress" != "auto" ] &&
+            [ "$origin_relay_egress" != "direct" ]; then
+            if ! valid_http_proxy "$origin_relay_egress"; then
+                echo "origin relay egress must be an http(s) CONNECT proxy, direct, or auto" >&2
+                exit 1
+            fi
+            set -- "$@" --origin-relay-egress-proxy "$origin_relay_egress"
+        fi
+        if [ "${GUARD_ORIGIN_RELAY_ALL_PORTS:-true}" = "true" ]; then
+            set -- "$@" --origin-relay-all-ports
+        fi
+        remaining_domains="${GUARD_ORIGIN_RELAY_DOMAINS:-*}"
+        while [ -n "$remaining_domains" ]; do
+            case "$remaining_domains" in
+                *,*)
+                    domain="${remaining_domains%%,*}"
+                    remaining_domains="${remaining_domains#*,}"
+                    ;;
+                *)
+                    domain="$remaining_domains"
+                    remaining_domains=""
+                    ;;
+            esac
+            [ -n "$domain" ] && set -- "$@" --origin-relay-domain "$domain"
+        done
+    fi
+    if [ -n "${GUARD_GATEWAY_SERVER_NAME:-}" ]; then
+        set -- "$@" --gateway-server-name "$GUARD_GATEWAY_SERVER_NAME"
+    fi
+    if [ -n "${GUARD_TEAM_ID:-}" ]; then
+        set -- "$@" --team-id "$GUARD_TEAM_ID"
+    fi
+    if [ -n "${GUARD_TERMINAL_ID:-}" ]; then
+        set -- "$@" --terminal-id "$GUARD_TERMINAL_ID"
+    fi
+    if [ -n "${GUARD_PROCESS_PATH:-}" ]; then
+        set -- "$@" --process-path "$GUARD_PROCESS_PATH"
+    fi
+    if [ "${GUARD_ADR_ENABLED:-false}" = "true" ]; then
+        set -- "$@" --runtime-capture=true
+    fi
+    if [ "${GUARD_ASSET_INCLUDE_DEFAULT_HOMES:-false}" = "true" ]; then
+        asset_homes="$(awk -F: '
+            $3 >= 1000 && $3 < 65534 && $6 ~ /^\// { print $6 }
+        ' /etc/passwd 2>/dev/null || true)"
+        seen_homes=" "
+        for asset_home in $asset_homes /root; do
+            [ -d "$asset_home" ] || continue
+            case "$seen_homes" in
+                *" $asset_home "*) continue ;;
+            esac
+            seen_homes="$seen_homes$asset_home "
+            set -- "$@" --asset-home "$asset_home"
+        done
+    fi
+
+    nohup "$BIN" "$@" </dev/null >>"$LOG_FILE" 2>&1 &
+    printf '%s\n' "$!" >"$PID_FILE"
+    if ! wait_for_health; then
+        echo "Guard did not become healthy; see $LOG_FILE" >&2
+        guard_pid="$(read_pid_file "$PID_FILE" 2>/dev/null || true)"
+        if [ -n "$guard_pid" ]; then
+            kill -TERM "$guard_pid" 2>/dev/null || true
+            sleep 1
+            kill -KILL "$guard_pid" 2>/dev/null || true
+        fi
+        cleanup_native_rules
+        rm -f "$PID_FILE"
+        if [ "$network_intercept" = "true" ]; then
+            echo "Retrying Guard in direct-routing mode" >&2
+            start_guard true
+            return $?
+        fi
+        exit 1
+    fi
+    start_network_watch "$(read_pid_file "$PID_FILE")"
+}
+
+configure_upstream() {
+    gateway=""
+    server_name=""
+    egress_mode=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --gateway)
+                [ "$#" -ge 2 ] || return 64
+                gateway="$2"
+                shift 2
+                ;;
+            --server-name)
+                [ "$#" -ge 2 ] || return 64
+                server_name="$2"
+                shift 2
+                ;;
+            --egress-proxy)
+                [ "$#" -ge 2 ] || return 64
+                egress_mode="$2"
+                shift 2
+                ;;
+            --direct-egress)
+                egress_mode="direct"
+                shift
+                ;;
+            *)
+                echo "unsupported configure argument: $1" >&2
+                return 64
+                ;;
+        esac
+    done
+    if [ -z "$gateway" ] || [ -z "$server_name" ]; then
+        echo "configure requires --gateway and --server-name" >&2
+        return 64
+    fi
+    case "$gateway" in
+        *[!A-Za-z0-9.:[\]_-]*)
+            echo "gateway must be a host or IP with an optional port" >&2
+            return 64
+            ;;
+    esac
+    case "$server_name" in
+        *[!A-Za-z0-9._-]*)
+            echo "server name contains unsupported characters" >&2
+            return 64
+            ;;
+    esac
+    if [ -n "$egress_mode" ] &&
+        [ "$egress_mode" != "auto" ] && [ "$egress_mode" != "direct" ] &&
+        ! valid_http_proxy "$egress_mode"; then
+        echo "egress proxy must be http://, https://, auto, or direct" >&2
+        return 64
+    fi
+
+    stop_guard
+    tmp="$(mktemp "${ENV_FILE}.XXXXXX")"
+    trap 'rm -f "$tmp"' EXIT HUP INT TERM
+    while IFS= read -r line; do
+        case "$line" in
+            GUARD_GATEWAY=*) printf "GUARD_GATEWAY='%s'\n" "$gateway" ;;
+            GUARD_GATEWAY_SERVER_NAME=*) printf "GUARD_GATEWAY_SERVER_NAME='%s'\n" "$server_name" ;;
+            GUARD_ORIGIN_RELAY_EGRESS_PROXY=*)
+                if [ -n "$egress_mode" ]; then
+                    printf "GUARD_ORIGIN_RELAY_EGRESS_PROXY='%s'\n" "$egress_mode"
+                else
+                    printf '%s\n' "$line"
+                fi
+                ;;
+            GUARD_ORIGIN_RELAY_PROXY_AUTO=*)
+                if [ "$egress_mode" = "auto" ]; then
+                    printf "GUARD_ORIGIN_RELAY_PROXY_AUTO='true'\n"
+                elif [ -n "$egress_mode" ]; then
+                    printf "GUARD_ORIGIN_RELAY_PROXY_AUTO='false'\n"
+                else
+                    printf '%s\n' "$line"
+                fi
+                ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done <"$ENV_FILE" >"$tmp"
+    chmod 0600 "$tmp"
+    mv "$tmp" "$ENV_FILE"
+    trap - EXIT HUP INT TERM
+    start_guard
+}
+
+import_credentials() {
+    ca_file=""
+    mtls_file=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --ca)
+                [ "$#" -ge 2 ] || return 64
+                ca_file="$2"
+                shift 2
+                ;;
+            --mtls)
+                [ "$#" -ge 2 ] || return 64
+                mtls_file="$2"
+                shift 2
+                ;;
+            *) return 64 ;;
+        esac
+    done
+    [ -n "$ca_file" ] && [ -n "$mtls_file" ] || return 64
+    [ -x "$IMPORT_CREDENTIALS" ] ||
+        { echo "credential importer is unavailable: $IMPORT_CREDENTIALS" >&2; return 1; }
+    stop_guard
+    "$IMPORT_CREDENTIALS" --ca "$ca_file" --mtls "$mtls_file"
+    start_guard
+}
+
+stop_guard() {
+    active_unit="$(active_systemd_unit 2>/dev/null || true)"
+    if [ -n "$active_unit" ]; then
+        "$SYSTEMCTL" stop "$active_unit" >/dev/null 2>&1 || true
+    fi
+    stop_network_watch
+    if managed_process; then
+        pid="$(tr -d '[:space:]' <"$PID_FILE")"
+        kill -TERM "$pid" 2>/dev/null || true
+        attempts=0
+        while kill -0 "$pid" 2>/dev/null && [ "$attempts" -lt 80 ]; do
+            sleep 0.25
+            attempts=$((attempts + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+    cleanup_native_rules
+    if [ -x "$CGROUP_RELEASE" ]; then
+        "$CGROUP_RELEASE" >/dev/null 2>&1 || true
+    fi
+    rm -f "$PID_FILE"
+    ! healthy
+}
+
+if [ "$(id -u)" -ne 0 ] && [ "${AGENTICGUARD_CONTROL_ALLOW_NONROOT:-false}" != "true" ]; then
+    echo "agenticguard-control must run as root" >&2
+    exit 77
+fi
+if [ ! -x "$BIN" ] || [ ! -r "$ENV_FILE" ]; then
+    echo "AgenticGuard installation is incomplete" >&2
+    exit 1
+fi
+
+case "${1:-}" in
+    start) start_guard ;;
+    stop) stop_guard ;;
+    quit) stop_guard ;;
+    status) healthy && { managed_process || systemd_unit_active; } ;;
+    __network-watch) shift; network_watch "$@" ;;
+    configure) shift; configure_upstream "$@" ;;
+    import-credentials) shift; import_credentials "$@" ;;
+    *) usage ;;
+esac

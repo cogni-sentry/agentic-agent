@@ -1,0 +1,415 @@
+import { useEffect, useMemo, useState } from "react";
+import { guardAllPages, guardRequest } from "../api";
+import { aiDomainsForAsset, browserAIUsage } from "../consumer";
+import { assetKind, assetKindCounts, assetTypeLabel, formatBytes, inventoryAssetCount, paginateItems, relativeTime, sortBy, type SortDirection } from "../lib";
+import type { Asset, AssetKind, PageResult, SkillSummary, Snapshot } from "../types";
+import { AssetDonut, CoverageMeters } from "../components/AnalyticsCharts";
+import { AssetInspector } from "../components/AssetInspector";
+import { Badge, EmptyState, Pagination, Section, Segmented, SortableHeader, Spinner } from "../components/Primitives";
+import { SkillPreviewDialog } from "../components/SkillPreviewDialog";
+
+type AssetFilter = "all" | Exclude<AssetKind, "skill"> | "skill";
+
+export function AssetsPage({
+  snapshot,
+  selectedId,
+  onSelect,
+  onToggleProxy,
+  actionBusy,
+  onOpenSessionsForAsset,
+}: {
+  snapshot: Snapshot;
+  selectedId: string;
+  onSelect: (id: string) => void;
+  onToggleProxy: (asset: Asset, enabled: boolean) => Promise<void>;
+  actionBusy: boolean;
+  onOpenSessionsForAsset: (asset: Asset) => void;
+}) {
+  const [filter, setFilter] = useState<AssetFilter>("all");
+  const [query, setQuery] = useState("");
+  const [showRunning, setShowRunning] = useState(false);
+  const [assetPage, setAssetPage] = useState(1);
+  const [assetPageSize, setAssetPageSize] = useState(10);
+  const [assetSort, setAssetSort] = useState<{ key: string; direction: SortDirection }>({ key: "", direction: "asc" });
+  const [skills, setSkills] = useState<PageResult<SkillSummary> | null>(null);
+  const [skillPage, setSkillPage] = useState(1);
+  const [skillPageSize, setSkillPageSize] = useState(10);
+  const [skillSort, setSkillSort] = useState<{ key: string; direction: SortDirection }>({ key: "agent", direction: "asc" });
+  const [skillLoading, setSkillLoading] = useState(false);
+  const [skillError, setSkillError] = useState("");
+  const [previewId, setPreviewId] = useState("");
+
+  const countedAssets = useMemo(
+    () => snapshot.assets.filter(asset => assetKind(asset) !== "skill"),
+    [snapshot.assets],
+  );
+  const aiDomainsByAsset = useMemo(() => {
+    const browserUses = browserAIUsage(snapshot);
+    return new Map(snapshot.assets.map(asset => [
+      asset.id,
+      aiDomainsForAsset(snapshot, asset, browserUses),
+    ]));
+  }, [snapshot]);
+  const counts = useMemo(() => {
+    const result = assetKindCounts(snapshot.assets);
+    result.skill = Math.max(result.skill, snapshot.skill_scan.total);
+    return result;
+  }, [snapshot.assets, snapshot.skill_scan.total]);
+  const assetTotal = inventoryAssetCount(snapshot.assets);
+
+  const governance = useMemo(() => {
+    const domains = new Set<string>();
+    let networked = 0;
+    let protectedAssets = 0;
+    const protectedPolicies = new Set<string>();
+    let risky = 0;
+    for (const asset of countedAssets) {
+      const assetDomains = aiDomainsByAsset.get(asset.id) || [];
+      assetDomains.forEach(domain => domains.add(domain));
+      if (assetDomains.length) networked += 1;
+      if (asset.proxy_enabled) {
+        protectedAssets += 1;
+        protectedPolicies.add(asset.policy_id || asset.id);
+      }
+      if (asset.risk?.audit_signals?.length || asset.risk?.pinned === false) risky += 1;
+    }
+    return {
+      domains: domains.size,
+      networked,
+      protectedAssets,
+      protectedPolicies: protectedPolicies.size,
+      risky,
+      cpu: snapshot.asset_scan.cpu_percent || 0,
+      budget: snapshot.asset_scan.cpu_budget_percent || 10,
+      userScan: snapshot.asset_scan.last_mode === "full-user",
+    };
+  }, [aiDomainsByAsset, countedAssets, snapshot.asset_scan]);
+  const composition = [
+    { label: "AI Agents", count: counts.agent, tone: "agent" },
+    { label: "MCP", count: counts.mcp, tone: "mcp" },
+    { label: "AI 服务", count: counts.service, tone: "service" },
+    { label: "其他资产", count: counts.other, tone: "other" },
+  ];
+
+  const selected = snapshot.assets.find(asset => asset.id === selectedId) || null;
+
+  useEffect(() => {
+    if (filter !== "skill") return;
+    let mounted = true;
+    setSkillLoading(true);
+    setSkillError("");
+    const params: Record<string, string> = {
+      q: query,
+      sort: skillSort.key,
+      order: skillSort.direction,
+    };
+    const completeSort = skillSort.key !== "agent" || skillSort.direction !== "asc";
+    const request = completeSort
+      ? guardAllPages<SkillSummary>("/api/skills", params).then(all => {
+          const sorted = sortBy(all.items, skillSort.direction, skill => skillSortValue(skill, skillSort.key));
+          const page = paginateItems(sorted, skillPage, skillPageSize);
+          return {
+            items: page.items,
+            total: page.total,
+            page: page.page,
+            page_size: page.pageSize,
+            pages: page.pages,
+          };
+        })
+      : guardRequest<PageResult<SkillSummary>>(`/api/skills?${new URLSearchParams({ ...params, page: String(skillPage), page_size: String(skillPageSize) })}`);
+    request
+      .then(result => mounted && setSkills(result))
+      .catch(cause => mounted && setSkillError(cause instanceof Error ? cause.message : String(cause)))
+      .finally(() => mounted && setSkillLoading(false));
+    return () => { mounted = false; };
+  }, [filter, query, skillPage, skillPageSize, skillSort]);
+
+  const filteredAssets = countedAssets.filter(asset => {
+    if (filter !== "all" && filter !== "skill" && assetKind(asset) !== filter) return false;
+    if (filter === "skill") return false;
+    if (showRunning && !asset.running) return false;
+    if (!query.trim()) return true;
+    return JSON.stringify(asset).toLowerCase().includes(query.trim().toLowerCase());
+  });
+  const sortedAssets = assetSort.key
+    ? sortBy(filteredAssets, assetSort.direction, asset => assetSortValue(asset, assetSort.key))
+    : filteredAssets;
+  const assetsPage = paginateItems(sortedAssets, assetPage, assetPageSize);
+
+  useEffect(() => {
+    if (assetPage > assetsPage.pages) setAssetPage(assetsPage.pages);
+  }, [assetPage, assetsPage.pages]);
+
+  return (
+    <div className="page-stack" data-testid="page-assets">
+      <header className="page-header">
+        <div>
+          <span className="eyebrow">LOCAL INVENTORY</span>
+          <h1>AI 资产</h1>
+          <p>资产与独立 Skill 分开统计，运行状态和网络证据都来自当前终端 Guard。</p>
+        </div>
+        <div className="header-stat"><strong>{assetTotal}</strong><span>个资产</span></div>
+      </header>
+
+      <div className="asset-governance-strip" aria-label="AI 资产治理摘要">
+        <div><span>运行资产</span><strong>{countedAssets.filter(asset => asset.running).length}</strong><small>动态清点</small></div>
+        <div><span>正在保护</span><strong>{governance.protectedPolicies}</strong><small>个策略 · 覆盖 {governance.protectedAssets} 项</small></div>
+        <div><span>已确认 AI 域名</span><strong>{governance.domains}</strong><small>{governance.networked} 个资产有内容确认证据</small></div>
+        <div className={governance.risky || snapshot.asset_scan.review_queue?.length ? "warn" : ""}><span>风险 / 复核</span><strong>{Math.max(governance.risky, snapshot.asset_scan.review_queue?.length || 0)}</strong><small>{snapshot.asset_scan.review_queue?.length || 0} 项待复核</small></div>
+        <div className={governance.cpu > governance.budget ? "warn" : "good"}>
+          <span>{governance.userScan ? "本次清点 CPU" : "进程刷新 CPU"}</span>
+          <strong>{governance.cpu.toFixed(1)}%</strong>
+          <small>{governance.userScan ? `预算 ≤ ${governance.budget.toFixed(0)}%，清点进程及子进程平均值` : `预算 ≤ ${governance.budget.toFixed(0)}%，Guard 进程平均值`}</small>
+        </div>
+      </div>
+
+      <Section
+        title="资产结构与治理覆盖"
+        description="按资产类别拆分规模，并核对运行、保护、网络证据、风险和 Skill 扫描覆盖。"
+        className="span-12 asset-visual-panel"
+        testId="asset-coverage-panel"
+      >
+        <div className="asset-coverage-layout">
+          <div className="asset-donut-column">
+            <AssetDonut values={composition} />
+            <div className="asset-skill-summary" data-testid="asset-skill-summary">
+              <span>独立 Skill</span>
+              <strong>{counts.skill}</strong>
+              <small>附属配置对象，不计入资产总数</small>
+            </div>
+          </div>
+          <CoverageMeters
+            title="资产治理进度"
+            description={`${snapshot.asset_scan.last_scan ? `最近清点 ${relativeTime(snapshot.asset_scan.last_scan)}` : "等待首次清点"}`}
+            items={[
+              { label: "运行中的资产", value: countedAssets.filter(asset => asset.running).length, total: assetTotal, detail: "当前可观测", tone: "good" },
+              { label: "受策略覆盖资产", value: governance.protectedAssets, total: assetTotal, detail: `${governance.protectedPolicies} 个程序策略已开启`, tone: "good" },
+              { label: "网络证据覆盖", value: governance.networked, total: assetTotal, detail: "关联到已确认 AI 域名", tone: "info" },
+              { label: "风险 / 待复核", value: Math.max(governance.risky, snapshot.asset_scan.review_queue?.length || 0), total: assetTotal, detail: "需要进一步确认", tone: governance.risky ? "warn" : "good" },
+              { label: "Skill 扫描完成", value: snapshot.skill_scan.scanned, total: snapshot.skill_scan.total, detail: "含部分完成项", tone: snapshot.skill_scan.errors ? "warn" : "info" },
+            ]}
+          />
+        </div>
+      </Section>
+
+      <div className="assets-toolbar">
+        <div className="asset-type-controls">
+          <Segmented<AssetFilter>
+            value={filter === "skill" ? "all" : filter}
+            onChange={value => { setFilter(value); setAssetPage(1); setSkillPage(1); onSelect(""); }}
+            label="资产类型"
+            options={[
+              { value: "all", label: "全部资产", count: assetTotal },
+              { value: "agent", label: "Agents", count: counts.agent },
+              { value: "mcp", label: "MCP", count: counts.mcp },
+              { value: "service", label: "AI 服务", count: counts.service },
+              { value: "other", label: "其他", count: counts.other },
+            ]}
+          />
+          <button
+            type="button"
+            className={`asset-skill-tab ${filter === "skill" ? "active" : ""}`}
+            aria-pressed={filter === "skill"}
+            onClick={() => { setFilter("skill"); setSkillPage(1); onSelect(""); }}
+            data-testid="asset-skill-tab"
+          >
+            独立 Skills <span>{counts.skill}</span>
+          </button>
+        </div>
+        <div className="toolbar-right">
+          <label className="search-box">
+            <span aria-hidden="true">⌕</span>
+            <input value={query} onChange={event => { setQuery(event.target.value); setAssetPage(1); setSkillPage(1); }} placeholder="搜索名称、路径、工具或域名" aria-label="搜索 AI 资产" data-testid="asset-search" />
+          </label>
+          <label className="check-control"><input type="checkbox" checked={showRunning} onChange={event => { setShowRunning(event.target.checked); setAssetPage(1); }} />仅运行中</label>
+        </div>
+      </div>
+
+      <div className="assets-layout">
+        <Section
+          title={filter === "skill" ? "独立 Skill 清点" : `${filterLabel(filter)} 资产`}
+          description={filter === "mcp" ? "已配置与已验证的 Model Context Protocol Server。" : filter === "skill" ? "独立 Skill 目录、宿主 Agent 与扫描状态；不计入资产总数。" : filter === "all" ? "资产分类互斥且合计等于资产总数；独立 Skill 单独统计。" : "点击一行查看本地证据和关联网络目标。"}
+          className="assets-table-section"
+          testId="asset-table-section"
+        >
+          {filter === "skill" ? (
+            <>
+              <SkillTable
+                skills={skills?.items || []}
+                loading={skillLoading}
+                error={skillError}
+                onPreview={setPreviewId}
+                sort={skillSort}
+                onSort={(key, direction) => { setSkillSort({ key, direction }); setSkillPage(1); }}
+              />
+              {!skillLoading && !skillError && skills ? (
+                <Pagination
+                  page={skills.page}
+                  pages={skills.pages}
+                  total={skills.total}
+                  pageSize={skillPageSize}
+                  onPageChange={setSkillPage}
+                  onPageSizeChange={size => { setSkillPageSize(size); setSkillPage(1); }}
+                  testId="skill-pagination"
+                  noun="个 Skill"
+                />
+              ) : null}
+            </>
+          ) : assetsPage.items.length ? (
+            <>
+              <div className="table-wrap">
+                <table className="asset-table">
+                  <thead>
+                    <tr>
+                      <SortableHeader label="资产" sortKey="name" activeKey={assetSort.key} direction={assetSort.direction} onSort={(key, direction) => { setAssetSort({ key, direction }); setAssetPage(1); }} />
+                      <SortableHeader label="运行" sortKey="running" activeKey={assetSort.key} direction={assetSort.direction} onSort={(key, direction) => { setAssetSort({ key, direction }); setAssetPage(1); }} />
+                      <SortableHeader label="代理" sortKey="proxy" activeKey={assetSort.key} direction={assetSort.direction} onSort={(key, direction) => { setAssetSort({ key, direction }); setAssetPage(1); }} />
+                      <SortableHeader label="网络" sortKey="network" activeKey={assetSort.key} direction={assetSort.direction} onSort={(key, direction) => { setAssetSort({ key, direction }); setAssetPage(1); }} />
+                      <th>已确认 AI 域名</th>
+                      <SortableHeader label="Skill" sortKey="skills" activeKey={assetSort.key} direction={assetSort.direction} onSort={(key, direction) => { setAssetSort({ key, direction }); setAssetPage(1); }} />
+                      <SortableHeader label="最近发现" sortKey="last_seen" activeKey={assetSort.key} direction={assetSort.direction} onSort={(key, direction) => { setAssetSort({ key, direction }); setAssetPage(1); }} />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {assetsPage.items.map(asset => {
+                      const kind = assetKind(asset);
+                      return (
+                        <tr
+                          key={asset.id}
+                          className={selectedId === asset.id ? "selected" : ""}
+                          onClick={() => onSelect(asset.id)}
+                          tabIndex={0}
+                          onKeyDown={event => event.key === "Enter" && onSelect(asset.id)}
+                          data-testid={`asset-row-${kind}`}
+                        >
+                          <td>
+                            <div className="asset-cell">
+                              <span className={`asset-icon ${kind}`}>{kind === "mcp" ? "M" : kind === "service" ? "服" : kind === "skill" ? "S" : "A"}</span>
+                              <div><strong>{asset.display_name || asset.name}</strong><span>{assetTypeLabel(asset)} · {asset.version || asset.confidence}</span></div>
+                            </div>
+                          </td>
+                          <td><Badge tone={asset.running ? "good" : "neutral"}>{asset.running ? "运行中" : "未运行"}</Badge></td>
+                          <td><Badge tone={asset.proxy_enabled ? "good" : asset.proxy_manageable ? "warn" : "neutral"}>{asset.proxy_enabled ? "已选择" : asset.proxy_manageable ? "未选择" : "不可代理"}</Badge></td>
+                          <td><strong className="tabular">{asset.network_requests || 0}</strong><span className="cell-sub">{formatBytes(asset.network_bytes)}</span></td>
+                          <td>
+                            <div className="domain-chip-list">
+                              {(aiDomainsByAsset.get(asset.id) || []).slice(0, 2).map(domain => <span className="domain-chip" key={domain}>{domain}</span>)}
+                              {(aiDomainsByAsset.get(asset.id)?.length || 0) > 2 ? <span className="domain-chip more">+{(aiDomainsByAsset.get(asset.id)?.length || 0) - 2}</span> : null}
+                              {!aiDomainsByAsset.get(asset.id)?.length ? <span className="muted">—</span> : null}
+                            </div>
+                          </td>
+                          <td><strong className="tabular">{asset.skill_count}</strong></td>
+                          <td><span>{relativeTime(asset.last_seen)}</span><span className="cell-sub truncate">{asset.executable || asset.identity || asset.install_path || "—"}</span></td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <Pagination
+                page={assetsPage.page}
+                pages={assetsPage.pages}
+                total={assetsPage.total}
+                pageSize={assetPageSize}
+                onPageChange={setAssetPage}
+                onPageSizeChange={size => { setAssetPageSize(size); setAssetPage(1); }}
+                testId="asset-pagination"
+                noun="个资产"
+              />
+            </>
+          ) : (
+            <EmptyState title="没有匹配的资产" detail="调整类型、运行状态或搜索条件后重试。" />
+          )}
+        </Section>
+          <AssetInspector
+          asset={selected}
+            domains={selected ? aiDomainsByAsset.get(selected.id) || [] : []}
+          onClose={() => onSelect("")}
+          busy={actionBusy}
+          onToggleProxy={(asset, enabled) => void onToggleProxy(asset, enabled)}
+        />
+      </div>
+      {selected ? <button className="mobile-inspector-action" type="button" onClick={() => onOpenSessionsForAsset(selected)}>查看该资产的网络会话</button> : null}
+      {previewId ? <SkillPreviewDialog skillId={previewId} onClose={() => setPreviewId("")} /> : null}
+    </div>
+  );
+}
+
+function SkillTable({
+  skills,
+  loading,
+  error,
+  onPreview,
+  sort,
+  onSort,
+}: {
+  skills: SkillSummary[];
+  loading: boolean;
+  error: string;
+  onPreview: (id: string) => void;
+  sort: { key: string; direction: SortDirection };
+  onSort: (key: string, direction: SortDirection) => void;
+}) {
+  if (loading) return <div className="panel-loading"><Spinner label="读取 Skill 清点" /></div>;
+  if (error) return <div className="inline-error">{error}</div>;
+  if (!skills.length) return <EmptyState title="尚未发现 Skill" detail="Agent 配置目录中的 SKILL.md 会在完整清点后显示。" />;
+  return (
+    <div className="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <SortableHeader label="Skill" sortKey="name" activeKey={sort.key} direction={sort.direction} onSort={onSort} />
+            <SortableHeader label="宿主 Agent" sortKey="agent" activeKey={sort.key} direction={sort.direction} onSort={onSort} />
+            <SortableHeader label="扫描" sortKey="scan" activeKey={sort.key} direction={sort.direction} onSort={onSort} />
+            <SortableHeader label="风险" sortKey="risk" activeKey={sort.key} direction={sort.direction} onSort={onSort} />
+            <SortableHeader label="工具" sortKey="tools" activeKey={sort.key} direction={sort.direction} onSort={onSort} />
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {skills.map(skill => (
+            <tr key={skill.id} data-testid="skill-row">
+              <td><div className="cell-primary">{skill.name}</div><span className="cell-sub truncate">{skill.file_path}</span></td>
+              <td>{skill.agent_name || skill.host_name || "—"}</td>
+              <td><Badge tone={skill.scan_status === "completed" ? "good" : skill.scan_status === "partial" ? "warn" : ["failed", "error", "too_large"].includes(skill.scan_status) ? "bad" : "neutral"}>{scanLabel(skill.scan_status)}</Badge></td>
+              <td><Badge tone={skill.risk_level === "high" ? "bad" : skill.risk_level === "medium" ? "warn" : skill.risk_level ? "info" : "good"}>{skill.risk_level || "无"}</Badge></td>
+              <td><span className="truncate">{skill.tools?.join(" · ") || "—"}</span></td>
+              <td><button className="text-button" type="button" onClick={() => onPreview(skill.id)}>预览</button></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function filterLabel(filter: AssetFilter): string {
+  return ({ all: "全部", agent: "Agent", skill: "Skill", mcp: "MCP", service: "AI 服务", other: "其他" } as Record<AssetFilter, string>)[filter];
+}
+
+function scanLabel(status: string): string {
+  return ({ completed: "已完成", queued: "排队中", scanning: "扫描中", partial: "部分完成", too_large: "超过限制", failed: "失败", error: "异常", unscanned: "未扫描" } as Record<string, string>)[status] || status || "未扫描";
+}
+
+function assetSortValue(asset: Asset, key: string): string | number | boolean | undefined {
+  switch (key) {
+    case "name": return asset.display_name || asset.name;
+    case "running": return asset.running;
+    case "proxy": return asset.proxy_enabled;
+    case "network": return asset.network_requests || 0;
+    case "skills": return asset.skill_count;
+    case "last_seen": return asset.last_seen ? new Date(asset.last_seen).getTime() : 0;
+    default: return undefined;
+  }
+}
+
+function skillSortValue(skill: SkillSummary, key: string): string | number | undefined {
+  switch (key) {
+    case "name": return skill.name;
+    case "agent": return skill.agent_name || skill.host_name;
+    case "scan": return ({ completed: 0, partial: 1, unscanned: 2, queued: 3, scanning: 4, too_large: 5, failed: 6, error: 7 } as Record<string, number>)[skill.scan_status] ?? 8;
+    case "risk": return ({ high: 3, medium: 2, low: 1 } as Record<string, number>)[skill.risk_level || ""] || 0;
+    case "tools": return skill.tools?.length || 0;
+    default: return undefined;
+  }
+}

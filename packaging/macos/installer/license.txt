@@ -1,0 +1,8 @@
+AgenticGuard internal deployment notice
+
+This package installs a system proxy service and a root certificate used for
+authorized HTTPS inspection. Install only on devices covered by the deploying
+organization's security and privacy policy.
+
+The MITM CA private key must remain on the gateway and must never be included
+in endpoint installation packages.

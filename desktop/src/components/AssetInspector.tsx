@@ -1,0 +1,161 @@
+import { assetKind, assetTypeLabel, formatBytes, formatTime, relativeTime, riskTone } from "../lib";
+import type { Asset } from "../types";
+import { Badge } from "./Primitives";
+
+export function AssetInspector({
+  asset,
+  domains,
+  onClose,
+  onToggleProxy,
+  busy,
+}: {
+  asset: Asset | null;
+  domains: string[];
+  onClose: () => void;
+  onToggleProxy: (asset: Asset, enabled: boolean) => void;
+  busy: boolean;
+}) {
+  if (!asset) {
+    return (
+      <aside className="inspector inspector-empty" aria-label="资产详情">
+        <span className="inspector-glyph">◎</span>
+        <strong>选择一个资产</strong>
+        <p>查看运行证据、关联 Skill/MCP、网络目标和代理状态。</p>
+      </aside>
+    );
+  }
+  const kind = assetKind(asset);
+  return (
+    <aside className="inspector" aria-label="资产详情" data-testid="asset-inspector">
+      <header className="inspector-head">
+        <div>
+          <span className="eyebrow">{assetTypeLabel(asset)}</span>
+          <h2>{asset.display_name || asset.name}</h2>
+          <p>{asset.description || asset.identity || asset.asset_type}</p>
+        </div>
+        <button className="icon-button" type="button" aria-label="关闭资产详情" onClick={onClose}>×</button>
+      </header>
+      <div className="inspector-status">
+        <Badge tone={asset.running ? "good" : "neutral"}>{asset.running ? "运行中" : "未运行"}</Badge>
+        <Badge tone={asset.proxy_enabled ? "good" : asset.proxy_manageable ? "warn" : "neutral"}>
+          {asset.proxy_enabled ? "正在保护" : asset.proxy_manageable ? "尚未保护" : "不可保护"}
+        </Badge>
+        <Badge tone={riskTone(asset)}>{asset.risk?.audit_signals?.length ? "存在风险信号" : asset.confidence === "possible" ? "需复核" : "证据稳定"}</Badge>
+      </div>
+
+      {asset.proxy_manageable ? (
+        <button
+          type="button"
+          className={asset.proxy_enabled ? "button button-secondary full" : "button button-primary full"}
+          disabled={busy}
+          onClick={() => onToggleProxy(asset, !asset.proxy_enabled)}
+          data-testid="inspector-proxy-toggle"
+        >
+          {busy ? "正在更新…" : asset.proxy_enabled ? "停止保护此应用" : "保护此应用"}
+        </button>
+      ) : null}
+
+      <div className="inspector-section">
+        <h3>身份与运行</h3>
+        <dl className="detail-grid">
+          <div><dt>版本</dt><dd>{asset.version || "—"}</dd></div>
+          <div><dt>置信度</dt><dd>{asset.confidence || "—"}{asset.confidence_score ? ` · ${asset.confidence_score}` : ""}</dd></div>
+          <div className="wide"><dt>清点与识别方式</dt><dd>{asset.details?.discovery_method || asset.discovery_source || asset.source || "—"}</dd></div>
+          <div><dt>PID</dt><dd className="mono">{asset.pid || "—"}</dd></div>
+          <div><dt>生命周期</dt><dd>{asset.liveness || (asset.running ? "active" : "inactive")}</dd></div>
+          <div className="wide"><dt>可执行路径</dt><dd className="mono wrap">{asset.executable || asset.binary_path || asset.install_path || "—"}</dd></div>
+          <div><dt>首次发现</dt><dd>{formatTime(asset.first_seen)}</dd></div>
+          <div><dt>最近发现</dt><dd>{relativeTime(asset.last_seen)}</dd></div>
+        </dl>
+      </div>
+
+      <div className="inspector-section">
+        <h3>网络证据</h3>
+        <div className="inline-stats">
+          <div><strong>{asset.network_requests || 0}</strong><span>请求</span></div>
+          <div><strong>{formatBytes(asset.network_bytes)}</strong><span>流量</span></div>
+          <div><strong>{domains.length}</strong><span>目标</span></div>
+        </div>
+        {domains.length ? (
+          <div className="domain-observation-list">
+            {domains.slice(0, 8).map(domain => {
+              const observation = asset.domain_observations?.find(item => item.host === domain);
+              return (
+                <div key={domain}>
+                  <strong className="mono">{domain}</strong>
+                  <span>{observation?.request_count || 0} 请求 · {observation?.last_seen ? relativeTime(observation.last_seen) : "已观察"}</span>
+                </div>
+              );
+            })}
+          </div>
+        ) : <p className="muted">暂无已记录的 AI 网络目标。</p>}
+      </div>
+
+      <div className="inspector-section">
+        <h3>治理状态</h3>
+        <dl className="detail-grid">
+          <div><dt>流量保护</dt><dd>{asset.proxy_enabled ? "已开启" : asset.proxy_manageable ? "尚未开启" : "不支持"}</dd></div>
+          <div><dt>网络关联</dt><dd>{domains.length} 个 AI 域名</dd></div>
+          <div><dt>供应链</dt><dd>{asset.risk?.pinned === false ? "版本未固定" : asset.risk?.pinned === true ? "版本已固定" : "未判定"}</dd></div>
+          <div><dt>复核状态</dt><dd>{asset.confidence === "possible" ? "需要复核" : "证据稳定"}</dd></div>
+        </dl>
+      </div>
+
+      {kind === "mcp" ? (
+        <div className="inspector-section">
+          <h3>MCP 能力</h3>
+          <dl className="detail-grid">
+            <div><dt>传输</dt><dd>{asset.details?.transport || asset.risk?.transport || "—"}</dd></div>
+            <div><dt>认证</dt><dd>{asset.details?.auth || "—"}</dd></div>
+            <div className="wide"><dt>Server</dt><dd className="mono wrap">{asset.identity || asset.details?.url || asset.details?.command || "—"}</dd></div>
+          </dl>
+          <CapabilityList capabilities={asset.capabilities || []} />
+        </div>
+      ) : null}
+
+      <div className="inspector-section">
+        <h3>关联 Skill</h3>
+        {asset.skills?.length || asset.skill_names?.length ? (
+          <div className="related-list">
+            {(asset.skills || asset.skill_names?.map(name => ({ name })) || []).slice(0, 8).map(skill => (
+              <div key={skill.name}>
+                <strong>{skill.name}</strong>
+                <span>{(skill as { tools?: string[] }).tools?.join(" · ") || "未声明工具"}</span>
+              </div>
+            ))}
+          </div>
+        ) : <p className="muted">未发现关联 Skill。</p>}
+      </div>
+
+      <div className="inspector-section">
+        <h3>证据</h3>
+        <div className="evidence-list">
+          {(asset.evidence_details || []).slice(0, 8).map((evidence, index) => (
+            <div key={`${evidence.path}-${index}`}>
+              <Badge tone="info">
+                {evidence.channel === "local_transport"
+                  ? "本地回环归属"
+                  : evidence.channel === "network"
+                    ? "网络识别"
+                    : evidence.channel || evidence.source || "证据"}
+              </Badge>
+              <span className="wrap">
+                {evidence.path ? <strong className="mono">{evidence.path}</strong> : null}
+                {evidence.proof ? <span>{evidence.proof}</span> : !evidence.path ? "—" : null}
+              </span>
+            </div>
+          ))}
+          {!asset.evidence_details?.length && (asset.evidence || []).slice(0, 8).map(evidence => (
+            <div key={evidence}><Badge tone="neutral">证据</Badge><span className="mono wrap">{evidence}</span></div>
+          ))}
+          {!asset.evidence?.length && !asset.evidence_details?.length ? <p className="muted">未提供额外证据。</p> : null}
+        </div>
+      </div>
+    </aside>
+  );
+}
+
+function CapabilityList({ capabilities }: { capabilities: string[] }) {
+  if (!capabilities.length) return <p className="muted">未声明工具、资源或提示词能力。</p>;
+  return <ul className="tag-list">{capabilities.slice(0, 12).map(capability => <li key={capability}>{capability}</li>)}</ul>;
+}

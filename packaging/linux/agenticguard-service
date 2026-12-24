@@ -1,0 +1,304 @@
+#!/bin/sh
+set -eu
+
+GUARD="${AGENTICGUARD_SERVICE_GUARD:-/usr/local/agenticguard/bin/guard}"
+NETWORK_WATCH="${AGENTICGUARD_SERVICE_NETWORK_WATCH:-/usr/local/agenticguard/bin/agenticguard-network-watch}"
+DESKTOP="${AGENTICGUARD_SERVICE_DESKTOP:-/opt/agenticguard/desktop/AgenticGuard}"
+ADR="${GUARD_ADR_BINARY:-/var/lib/agenticguard/plugins/runtime/adr/adr}"
+RUNTIME_DIR="${AGENTICGUARD_SERVICE_RUNTIME_DIR:-/var/lib/agenticguard}"
+LOG_FILE="${AGENTICGUARD_SERVICE_LOG_FILE:-/var/log/agenticguard/guard.log}"
+GUARD_PID_FILE="$RUNTIME_DIR/guard.pid"
+WATCH_PID_FILE="$RUNTIME_DIR/network-watch.pid"
+DESKTOP_PID_FILE="$RUNTIME_DIR/desktop.pid"
+DESKTOP_ENABLED="${GUARD_DESKTOP_ENABLED:-false}"
+DESKTOP_USER="${GUARD_DESKTOP_USER:-}"
+LOGINCTL="${AGENTICGUARD_SERVICE_LOGINCTL:-loginctl}"
+RUNUSER="${AGENTICGUARD_SERVICE_RUNUSER:-}"
+PGREP="${AGENTICGUARD_SERVICE_PGREP:-pgrep}"
+
+GUARD_PID=""
+WATCH_PID=""
+DESKTOP_PID=""
+DESKTOP_POLL_TICKS=0
+STOPPING=false
+
+usage() {
+    echo "usage: agenticguard-service -- <guard run arguments...>" >&2
+    exit 64
+}
+
+if [ "${1:-}" != "--" ]; then
+    usage
+fi
+shift
+if [ "$#" -eq 0 ]; then
+    usage
+fi
+
+# The systemd unit starts this supervisor directly instead of going through
+# agenticguard-control. Carry the default-home setting into Guard here as well
+# so a service start inventories the same profiles as a controller-managed
+# start. Explicit --asset-home arguments remain authoritative.
+has_option() {
+    option="$1"
+    shift
+    for value in "$@"; do
+        [ "$value" = "$option" ] && return 0
+    done
+    return 1
+}
+
+if [ "${GUARD_ASSET_INCLUDE_DEFAULT_HOMES:-false}" = "true" ] &&
+    ! has_option --asset-home "$@"; then
+    passwd_file="${AGENTICGUARD_SERVICE_PASSWD_FILE:-/etc/passwd}"
+    asset_homes="$(awk -F: '
+        $3 >= 1000 && $3 < 65534 && $6 ~ /^\// { print $6 }
+    ' "$passwd_file" 2>/dev/null || true)"
+    seen_homes=" "
+    for asset_home in $asset_homes /root; do
+        [ -d "$asset_home" ] || continue
+        case "$seen_homes" in
+            *" $asset_home "*) continue ;;
+        esac
+        seen_homes="$seen_homes$asset_home "
+        set -- "$@" --asset-home "$asset_home"
+    done
+fi
+
+mkdir -p "$RUNTIME_DIR" "$(dirname "$LOG_FILE")"
+chmod 0700 "$RUNTIME_DIR"
+umask 0077
+rm -f "$GUARD_PID_FILE" "$WATCH_PID_FILE" "$DESKTOP_PID_FILE"
+
+log() {
+    printf '%s agenticguard-service: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >>"$LOG_FILE"
+}
+
+process_identity() {
+    pid="$1"
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$pid" 2>/dev/null || return 1
+    [ -r "/proc/$pid/stat" ] || return 0
+    state="$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null |
+        awk '{print $1}')"
+    [ "$state" != "Z" ]
+}
+
+terminate_process() {
+    pid="$1"
+    process_identity "$pid" || return 0
+    kill -TERM "$pid" 2>/dev/null || true
+    attempts=0
+    while process_identity "$pid" && [ "$attempts" -lt 50 ]; do
+        sleep 0.1
+        attempts=$((attempts + 1))
+    done
+    process_identity "$pid" && kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+}
+
+write_pid() {
+    file="$1"
+    pid="$2"
+    tmp="${file}.$$"
+    printf '%s\n' "$pid" >"$tmp"
+    mv "$tmp" "$file"
+}
+
+start_guard() {
+    rm -f "$GUARD_PID_FILE"
+    "$GUARD" "$@" >>"$LOG_FILE" 2>&1 &
+    GUARD_PID=$!
+    write_pid "$GUARD_PID_FILE" "$GUARD_PID"
+    log "started Guard pid=$GUARD_PID"
+}
+
+start_network_watch() {
+    rm -f "$WATCH_PID_FILE"
+    AGENTICGUARD_WATCH_PID_FILE="$GUARD_PID_FILE" \
+        "$NETWORK_WATCH" >>"$LOG_FILE" 2>&1 &
+    WATCH_PID=$!
+    write_pid "$WATCH_PID_FILE" "$WATCH_PID"
+    log "started network watchdog pid=$WATCH_PID"
+}
+
+desktop_user_exists() {
+    [ "$DESKTOP_ENABLED" = "true" ] || return 1
+    [ -x "$DESKTOP" ] || return 1
+    [ -n "$DESKTOP_USER" ] && [ "$DESKTOP_USER" != "root" ] || return 1
+    [ -n "$RUNUSER" ] && [ -x "$RUNUSER" ] || command -v runuser >/dev/null 2>&1
+}
+
+desktop_session_info() {
+    user="$1"
+    uid="$2"
+    runtime_dir="/run/user/$uid"
+    for session in $("$LOGINCTL" list-sessions --no-legend 2>/dev/null |
+        awk -v user="$user" '$3 == user {print $1}'); do
+        active="$("$LOGINCTL" show-session "$session" -p Active --value 2>/dev/null || true)"
+        [ "$active" = "yes" ] || continue
+        session_type="$("$LOGINCTL" show-session "$session" -p Type --value 2>/dev/null || true)"
+        case "$session_type" in
+            x11|wayland) ;;
+            *) continue ;;
+        esac
+        display="$("$LOGINCTL" show-session "$session" -p Display --value 2>/dev/null || true)"
+        wayland="$("$LOGINCTL" show-session "$session" -p WaylandDisplay --value 2>/dev/null || true)"
+        if [ "$session_type" = "wayland" ] && [ -z "$wayland" ] && [ -d "$runtime_dir" ]; then
+            for socket in "$runtime_dir"/wayland-*; do
+                [ -S "$socket" ] || continue
+                wayland="$(basename "$socket")"
+                break
+            done
+        fi
+        if [ -n "$display" ] || [ -n "$wayland" ]; then
+            printf '%s\t%s\n' "$display" "$wayland"
+            return 0
+        fi
+    done
+    return 1
+}
+
+desktop_is_running() {
+    if [ -n "$DESKTOP_PID" ]; then
+        process_identity "$DESKTOP_PID" && return 0
+        wait "$DESKTOP_PID" 2>/dev/null || true
+        rm -f "$DESKTOP_PID_FILE"
+        DESKTOP_PID=""
+    fi
+    "$PGREP" -u "$DESKTOP_USER" -f "^$DESKTOP( |$)" >/dev/null 2>&1
+}
+
+stop_managed_desktop() {
+    [ -n "$DESKTOP_PID" ] || return 0
+    terminate_process "$DESKTOP_PID"
+    DESKTOP_PID=""
+    rm -f "$DESKTOP_PID_FILE"
+    log "stopped Desktop because its graphical session is no longer available"
+}
+
+stop_adr_collectors() {
+    pids="$("$PGREP" -f "^$ADR collect( |$)" 2>/dev/null || true)"
+    [ -n "$pids" ] || return 0
+    for pid in $pids; do
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+    attempts=0
+    while [ "$attempts" -lt 20 ]; do
+        remaining=false
+        for pid in $pids; do
+            kill -0 "$pid" 2>/dev/null && remaining=true
+        done
+        [ "$remaining" = "false" ] && return 0
+        sleep 0.1
+        attempts=$((attempts + 1))
+    done
+    for pid in $pids; do
+        kill -KILL "$pid" 2>/dev/null || true
+    done
+}
+
+start_desktop() {
+    desktop_user_exists || return 0
+    desktop_is_running && return 0
+    uid="$(id -u "$DESKTOP_USER" 2>/dev/null || true)"
+    [ -n "$uid" ] || return 1
+    session_info="$(desktop_session_info "$DESKTOP_USER" "$uid" || true)"
+    [ -n "$session_info" ] || return 1
+    display="$(printf '%s' "$session_info" | cut -f1)"
+    wayland="$(printf '%s' "$session_info" | cut -f2)"
+    home="$(getent passwd "$DESKTOP_USER" 2>/dev/null | cut -d: -f6)"
+    [ -n "$home" ] || home="$(dirname "$(getent passwd "$DESKTOP_USER" 2>/dev/null | cut -d: -f7)")"
+    if [ -z "$RUNUSER" ]; then
+        RUNUSER="$(command -v runuser)"
+    fi
+    runtime_dir="/run/user/$uid"
+    dbus_address="unix:path=$runtime_dir/bus"
+    xauthority="$home/.Xauthority"
+    if [ ! -r "$xauthority" ]; then
+        for candidate in "$runtime_dir/gdm/Xauthority" "$runtime_dir"/.mutter-Xwaylandauth.*; do
+            [ -r "$candidate" ] || continue
+            xauthority="$candidate"
+            break
+        done
+    fi
+    log "starting Desktop user=$DESKTOP_USER display=${display:-none} wayland=${wayland:-none}"
+    "$RUNUSER" -u "$DESKTOP_USER" -- env -i \
+        PATH=/usr/local/bin:/usr/bin:/bin \
+        HOME="$home" \
+        USER="$DESKTOP_USER" \
+        LOGNAME="$DESKTOP_USER" \
+        XDG_RUNTIME_DIR="$runtime_dir" \
+        DBUS_SESSION_BUS_ADDRESS="$dbus_address" \
+        DISPLAY="$display" \
+        WAYLAND_DISPLAY="$wayland" \
+        XAUTHORITY="$xauthority" \
+        "$DESKTOP" >>"$LOG_FILE" 2>&1 &
+    DESKTOP_PID=$!
+    write_pid "$DESKTOP_PID_FILE" "$DESKTOP_PID"
+    log "started Desktop pid=$DESKTOP_PID"
+    # runuser forks the Desktop child. Move that process tree into the product
+    # slice promptly, before Guard's normal periodic reconciliation, so the
+    # Guard service memory limit never becomes the Desktop memory ceiling.
+    for attempt in 1 2 3 4 5; do
+        sleep 0.2
+        "$GUARD" product-cpu-sync >>"$LOG_FILE" 2>&1 || true
+    done
+    return 0
+}
+
+cleanup() {
+    [ "$STOPPING" = "true" ] && return 0
+    STOPPING=true
+    log "stopping terminal service children"
+    terminate_process "$DESKTOP_PID"
+    terminate_process "$WATCH_PID"
+    terminate_process "$GUARD_PID"
+    stop_adr_collectors
+    rm -f "$GUARD_PID_FILE" "$WATCH_PID_FILE" "$DESKTOP_PID_FILE"
+    log "terminal service children stopped"
+}
+
+trap cleanup EXIT
+trap 'exit 0' INT TERM HUP
+
+start_network_watch
+start_guard "$@"
+
+while :; do
+    if ! process_identity "$GUARD_PID"; then
+        wait "$GUARD_PID" 2>/dev/null || true
+        rm -f "$GUARD_PID_FILE"
+        stop_adr_collectors
+        log "Guard exited; restarting"
+        sleep 3
+        [ "$STOPPING" = "true" ] || start_guard "$@"
+    fi
+
+    if ! process_identity "$WATCH_PID"; then
+        wait "$WATCH_PID" 2>/dev/null || true
+        rm -f "$WATCH_PID_FILE"
+        log "network watchdog exited; restarting"
+        sleep 1
+        [ "$STOPPING" = "true" ] || start_network_watch
+    fi
+
+    DESKTOP_POLL_TICKS=$((DESKTOP_POLL_TICKS + 1))
+    if [ $((DESKTOP_POLL_TICKS % 5)) -eq 0 ]; then
+        if desktop_user_exists; then
+            uid="$(id -u "$DESKTOP_USER" 2>/dev/null || true)"
+            if [ -n "$uid" ] &&
+                session_info="$(desktop_session_info "$DESKTOP_USER" "$uid")"; then
+                if ! desktop_is_running; then
+                    start_desktop || true
+                fi
+            else
+                stop_managed_desktop
+            fi
+        else
+            stop_managed_desktop
+        fi
+    fi
+
+    sleep 1
+done

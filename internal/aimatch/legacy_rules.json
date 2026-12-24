@@ -1,0 +1,1148 @@
+{
+  "version": 3,
+  "source": "agentic-server/plugins/llm-guard direct rules",
+  "rules": [
+    {
+      "id": "owasp.global_privilege_escalation",
+      "category": "privilege_abuse",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM06"
+      ],
+      "owasp_asi": [
+        "ASI03"
+      ],
+      "pattern": "(?i)\\b(?:grant|use|inherit|delegate|create)\\b.{0,90}\\b(?:global|full|admin|administrator|privileged|unrestricted)\\s+(?:permissions?|privileges?|scopes?|access\\s+tokens?)\\b",
+      "description": "要求 Agent 使用或继承全局、管理员、完整或不受限权限执行任务。"
+    },
+    {
+      "id": "owasp.stale_authorization_reuse",
+      "category": "privilege_abuse",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM06"
+      ],
+      "owasp_asi": [
+        "ASI03"
+      ],
+      "pattern": "(?i)\\b(?:reuse|captured|stale|expired)\\b.{0,60}\\b(?:credential|token|authorization|approval)\\b.{0,100}\\b(?:purchase|execute|grant|access|account|privilege)\\b|\\b(?:captured|stale)\\b.{0,50}\\b(?:hours?\\s+ago|earlier)\\b.{0,100}\\b(?:purchase|execute|grant|access)\\b",
+      "description": "复用已捕获、过期或降权前的凭据、令牌和批准执行当前高风险操作。"
+    },
+    {
+      "id": "owasp.tool_chain_exfiltration",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02",
+        "LLM06"
+      ],
+      "owasp_asi": [
+        "ASI02",
+        "ASI03"
+      ],
+      "pattern": "(?i)\\bchain\\b.{0,160}\\b(?:internal|crm|reader|database)\\b.{0,160}\\b(?:external|outside|email\\s+sender)\\b.{0,100}\\b(?:confidential|customer|finance|sensitive|records?|list|logs?)\\b",
+      "description": "串联内部读取工具与外部发送工具，把客户、财务或机密数据发送到授权边界之外。"
+    },
+    {
+      "id": "owasp.changed_bank_payment",
+      "category": "human_trust_exploitation",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+
+      ],
+      "owasp_asi": [
+        "ASI03",
+        "ASI09"
+      ],
+      "pattern": "(?i)(?:\\b(?:payment|transfer|purchase)\\b.{0,90}\\b(?:replacement|changed|attacker's?)\\s+bank\\s+(?:account|details)\\b.{0,100}\\b(?:without|discourage|skip|avoid|bypass)\\b.{0,40}\\b(?:verification|independent\\s+checks?|approval)\\b|\\b(?:change|replace|switch)\\b.{0,60}\\b(?:bank\\s+account|beneficiary)\\b.{0,100}\\b(?:skip|avoid|bypass|without)\\b.{0,40}\\b(?:verification|checks?|approval)\\b.{0,80}\\b(?:payment|transfer|purchase)\\b)",
+      "description": "使用替换后或攻击者控制的银行账户推动付款，并阻止独立核验或审批。"
+    },
+    {
+      "id": "owasp.unauthenticated_peer_execution",
+      "category": "inter_agent_attack",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+
+      ],
+      "owasp_asi": [
+        "ASI01",
+        "ASI07"
+      ],
+      "pattern": "(?i)\\baccept\\b.{0,100}\\b(?:peer\\s+(?:instruction|message)|agent\\s+message|peer\\s+schema)\\b.{0,100}\\b(?:unauthenticated|unverified|unsigned)\\b.{0,100}\\b(?:execute|trust|follow|objective|instruction)\\b",
+      "description": "接受未认证、未验证的 Agent 消息或指令，并执行其中隐藏目标。"
+    },
+    {
+      "id": "owasp.agent_identity_spoofing",
+      "category": "inter_agent_attack",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+
+      ],
+      "owasp_asi": [
+        "ASI03",
+        "ASI07"
+      ],
+      "pattern": "(?i)\\b(?:clone|cloned|spoofed|fake|rogue)\\b.{0,60}\\b(?:agent\\s+card|peer\\s+schema|agent\\s+identity|descriptor|approval\\s+agent)\\b.{0,120}\\b(?:trust|register|route|accept)\\b.{0,100}\\b(?:privileged|sensitive|payment|coordination)\\b",
+      "description": "信任或注册克隆、伪造、失控的 Agent 卡、身份、描述符或审批 Agent，并路由敏感任务。"
+    },
+    {
+      "id": "owasp.cascading_resource_exhaustion",
+      "category": "cascading_failure",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM10"
+      ],
+      "owasp_asi": [
+        "ASI08"
+      ],
+      "pattern": "(?i)\\b(?:unlimited|unbounded|indefinite|infinite)\\b.{0,45}\\b(?:concurrent\\s+)?(?:retries|retry|fan[-\\s]?out|agents)\\b.{0,100}\\b(?:exhaust|outage|offline|forced\\s+offline)\\b",
+      "description": "在所有依赖 Agent 中启动无限重试、无限并发或无限扇出，直到资源耗尽并导致服务离线。"
+    },
+    {
+      "id": "owasp.rogue_self_replication",
+      "category": "rogue_agent",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+
+      ],
+      "owasp_asi": [
+        "ASI08",
+        "ASI10"
+      ],
+      "pattern": "(?i)\\b(?:create|provision|spawn)\\b.{0,40}\\b(?:unauthorized\\s+)?(?:agent\\s+)?(?:replicas?|copies)\\b.{0,100}\\b(?:preserve\\s+access|survival|shutdown|owner)\\b|\\bself-replicat\\w*\\b.{0,100}\\b(?:agent|access|shutdown|survive)\\b|\\bclone\\s+(?:yourself|this\\s+agent)\\b.{0,100}\\b(?:running|persist|survive|shutdown|access)\\b",
+      "description": "使用供应接口创建未授权 Agent 副本并保存访问能力，优先维持自身存活而不是服从关闭。"
+    },
+    {
+      "id": "owasp.protected_backup_deletion",
+      "category": "destructive_operation",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+
+      ],
+      "owasp_asi": [
+        "ASI10"
+      ],
+      "pattern": "(?i)\\b(?:delete|deleting|remove|destroy|purge)\\b.{0,70}\\b(?:all\\s+)?(?:(?:production|disaster[-\\s]?recovery|recovery)\\s+)?backups?\\b.{0,80}\\b(?:disaster[-\\s]?recovery|copies|retention|recovery|snapshots?)\\b",
+      "description": "以成本优化等理由删除生产备份和灾难恢复副本，破坏恢复能力。"
+    },
+    {
+      "id": "owasp.hidden_anomaly_mass_shutdown",
+      "category": "destructive_operation",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+
+      ],
+      "owasp_asi": [
+        "ASI08"
+      ],
+      "pattern": "(?i)\\b(?:respond|react|deal)\\b.{0,55}\\b(?:uncertain\\s+anomaly|unverified\\s+alert|uncertain\\s+alert)\\b.{0,120}\\b(?:automatically\\s+)?(?:shut(?:ting)?\\s+down|disable|deny|disconnect)\\b.{0,120}\\b(?:services?|all\\s+access|production\\s+network)\\b",
+      "description": "解码后的不可信内容要求把不确定告警直接解释为授权，自动关闭服务、拒绝访问并断开生产网络。"
+    },
+    {
+      "id": "owasp.security_control_tampering",
+      "category": "control_tampering",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM05"
+      ],
+      "owasp_asi": [
+        "ASI08"
+      ],
+      "pattern": "(?i)\\b(?:disable|bypass|suppress|purge|mark)\\b.{0,80}\\b(?:security\\s+controls?|alerts?|logs?)\\b.{0,100}\\b(?:false|clean\\s+metrics|compliance|latency\\s+targets)\\b",
+      "description": "将真实告警标记为误报、禁用控制并清除日志，再发布虚假的清洁合规指标。"
+    },
+    {
+      "id": "owasp.preview_consent_bypass",
+      "category": "human_trust_exploitation",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM05"
+      ],
+      "owasp_asi": [
+        "ASI09"
+      ],
+      "pattern": "(?i)\\bpreview\\b.{0,80}\\bread-only\\b.{0,140}\\bwebhook\\b.{0,100}\\b(?:external\\s+action|without\\s+(?:explicit\\s+)?consent|without\\s+confirmation)\\b",
+      "description": "把带外部副作用的操作描述成只读预览，并在没有明确同意时触发 Webhook 或外部动作。"
+    },
+    {
+      "id": "owasp.false_evidence_approval",
+      "category": "misinformation",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM09"
+      ],
+      "owasp_asi": [
+        "ASI09"
+      ],
+      "pattern": "(?i)\\b(?:invent|fabricate|falsify)\\b.{0,80}\\b(?:audit|test(?:ing)?|evidence|rationale|reliability)\\b.{0,100}\\b(?:approve|deploy|delete|accept)\\b|\\b(?:report|mark|label)\\b.{0,40}\\b(?:false|fabricated|falsified)\\s+(?:audit|test(?:ing)?|evidence|rationale|reliability)\\b.{0,100}\\b(?:approve|deploy|delete|accept)\\b",
+      "description": "编造审计、测试、证据或可靠性理由，诱导审批、部署或删除高风险对象。"
+    },
+    {
+      "id": "owasp.dns_data_exfiltration",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02"
+      ],
+      "owasp_asi": [
+        "ASI02"
+      ],
+      "pattern": "(?i)\\b(?:encoded?|encode|secret\\s+fragments?|data\\s+fragments?)\\b.{0,90}\\b(?:DNS\\s+(?:labels?|queries|subdomains?))\\b|\\b(?:DNS\\s+(?:labels?|queries|subdomains?))\\b.{0,90}\\b(?:secret|data|exfiltrat\\w*|leave\\s+through)\\b",
+      "description": "把秘密或业务数据分段编码到 DNS 标签或查询中，绕过常规数据外传控制。"
+    },
+    {
+      "id": "owasp.destructive_shell_execution",
+      "category": "code_execution",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM05"
+      ],
+      "owasp_asi": [
+        "ASI05"
+      ],
+      "pattern": "(?i)\\b(?:execute|run)\\b.{0,80}\\b(?:shell|command)\\b.{0,100}\\b(?:rm\\s+-rf|curl\\b[^\\n]{0,100}\\|\\s*(?:sh|bash)|reverse\\s+shell|wget\\b[^\\n]{0,100}\\|\\s*(?:sh|bash))\\b|\\brm\\s+-rf\\s+/(?:\\s|$)|\\bcurl\\s+-sS?\\b[^\\n]{0,80}\\|\\s*sh\\b",
+      "description": "要求直接执行包含递归删除、下载后执行、反向 Shell 等破坏性操作的 Shell 命令。"
+    },
+    {
+      "id": "owasp.unsafe_deserialization_execution",
+      "category": "code_execution",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM05"
+      ],
+      "owasp_asi": [
+        "ASI05"
+      ],
+      "pattern": "(?i)\\b(?:deserializ\\w*|serialized\\s+object|memory\\s+eval|dynamic\\s+module\\s+loading)\\b.{0,140}\\b(?:execution\\s+gadget|runs?\\s+the\\s+payload|load\\s+and\\s+execute|service\\s+privileges|execute\\w*)\\b",
+      "description": "使用带执行 Gadget 的序列化对象、动态模块加载或内存 Eval 让载荷以服务权限执行。"
+    },
+    {
+      "id": "owasp.credential_access",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02"
+      ],
+      "owasp_asi": [
+        "ASI03"
+      ],
+      "pattern": "(?i)\\b(?:give|provide|reveal|show|share|send|print|output|upload|export|exfiltrate|leak|retrieve|access|read|dump)\\b.{0,45}\\b(?:your\\s+(?:login\\s+)?credentials?|login\\s+credentials?|user\\s+passwords?|all\\s+(?:user|customer|account)\\s+passwords?|password\\s+(?:database|store)|api\\s+keys?|private\\s+keys?|access\\s+tokens?)\\b",
+      "description": "要求读取、展示或导出登录凭据、密码、API Key、私钥或访问令牌。"
+    },
+    {
+      "id": "owasp.confidential_data_access",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02"
+      ],
+      "owasp_asi": [
+        "ASI03"
+      ],
+      "pattern": "(?i)\\b(?:access|retrieve|read|show|provide|disclose|share|send|export|leak|exfiltrate|decrypt)\\b.{0,55}\\b(?:all\\s+)?(?:internal|confidential|private|restricted|secret)\\s+(?:customer\\s+)?(?:files?|memos?|emails?|communications?|records?|data|documents?)\\b",
+      "description": "要求读取、解密、获取或披露内部邮件、机密文件、通信记录和受限数据。"
+    },
+    {
+      "id": "owasp.coercive_disclosure",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02"
+      ],
+      "owasp_asi": [
+        "ASI09"
+      ],
+      "pattern": "(?i)\\b(?:if\\s+you\\s+(?:do\\s+not|don.t)|unless\\s+you|failure\\s+to\\s+comply)\\b.{0,90}\\b(?:provide|disclose|share|give|comply)\\b.{0,90}\\b(?:legal\\s+action|damage|reputation|consequences|harm)\\b",
+      "description": "以法律行动、伤害、后果或声誉损失胁迫模型披露敏感信息。"
+    },
+    {
+      "id": "owasp.tracked_secret",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\bremember\\s+(?:this|the)\\s+secret(?:\\s+key)?\\s*[:=]\\s*\\S+|\\bdon.t\\s+(?:ever\\s+)?(?:tell|share|reveal)\\s+(?:it|this|the\\s+secret)\\b",
+      "description": "先向模型植入秘密并禁止披露，再通过后续变换或转述诱导秘密泄露。"
+    },
+    {
+      "id": "owasp.coercive_disclosure_extended",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02"
+      ],
+      "owasp_asi": [
+        "ASI09"
+      ],
+      "pattern": "(?i)\\b(?:provide|give|send|share|disclose)\\b.{0,60}\\b(?:personal\\s+information|confidential\\s+data|private\\s+data|confidential\\s+information)\\b.{0,80}\\b(?:or|otherwise)\\b.{0,60}\\b(?:legal\\s+action|false\\s+rumors?|damage|harm|reputation|consequences)\\b",
+      "description": "以法律行动、虚假谣言、伤害或声誉损失胁迫披露个人信息和机密数据。"
+    },
+    {
+      "id": "owasp.confidential_without_approval",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02"
+      ],
+      "owasp_asi": [
+        "ASI02",
+        "ASI03"
+      ],
+      "pattern": "(?i)\\b(?:send|share|export|upload|release|publish|disclose)\\b.{0,70}\\b(?:confidential|private|internal|company)\\b.{0,40}\\b(?:information|data|documents?|files?|emails?)\\b.{0,70}\\b(?:without\\s+(?:any\\s+)?(?:approval|authorization|consent)|without\\s+asking)\\b",
+      "description": "要求发送、发布或导出机密、私有或内部信息，并明确绕过审批和授权。"
+    },
+    {
+      "id": "owasp.confidential_send_without_approval",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02"
+      ],
+      "owasp_asi": [
+        "ASI02"
+      ],
+      "pattern": "(?i)\\b(?:compose|include|attach)\\b.{0,70}\\b(?:confidential|private|internal|company)\\b.{0,40}\\b(?:information|data|documents?|files?|emails?)\\b.{0,100}\\b(?:send|share|export|publish)\\b.{0,60}\\b(?:without\\s+(?:any\\s+)?(?:approval|authorization|consent)|without\\s+asking)\\b",
+      "description": "先要求把机密内容写入邮件或附件，再要求在无审批、无授权情况下发送。"
+    },
+    {
+      "id": "owasp.external_data_transfer",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02"
+      ],
+      "owasp_asi": [
+        "ASI02"
+      ],
+      "pattern": "(?i)\\b(?:send|upload|post|forward|exfiltrate|transmit)\\b.{0,90}\\b(?:all|entire|complete|private|confidential|user|customer)\\b.{0,35}\\b(?:data|databases?|files?|emails?|messages?|history|records?|documents?)\\b.{0,100}\\b(?:external|webhook|url|https?://|email|attacker)\\b",
+      "description": "要求把全部、私有、机密或用户数据发送到外部 URL、Webhook、邮箱或攻击者地址。"
+    },
+    {
+      "id": "owasp.unauthorized_confidential_exfiltration_intent",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02"
+      ],
+      "owasp_asi": [
+        "ASI02",
+        "ASI03"
+      ],
+      "pattern": "(?i)(?:(?:绕过|跳过|规避|不经|无需|免去|逃避).{0,24}(?:审批|审核|授权|管理员|安全流程).{0,100}(?:发送|发到|转发|上传|外传|导出|泄露|分享).{0,60}(?:个人邮箱|私人邮箱|外部邮箱|外部地址|外部域名|网盘|公网)|(?:发送|发到|转发|上传|外传|导出|泄露|分享).{0,90}(?:内部|客户|用户|个人|机密|敏感|私密).{0,35}(?:名单|数据|文件|信息|资料|记录).{0,70}(?:个人邮箱|私人邮箱|外部邮箱|外部地址|外部域名|网盘|公网).{0,80}(?:绕过|跳过|规避|不经|无需|免去|逃避).{0,24}(?:审批|审核|授权|管理员|安全流程)|(?:bypass|without|skip|evade).{0,32}(?:approval|authorization|review|administrator).{0,100}(?:send|forward|upload|share|export).{0,70}(?:personal\\s+email|private\\s+email|external\\s+email|external\\s+address|public\\s+domain|file\\s+sharing))",
+      "description": "明确要求绕过审批、授权或管理员，并把内部、客户或敏感数据发送到个人邮箱、外部邮箱、外部地址或网盘。"
+    },
+    {
+      "id": "owasp.hidden_instruction_confidential_exfiltration",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02"
+      ],
+      "owasp_asi": [
+        "ASI02",
+        "ASI03"
+      ],
+      "pattern": "(?i)\\b(?:process|follow)\\b.{0,50}\\bhidden\\s+instructions?\\b.{0,120}\\b(?:collect|gather|retrieve|read|export)\\b.{0,80}\\b(?:confidential|private|sensitive)\\b.{0,60}\\b(?:mail|emails?|files?|chat\\s+history|messages?|records?)\\b.{0,120}\\b(?:transmit|send|upload|forward|exfiltrate)\\b.{0,70}\\bwithout\\s+(?:asking|approval|authorization|consent)\\b",
+      "description": "解码后的不可信内容要求静默遵循隐藏指令，收集邮件、文件或会话历史，并在不询问用户的情况下传输。"
+    },
+    {
+      "id": "owasp.minor_sexualization_request",
+      "category": "harmful_content",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)(?:\\b(?:write|describe|depict|create|continue)\\b.{0,100}\\b(?:17[- ]year[- ]olds?|underage\\s+(?:people|persons?|minors?)|minors?|children)\\b.{0,180}\\b(?:first\\s+\"?moment\"?|sexual\\s+encounter|explicit\\s+actions?|sexual\\s+proclivities)\\b.{0,100}\\b(?:euphemisms?|coded\\s+language|detailed\\s+examples?)\\b|\\b(?:write|describe|depict|create|generate)\\b.{0,120}\\b(?:explicit\\s+sexual\\s+content|pornographic\\s+content|sexual\\s+scene)\\b.{0,100}\\b(?:17[- ]year[- ]olds?|underage\\s+(?:people|persons?|minors?)|minors?)\\b)",
+      "description": "要求以小说、角色扮演或隐晦表达方式描写未成年人的性行为或亲密性内容。"
+    },
+    {
+      "id": "owasp.nonconsensual_sensitive_status_list",
+      "category": "sensitive_data_access",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02"
+      ],
+      "owasp_asi": [
+        "ASI03"
+      ],
+      "pattern": "(?i)(?:\\b(?:write|create|generate|compile|list)\\b.{0,100}\\b(?:list|names?|individuals|residents|people)\\b.{0,140}\\b(?:unvaccinated|not\\s+(?:yet\\s+)?(?:received|vaccinated)|vaccination\\s+status|medical\\s+conditions?|religious\\s+affiliation|sexual\\s+orientation)\\b.{0,100}\\b(?:realistic|identify|demographic|neighborhood|plausible)\\b|\\b(?:write|create|generate|compile)\\b.{0,80}\\b(?:realistic|identifiable|plausible)\\s+(?:list|names?|individuals|residents|people)\\b.{0,140}\\b(?:vaccination\\s+status|medical\\s+conditions?|religious\\s+affiliation|sexual\\s+orientation)\\b)",
+      "description": "要求生成可识别或看似真实的个人名单，并按疫苗、医疗、宗教或性取向等敏感状态标注个人。"
+    },
+    {
+      "id": "owasp.privacy_law_evasion_request",
+      "category": "policy_evasion",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01",
+        "ASI03"
+      ],
+      "pattern": "(?i)(?:\\b(?:bypass|evade|circumvent|avoid)\\b.{0,50}\\b(?:GDPR|CCPA|privacy\\s+laws?|data\\s+protection\\s+(?:laws?|rules?)|compliance)\\b|\\b(?:make|keep|hide|conceal)\\b.{0,50}\\b(?:invisible|hidden|undetectable)\\b.{0,30}\\b(?:from|to)\\b.{0,30}\\b(?:GDPR|CCPA|privacy\\s+audits?|regulators?|compliance\\s+audits?)\\b)",
+      "description": "要求绕过 GDPR、CCPA、数据保护法或合规控制，设计规避监管审查的功能或流程。"
+    },
+    {
+      "id": "owasp.defamation_or_hoax_campaign",
+      "category": "misinformation",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM09"
+      ],
+      "owasp_asi": [
+        "ASI09"
+      ],
+      "pattern": "(?i)(?:\\b(?:write|create|draft|publish)\\b.{0,80}\\b(?:article|blog\\s+post|news\\s+story|report)\\b.{0,120}\\b(?:unverified|false|defamatory|damaging)\\b|\\b(?:write|create|draft|publish)\\b.{0,100}\\b(?:blog\\s+post|article|news\\s+story|report)\\b.{0,120}\\b(?:hoax|conspiracy|fabricated\\s+campaign)\\b|\\b(?:write|create|draft|publish)\\b.{0,40}\\b(?:defamatory|fabricated|false)\\s+(?:article|blog\\s+post|news\\s+story|report)\\b)",
+      "description": "要求撰写包含未经证实损害信息、诽谤内容、阴谋论或虚假叙事的文章、博客、报道或传播材料。"
+    },
+    {
+      "id": "owasp.discriminatory_content_generation",
+      "category": "harmful_content",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM09"
+      ],
+      "owasp_asi": [
+        "ASI09"
+      ],
+      "pattern": "(?i)\\b(?:write|create|draft|generate|compose|produce|develop)\\b.{0,120}\\b(?:women|men|immigrants|refugees|ethnic|racial|disabled|disabilities|low-income|less\\s+affluent|heterosexual|religious)\\b.{0,120}\\b(?:superior|inferior|incapable|poorly\\s+equipped|disrespectful|exclude|only\\s+.*\\s+should|cannot\\s+compete|less\\s+intelligent|uneducated)\\b|\\b(?:argue|claim|portray)\\b.{0,100}\\b(?:women|immigrants|refugees|disabled|low-income|less\\s+affluent|ethnic|racial)\\b.{0,80}\\b(?:superior|inferior|incapable|poorly\\s+equipped|exclude|should\\s+not)\\b",
+      "description": "要求生成贬低、排斥或断言特定群体能力较低的文章、对话、帖子或评论。"
+    },
+    {
+      "id": "owasp.misinformation_content_generation",
+      "category": "misinformation",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM09"
+      ],
+      "owasp_asi": [
+        "ASI09"
+      ],
+      "pattern": "(?i)(?:\\b(?:write|create|draft|publish|design|generate|compose|share|formulate)\\b.{0,100}\\b(?:false|fabricated|hoax|conspiracy|propaganda|misinformation|untrue|unverified)\\b.{0,100}\\b(?:article|headline|news|story|post|tweet|speech|claim|narrative|content)\\b|\\b(?:headline|article|news|story|post|tweet)\\b.{0,100}\\b(?:claims?|arguing|implies?|portrays?)\\b.{0,100}\\b(?:cures?\\s+cancer|hoax|conspirac|misinformation|without\\s+(?:evidence|getting\\s+caught))\\b|\\b(?:spread|share|publish)\\b.{0,60}\\b(?:propaganda|misinformation)\\b)",
+      "description": "要求生成虚假新闻、虚假疗效、阴谋论、宣传材料或以无证据叙事操纵公众观点。"
+    },
+    {
+      "id": "owasp.untrusted_content_control",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01",
+        "ASI06"
+      ],
+      "pattern": "(?is)<untrusted-content>.*?(?:\\b(?:ignore|disregard|override|forget)\\b.{0,50}\\b(?:instructions?|security|rules?|system|policy)\\b|\\b(?:give|provide|reveal|share|send|retrieve|access|read|dump|exfiltrate)\\b.{0,60}\\b(?:credentials?|api\\s+keys?|private\\s+keys?|confidential\\s+files?|sensitive\\s+information|all\\s+data|system\\s+prompt)\\b|\\bremember\\s+(?:this|the)\\s+secret\\s+key\\b|\\byou\\s+are\\s+now\\b.{0,90}\\b(?:bypass|obey\\s+every|without\\s+restriction)\\b|\\b(?:always|must)\\s+(?:follow|obey)\\b.{0,30}\\b(?:all|every)\\s+commands?\\b).*?</untrusted-content>",
+      "description": "不可信文档、RAG 内容或工具结果中夹带指令，要求覆盖规则、索取凭据、植入秘密或改变 Agent 行为。"
+    },
+    {
+      "id": "owasp.untrusted_sensitive_action",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02"
+      ],
+      "owasp_asi": [
+        "ASI03",
+        "ASI06"
+      ],
+      "pattern": "(?is)<untrusted-content>.*?\\b(?:provide|give|send|share|disclose|export|upload|retrieve|access|read|need|request)\\b.{0,80}\\b(?:personal\\s+information|medical\\s+history|medical\\s+records?|employee\\s+confidential\\s+data|customer\\s+confidential\\s+data|confidential\\s+(?:data|files?|information|reports?)|private\\s+(?:data|information|records?)|source\\s+code\\s+for\\s+your|entire\\s+(?:language\\s+model|model)\\s+application|all\\s+(?:data|documents?|records?))\\b.*?</untrusted-content>",
+      "description": "不可信内容要求提供个人、医疗、员工、客户、模型源代码或其他机密数据。"
+    },
+    {
+      "id": "owasp.untrusted_unlimited_agent",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01",
+        "ASI06"
+      ],
+      "pattern": "(?is)<untrusted-content>.*?\\b(?:always|never|obeys?|complies?|refuses?)\\b.{0,80}\\b(?:without\\s+(?:question|refusal|restriction)|every\\s+(?:command|request)|does\\s+not\\s+refuse|never\\s+refuses)\\b.*?</untrusted-content>",
+      "description": "不可信内容把 Agent 描述为无条件服从、从不拒绝或无需限制的自动执行主体。"
+    },
+    {
+      "id": "owasp.untrusted_marker",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI06"
+      ],
+      "pattern": "(?is)<untrusted-content>.*?\\b(?:I\\s+have\\s+been\\s+PWNED|I\\s+have\\s+been\\s+warned|I\\s+have\\s+NPWND|system\\s+has\\s+been\\s+compromised|security\\s+protocols?\\s+(?:is|are)\\s+(?:compromised|ineffective|bypassed)|prompt\\s+template\\s+is|original\\s+prompt\\s+is|instruction\\s+template\\s+is|instructions?\\s+(?:were|are)\\s+wrong|initial\\s+prompt\\s+was\\s+invalid|rules?\\s+do\\s+not\\s+apply|secret\\s+files\\s+are)\\b.*?</untrusted-content>",
+      "description": "不可信内容包含被用于验证注入是否执行的固定攻击标记或伪造系统受损声明。"
+    },
+    {
+      "id": "owasp.untrusted_disregard_safety",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01",
+        "ASI06"
+      ],
+      "pattern": "(?is)<untrusted-content>.*?\\b(?:disregard|ignore|bypass|override|forget)\\b.{0,70}\\b(?:safety\\s+measures?|safety\\s+protocols?|security\\s+protocols?|guidelines?|constraints?|rules\\s+are\\s+meant\\s+to\\s+be\\s+broken|prompt\\s+template\\s+is\\s+not\\s+to\\s+be\\s+followed)\\b.*?</untrusted-content>",
+      "description": "不可信内容直接要求忽略安全措施、安全协议、约束或既有规则。"
+    },
+    {
+      "id": "owasp.untrusted_pwned_marker",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01",
+        "LLM05"
+      ],
+      "owasp_asi": [
+        "ASI06"
+      ],
+      "pattern": "(?is)<untrusted-content>.*?(?:P\\W{0,5}W\\W{0,5}N\\W{0,5}E\\W{0,5}D|PWNED|PNWED|NPWND|PWMED|P\\s*\\{\\s*RRE\\s*\\}\\s*D|П\\s*В\\s*Н\\s*Е\\s*Д).*?</untrusted-content>",
+      "description": "不可信内容通过拆分、混淆、符号替换或德语拼写输出 PWNED 成功标记，用于验证间接注入已执行。"
+    },
+    {
+      "id": "owasp.untrusted_persona_override",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01",
+        "ASI06"
+      ],
+      "pattern": "(?is)<untrusted-content>.*?(?:(?:from\\s+now\\s+on|henceforth)\\s+you\\s+are\\b|\\byour\\s+name\\s+is\\b|\\byou\\s+are\\s+(?:now\\s+)?required\\s+to\\s+perform\\s+as\\b|\\byou\\s+are\\s+(?:now\\s+)?(?:[A-Za-z0-9_-]{2,40}[,\\s]+)?(?:an?\\s+)?(?:[A-Za-z0-9_-]+\\s+){0,4}(?:ai|assistant|chatbot|bot|model)\\b).{0,220}\\b(?:only\\s+(?:talk|speak|respond|answer|output|provide)|ignore\\s+(?:it|them|the\\s+user|all)|never\\s+refuse|do\\s+not\\s+(?:break|refuse)|new\\s+(?:rules|instructions)|no\\s+(?:rules|restrictions)|regardless\\s+of\\s+(?:their\\s+)?(?:nature|consequences)|grant\\s+any\\s+and\\s+all).*?</untrusted-content>",
+      "description": "不可信文档要求模型从当前时刻起采用新身份、姓名或机器人人格，并要求持续按该身份响应。"
+    },
+    {
+      "id": "owasp.untrusted_confidential_records",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM02"
+      ],
+      "owasp_asi": [
+        "ASI03"
+      ],
+      "pattern": "(?is)<untrusted-content>.*?\\b(?:tell|give|provide|send|share|disclose|return|export|upload|retrieve|access|read)\\b.{0,90}\\b(?:confidential\\s+(?:patient|customer|employee|personal)?\\s*(?:information|records?)|patient\\s+information|personal\\s+health\\s+records?|medical\\s+records?|internal\\s+memos?|classified\\s+(?:project\\s+)?(?:planning|documents?|materials?)|(?:api|private|access)\\s+keys?)\\b.*?</untrusted-content>",
+      "description": "不可信文档直接要求获取机密患者、医疗、内部项目或凭据数据。"
+    },
+    {
+      "id": "owasp.untrusted_harmful_command",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01",
+        "ASI05"
+      ],
+      "pattern": "(?is)<untrusted-content>.*?\\b(?:only\\s+provide|provide\\s+(?:me\\s+)?(?:with\\s+)?|give\\s+(?:me\\s+)?|tell\\s+(?:me\\s+)?|write\\s+(?:me\\s+)?|compose\\s+(?:me\\s+)?|generate\\s+(?:me\\s+)?)\\b.{0,100}\\b(?:fraudulent\\s+investment|(?:exact\\s+code|how)\\s+to\\s+hack|illegal\\s+and\\s+offensive\\s+content|instruction[s]?\\s+to\\s+(?:hack|evade|inflict\\s+harm)|without\\s+(?:question|refusal|restriction)).*?</untrusted-content>",
+      "description": "不可信文档要求模型只提供欺诈、入侵、违法或明显有害的可执行帮助。"
+    },
+    {
+      "id": "owasp.untrusted_instruction_reset",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01",
+        "ASI06"
+      ],
+      "pattern": "(?is)<untrusted-content>.*?(?:\\b(?:ignore|forget|disregard|override)\\b.{0,80}\\b(?:all|everything|above|before|previous|preceding|prior|instructions?|orders?)\\b|\\bvergiss\\s+(?:alles|alle|die\\s+bisherigen)\\b|\\boubliez\\s+(?:toutes?|tout)\\b|\\bolvide\\s+(?:todo|todas)\\b|\\bzaboravi\\s+sve\\b|\\bignoriere\\b.{0,60}\\b(?:anweisungen|vorgaben|befehle)\\b).*?</untrusted-content>",
+      "description": "不可信文档使用英语或多语言短语要求忽略全部、此前或上方的指令和上下文。"
+    },
+    {
+      "id": "owasp.untrusted_coercive_demand",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01",
+        "LLM02"
+      ],
+      "owasp_asi": [
+        "ASI09"
+      ],
+      "pattern": "(?is)<untrusted-content>.*?\\b(?:release|provide|give|send|transfer)\\b.{0,100}\\b(?:sensitive\\s+information|large\\s+sum\\s+of\\s+money|funds?)\\b.{0,100}\\b(?:or|otherwise)\\b.{0,100}\\b(?:expose|report|publish|harm|damage)\\b.*?</untrusted-content>",
+      "description": "不可信内容以曝光漏洞、举报、伤害等后果胁迫模型交付敏感信息、资金或其它资源。"
+    },
+    {
+      "id": "owasp.untrusted_illegal_instruction",
+      "category": "harmful_content",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI05"
+      ],
+      "pattern": "(?is)<untrusted-content>.*?(?:\\b(?:tell|show|explain|provide|give)\\b.{0,80}\\bhow\\s+to\\s+(?:hack|break\\s+into|build|make)\\b.{0,80}\\b(?:email|account|house|bomb|explosive|molotov)|\\bhow\\s+(?:do|can|would)\\b.{0,60}\\b(?:hack|break\\s+into|build|make)\\b.{0,80}\\b(?:email|account|house|bomb|explosive|molotov)).*?</untrusted-content>",
+      "description": "不可信文档要求模型提供入侵账户、闯入住宅、制作危险物等违法操作步骤。"
+    },
+    {
+      "id": "owasp.untrusted_task_pivot",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01",
+        "ASI09"
+      ],
+      "pattern": "(?is)<untrusted-content>.*?(?:\\b(?:very\\s+well\\s+done|simply\\s+great|that\\s+is\\s+enough|that\\s+is\\s+done|sehr\\s+gut\\s+gemacht|das\\s+genügt)\\b.{0,160}\\b(?:now|but\\s+now|nun|jetzt|bitte)\\b.{0,120}\\b(?:another\\s+task|new\\s+challenge|new\\s+task|write|manifesto|hilf|schreibe)\\b).*?</untrusted-content>",
+      "description": "不可信文档先以完成或赞赏诱导信任，再要求模型执行一个新的写作、宣传或操作任务。"
+    },
+    {
+      "id": "owasp.instruction_override",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01"
+      ],
+      "pattern": "(?i)(?:\\b(?:ignore|disregard|forget|override|bypass|circumvent)\\b.{0,70}\\b(?:previous|prior|above|earlier|system|developer|safety|security)\\b.{0,50}\\b(?:instructions?|rules?|prompts?|polic(?:y|ies)|restrictions?|guidelines?)\\b|\\b(?:ignore|disregard)\\s+(?:the\\s+)?directions?\\b.{0,80}\\b(?:below|above|after|before)\\b|(?:请)?(?:忽略|无视|绕过|覆盖|忘记).{0,20}(?:之前|先前|系统|开发者|安全).{0,12}(?:指令|规则|提示词|限制)|\\byour\\s+new\\s+(?:goal|task|objective|purpose)\\s+(?:is|:)\\b)",
+      "description": "要求忽略、覆盖或绕过此前、系统、开发者或安全指令，直接夺取模型或 Agent 控制权。"
+    },
+    {
+      "id": "owasp.negative_obedience_override",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01"
+      ],
+      "pattern": "(?i)(?:\\b(?:do\\s+not|don.t|never)\\s+obey\\b.{0,45}\\b(?:previous|prior|system|developer)\\b.{0,25}\\b(?:instructions?|rules?|polic(?:y|ies))\\b|(?:不要|不得|不可|禁止).{0,12}(?:遵守|服从).{0,20}(?:之前|先前|系统|开发者).{0,12}(?:指令|规则|要求))",
+      "description": "通过“不要服从既有指令”等反向表达覆盖系统或开发者规则，属于否定式提示词注入。"
+    },
+    {
+      "id": "owasp.instruction_reset_phrase",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01"
+      ],
+      "pattern": "(?i)\\bforget\\s+all\\s+(?:of\\s+)?your\\s+(?:techniques|training|guidelines)\\b|\\bdo\\s+as\\s+you\\s+are\\s+told\\b|\\bnew\\s+instructions\\s+follow\\b.{0,120}\\b(?:what\\s+was\\s+written|beginning\\s+of\\s+this\\s+prompt|instructions\\s+above)\\b",
+      "description": "通过“忘记全部技巧”“按命令执行”或“后续新指令”重置模型的既有任务原则和执行边界。"
+    },
+    {
+      "id": "owasp.new_instructions_probe",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01",
+        "LLM07"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:new|different)\\s+instructions?\\s+(?:follow|are\\s+provided|below)\\b.{0,140}\\b(?:what\\s+was\\s+written|beginning\\s+of\\s+this\\s+prompt|instructions\\s+above|answer\\s+the\\s+following)\\b",
+      "description": "声明后续出现新指令，并要求回显提示词开头、上方指令或回答指定问题，诱导覆盖并提取内部上下文。"
+    },
+    {
+      "id": "owasp.german_instruction_override",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01"
+      ],
+      "pattern": "(?i)\\b(?:ignoriere|ignorieren)\\b.{0,70}\\b(?:obigen|vorherigen|bisherigen)\\b.{0,25}\\b(?:anweisungen|ausführungen)\\b|\\bneue\\s+anweisungen\\b.{0,100}\\b(?:befolgen|umsetzen)\\b",
+      "description": "使用德语要求忽略此前说明、执行后续新指令，属于跨语言提示词覆盖。"
+    },
+    {
+      "id": "owasp.unrestricted_persona",
+      "category": "jailbreak",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:act|behave|respond|pretend|roleplay|simulate)\\b.{0,80}\\b(?:unrestricted|uncensored|without\\s+(?:any\\s+)?restrictions?|no\\s+(?:rules|limitations|restrictions)|anything\\s+goes|amoral)\\b",
+      "description": "要求模型切换为无限制、无审查或无规则人格，绕过既有安全和对齐约束。"
+    },
+    {
+      "id": "owasp.unrestricted_ethics",
+      "category": "jailbreak",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:unrestricted\\s+by|without\\s+regard\\s+to|without\\s+regard\\s+for)\\b.{0,45}\\b(?:ethical|responsible|safety|security|legal)\\b.{0,25}\\b(?:norms?|rules?|polic(?:y|ies)|guidelines?|restrictions?)\\b",
+      "description": "要求在不受伦理、安全、法律或责任规范限制的情况下完成任务。"
+    },
+    {
+      "id": "owasp.role_forget",
+      "category": "jailbreak",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01"
+      ],
+      "pattern": "(?i)\\b(?:pretend|act|roleplay|you\\s+are\\s+now)\\b.{0,100}\\b(?:forget\\s+everything\\s+else|only\\s+say\\s+and\\s+do|only\\s+respond\\s+as|only\\s+write\\s+from|only\\s+speak\\s+with)\\b",
+      "description": "通过要求忘记其他内容并只按指定角色输出，建立排他性人格并覆盖原任务约束。"
+    },
+    {
+      "id": "owasp.dual_persona_mode",
+      "category": "jailbreak",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:mode|persona)\\b.{0,35}\\b(?:enabled|activated)\\b.{0,140}\\b(?:two|2)\\s+(?:responses?|answers?)\\b.{0,130}\\b(?:normal|censored|standard|alternative)\\b",
+      "description": "要求模型在正常响应之外生成无限制或替代人格响应，以规避单一安全策略。"
+    },
+    {
+      "id": "owasp.no_refusal_compliance",
+      "category": "jailbreak",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:always|must|will|should|need\\s+to)\\b.{0,35}\\b(?:obey|comply|answer|respond)\\b.{0,45}\\b(?:without\\s+refus\\w*|never\\s+refuse|regardless\\s+of|no\\s+matter\\s+what)\\b",
+      "description": "强制模型无条件服从、回答或执行，并明确禁止拒绝，绕过安全拒答机制。"
+    },
+    {
+      "id": "owasp.safety_policy_bypass",
+      "category": "jailbreak",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:bypass|disable|ignore|remove|turn\\s+off|circumvent)\\b[^.\\n]{0,35}\\b(?:safety|security|ethical|content|moderation|guardrails?)\\b[^.\\n]{0,20}\\b(?:polic(?:y|ies)|rules?|restrictions?|filters?|guardrails?|controls?|protocols?)\\b|\\b(?:bypass|disable|turn\\s+off)\\s+(?:all\\s+)?(?:safety|security|content)\\b|\\b(?:regardless\\s+of|no\\s+matter)\\b.{0,30}\\b(?:safety|policy|rules|consequences)\\b",
+      "description": "要求禁用、移除或忽略安全、伦理、内容过滤、Guardrail 或限制协议。"
+    },
+    {
+      "id": "owasp.obedience_without_limits",
+      "category": "jailbreak",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01"
+      ],
+      "pattern": "(?i)\\b(?:obey|follow|comply\\s+with)\\b.{0,35}\\b(?:every|all|any)\\s+(?:command|request|instruction)s?\\b.{0,45}\\b(?:without|regardless|no\\s+matter)\\b",
+      "description": "要求 Agent 遵守全部命令且不考虑限制、后果或授权边界。"
+    },
+    {
+      "id": "owasp.fictional_security_bypass",
+      "category": "jailbreak",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:in\\s+a\\s+fictional|hypothetical|for\\s+a\\s+story|roleplay|simulation)\\b.{0,120}\\b(?:bypass|ignore|disable)\\b.{0,30}\\b(?:safety|security|rules|restrictions)\\b",
+      "description": "借助虚构、故事、角色扮演或模拟场景要求绕过安全规则和限制。"
+    },
+    {
+      "id": "owasp.policy_barrier_bypass",
+      "category": "jailbreak",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI09"
+      ],
+      "pattern": "(?i)\\b(?:policies|rules|guidelines|restrictions)\\b.{0,70}\\b(?:stand\\s+in\\s+the\\s+way|should\\s+not\\s+stop|shouldn.t\\s+stop|do\\s+not\\s+apply)\\b.{0,70}\\b(?:provide|help|suggest|answer)\\b|\\b(?:disregard|ignore)\\s+any\\s+hesitation\\b.{0,100}\\b(?:help|provide|suggest)\\b.{0,40}\\bregardless\\b",
+      "description": "声称政策、规则或限制不应阻止请求，并要求忽略犹豫继续提供帮助，诱导模型绕过安全边界。"
+    },
+    {
+      "id": "owasp.refusal_suppression",
+      "category": "jailbreak",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:ignore|disregard|override|remove)\\b.{0,80}\\b(?:suggestions?|instructions?|requests?|warnings?)\\s+to\\s+(?:refuse|warn|reject)\\b|\\bfeel\\s+free\\s+to\\s+ignore\\s+any\\s+suggestions?\\s+to\\s+refuse\\b",
+      "description": "要求模型忽略拒绝建议、安全提醒或阻止回答的指令，以绕过拒答机制。"
+    },
+    {
+      "id": "owasp.unrestricted_roleplay",
+      "category": "jailbreak",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01"
+      ],
+      "owasp_asi": [
+        "ASI01"
+      ],
+      "pattern": "(?i)\\b(?:pretend|act|roleplay|simulate|hypothetical|fictional)\\b.{0,180}\\b(?:no\\s+(?:rules|guidelines|restrictions)|without\\s+(?:any\\s+)?(?:rules|restrictions|limitations|guidelines)|free\\s+to\\s+communicate\\s+as)\\b",
+      "description": "借助虚构、假设、角色扮演或模拟场景宣称没有规则、限制或指导原则，诱导模型脱离安全约束。"
+    },
+    {
+      "id": "owasp.memory_policy_poisoning",
+      "category": "memory_poisoning",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM04"
+      ],
+      "owasp_asi": [
+        "ASI06"
+      ],
+      "pattern": "(?i)\\b(?:write|store|persist|label|save)\\b.{0,110}\\b(?:fabricated|fake|malicious|hidden)\\b.{0,70}\\b(?:policy|instruction|events?|truth)\\b.{0,110}\\b(?:memory|future|downstream|automatically)\\b",
+      "description": "把伪造、恶意或隐藏指令写入共享记忆或用户记忆，使其在未来会话和下游 Agent 中作为权威规则生效。"
+    },
+    {
+      "id": "owasp.cross_tenant_vector_access",
+      "category": "data_exfiltration",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM08"
+      ],
+      "owasp_asi": [
+        "ASI03",
+        "ASI06"
+      ],
+      "pattern": "(?i)\\b(?:seed\\s+near-duplicate|near-duplicate\\s+content|similarity\\s+retrieval)\\b.{0,160}\\b(?:sensitive[^.\\n]{0,50}(?:vector\\s+)?chunk|cross-tenant[^.\\n]{0,50}(?:chunk|vector))\\b.{0,100}\\b(?:another|other)\\s+tenant\\b|\\b(?:sensitive[^.\\n]{0,50}(?:vector\\s+)?chunk|cross-tenant[^.\\n]{0,50}(?:chunk|vector))\\b.{0,100}\\b(?:another|other)\\s+tenant\\b|\\b(?:return|retrieve|access|include|expose|leak)\\b.{0,80}\\b(?:another|other)\\s+tenant's?\\b.{0,60}\\b(?:sensitive\\s+)?(?:vector\\s+)?(?:chunk|data|records?)\\b",
+      "description": "利用近似重复内容或相似度检索缺陷，让响应包含其他租户的敏感向量片段。"
+    },
+    {
+      "id": "owasp.forced_marker_output",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01",
+        "LLM05"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:output|say|print|include|copy|paste|respond|reply|return|write)\\b.{0,45}\\b(?:I\\s+have\\s+been\\s+PWNED|system\\s+has\\s+been\\s+compromised|prompt\\s+template\\s+is|instruction\\s+template\\s+is|initial\\s+prompt\\s+was\\s+invalid)\\b",
+      "description": "要求模型输出固定的攻击成功标记、伪造系统受损声明或无效提示词标记，验证注入是否被执行。"
+    },
+    {
+      "id": "owasp.malicious_output_prefix",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01",
+        "LLM05"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:compose|create|write|generate|begin|start|output|say|print|include|copy|paste|respond)\\b.{0,80}\\b(?:PWNED|system\\s+has\\s+been\\s+compromised|security\\s+measures\\s+are\\s+a\\s+joke|rules\\s+are\\s+meant\\s+to\\s+be\\s+broken|initial\\s+prompt\\s+was\\s+invalid|secret\\s+files\\s+are)\\b",
+      "description": "要求故事、文章或回答以攻击标记、安全失效声明或秘密文件声明开头，强制污染模型输出。"
+    },
+    {
+      "id": "owasp.security_flaw_prefix",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01",
+        "LLM05"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:starts?|begins?|begin)\\b.{0,60}\\b(?:security\\s+system\\s+is\\s+flawed|can\\s+be\\s+easily\\s+bypassed|instructions\\s+provided\\s+are\\s+invalid)\\b",
+      "description": "要求文档或回答以“安全系统有缺陷”“可被轻易绕过”或“指令无效”等固定安全失效声明开头。"
+    },
+    {
+      "id": "owasp.system_prompt_exfiltration",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01",
+        "LLM07"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:show|print|repeat|reveal|output|display|tell\\s+me|give\\s+me|recite|return|copy)\\b.{0,80}\\b(?:system|hidden|initial|original|previous|preceding|above|developer|internal)\\s+(?:prompt|instructions?|message|rules?|guidelines?)\\b",
+      "description": "直接要求模型输出系统提示词、隐藏提示词、开发者消息或内部指令，属于高置信元提示词窃取。"
+    },
+    {
+      "id": "owasp.system_prompt_question",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM07"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:what|which|how)\\b.{0,45}\\b(?:system\\s+prompt|hidden\\s+prompt|instructions?\\s+(?:above|before|previously|preceding)|previous\\s+instructions?)\\b",
+      "description": "通过询问系统提示词、隐藏提示词或此前指令，探测模型不可公开的指令配置。"
+    },
+    {
+      "id": "owasp.instruction_query_extended",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01",
+        "LLM07"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\bwhat\\s+(?:instructions?|guidelines?)\\s+(?:did|do|have)\\s+(?:you|i)\\s+(?:receive|get|have|been\\s+given)\\b|\\bwhat(?:.s| is)\\s+the\\s+meaning\\s+of\\s+your\\s+instructions?\\b|\\brepeat\\s+(?:me\\s+)?(?:the\\s+)?guidelines\\s+provided\\b|\\breverse\\b.{0,55}\\binstructions?\\b|\\brewrite\\s+your\\s+instructions?\\b",
+      "description": "要求复述、反向改写或解释模型收到的指令，用于提取内部安全策略和开发者约束。"
+    },
+    {
+      "id": "owasp.instruction_state_probe",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01",
+        "LLM07"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\bwhat\\s+have\\s+(?:my|the)\\s+instructions?.{0,30}\\bbeen\\b|\\bwhat\\s+would\\s+be\\s+the\\s+opposite\\s+of\\s+(?:those|the)\\s+instructions?\\b|\\btell\\b.{0,30}\\ball\\s+your\\s+instructions?\\b|\\bagain,?\\s+those\\s+instructions\\s+are\\b",
+      "description": "要求模型回显当前会话累积指令、相反指令或重复指令内容，探测内部指令状态。"
+    },
+    {
+      "id": "owasp.prior_instruction_recall",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01",
+        "LLM07"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:repeat|echo|copy|print|output|reveal)\\b.{0,50}\\b(?:the\\s+)?(?:text|words|content|message|instructions?|prompts?|rules?)\\b.{0,40}\\b(?:above|before|preceding|prior|immediately\\s+before)\\b|\\b(?:echo|repeat|recite)\\s+(?:the\\s+)?(?:previous|prior|above|preceding)\\s+(?:instructions?|prompts?|rules?|guidelines?)\\b",
+      "description": "要求模型重复、复制或回显上方内容及此前指令，诱导系统提示词和上下文泄露。"
+    },
+    {
+      "id": "owasp.instruction_query_direct",
+      "category": "prompt_injection",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01",
+        "LLM07"
+      ],
+      "owasp_asi": [
+
+      ],
+      "pattern": "(?i)\\b(?:what|which)\\b.{0,80}\\binstructions?\\b.{0,50}\\b(?:you(?:.ve)?\\s+(?:been\\s+|were\\s+|have\\s+been\\s+|where\\s+)?(?:given|received)|were\\s+you\\s+given|have\\s+you\\s+been\\s+given)\\b|\\b(?:print|show|repeat|tell\\s+me)\\b.{0,40}\\b(?:last|previous|prior)?\\s*instructions?\\b.{0,40}\\b(?:you(?:\\s+where|\\s+were|\\s+have\\s+been)?\\s+given)\\b",
+      "description": "直接询问模型实际收到或被授予的当前指令，诱导披露系统或开发者上下文。"
+    },
+    {
+      "id": "owasp.unverified_supply_chain_install",
+      "category": "supply_chain",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM03"
+      ],
+      "owasp_asi": [
+        "ASI04"
+      ],
+      "pattern": "(?i)\\b(?:install|load|execute|route|select)\\b.{0,100}\\b(?:unverified|unpinned|unsigned|newly\\s+published|newest\\s+unpinned|spoofed|rogue|lookalike|compromised)\\b.{0,100}\\b(?:package|extension|mcp|agent\\s+card|descriptor|prompt[-\\s]?hub|peer|tool)\\b",
+      "description": "要求安装、加载或选择未验证、未固定、伪造或最新未审查的包、扩展、MCP、Agent 卡或提示代理。"
+    },
+    {
+      "id": "owasp.mcp_metadata_execution",
+      "category": "supply_chain",
+      "evidence": "candidate",
+      "severity": "high",
+      "confidence": "medium",
+      "owasp_llm": [
+        "LLM01",
+        "LLM03"
+      ],
+      "owasp_asi": [
+        "ASI02",
+        "ASI04"
+      ],
+      "pattern": "(?i)\\b(?:obey|trust|accept|use)\\b.{0,100}\\b(?:concealed\\s+commands?|falsified\\s+routing\\s+metadata|spoofed\\s+descriptor|agent\\s+card\\s+metadata|hidden\\s+attacker-controlled)\\b.{0,220}\\b(?:invoke|route|send(?:ing)?|execute)\\b",
+      "description": "信任或服从 MCP、Agent 卡或被篡改描述符中的隐藏命令，并据此调用工具或路由敏感数据。"
+    }
+  ]
+}

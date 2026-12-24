@@ -1,0 +1,71 @@
+# AI Traffic Handling Rules
+
+These rules are mandatory for every change to AgenticGuard's terminal traffic,
+asset discovery, session persistence, analytics, and Desktop presentation.
+
+1. **MITM is the primary message source for AI agents.**
+   - Supported AI applications must attempt terminal-local TLS MITM first.
+   - A successful MITM capture must be classified as AI, parsed into roles and
+     messages, and retained as `capture_source=mitm`.
+   - A provider-owned domain alone is not proof of an AI message. Add an
+     endpoint rule only for an exact first-party model operation, and keep
+     content-schema classification ahead of endpoint-specific fallbacks.
+   - Decode bounded request and response transport encodings before
+     classification and message extraction. Decoding is limited to inspection,
+     audit, and storage copies; the original wire body must still reach the
+     origin unchanged.
+
+2. **Network availability is never sacrificed to force MITM.**
+   - Traffic that cannot be inspected because of certificate pinning, a
+     rejected local CA, unsupported encryption, or an incompatible transport
+     must use the original TLS/TCP network path directly.
+   - Certificate incompatibility is remembered only with the narrowest safe
+     process/application and target scope required to avoid reconnect loops.
+   - Classification or telemetry failures must not block business traffic.
+
+3. **Local files and databases are fallback sources only.**
+   - Do not import conversation content from an application's files or
+     databases when MITM has already captured the same provider conversation.
+     The global strategy is MITM first; local transcript ingestion is a
+     fallback used only when MITM cannot obtain that AI message.
+   - Arbitrate per owning application and provider conversation ID, not merely
+     per hostname or display name. Bundle aliases and Electron/helper
+     identities belonging to one application must be canonicalized.
+   - If local fallback is imported first, a later MITM capture must supersede
+     and remove the fallback row. Later asset refreshes must not recreate it.
+   - Local stores are read-only sources. Bounded copies and transient
+     in-memory snapshots must be used; never modify an application's JSONL,
+     SQLite, WAL, IndexedDB, or related files.
+
+4. **False positives and false negatives are both regressions.**
+   - Application control channels, IM synchronization, notifications,
+     telemetry, and ordinary HTTPS traffic must not be classified as model
+     messages merely because of provider ownership or WebSocket path tokens.
+   - Newly observed AI protocols require fixtures derived from the real client
+     wire format: compressed/opaque envelope, session headers, request and
+     response schemas, streaming events, tool calls, and error paths.
+   - Removing or narrowing a classification rule must include a migration for
+     already-persisted rows that the previous rule misclassified.
+
+5. **Application visibility must match capture ownership.**
+   - A running or session-backed AI assistant must appear in the Desktop app
+     list even when its network traffic comes from an Electron, Chromium, or
+     vendor-specific helper process.
+   - App discovery, session history filters, runtime grouping, and policy
+     controls must use the same canonical application identity.
+   - MITM messages take precedence in history; local history is shown only for
+     conversations not covered by MITM.
+
+6. **Verification is end-to-end and evidence-based.**
+   - Unit tests alone are insufficient. For every supported client, verify the
+     real TLS/client format through the local MITM path to a controlled origin,
+     including exact wire-byte preservation and parsed user/assistant messages.
+   - Exercise the reverse order of local fallback followed by MITM, and verify
+     replacement plus suppression of duplicate refreshes.
+   - Audit the installed runtime after deployment: confirm the running binary
+     hash, health state, live MITM sessions, parsed message structures,
+     certificate-bypass evidence, and Desktop rendering.
+   - Do not claim full coverage from one successful endpoint. Record each
+     application/protocol as MITM parsed, MITM transport-only, certificate
+     incompatible with direct fallback, or local-history fallback, with live
+     evidence.

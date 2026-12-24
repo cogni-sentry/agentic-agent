@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><style>
+:root{color-scheme:light dark;--text:#1d1d1f;--muted:#55555b;--selection:#1769d2;--warn:#8a1f11}
+@media (prefers-color-scheme:dark){:root{--text:#f4f5f7;--muted:#c4c6ca;--selection:#4b93ef;--warn:#ff9f97}}
+html{-webkit-text-size-adjust:100%;text-rendering:optimizeLegibility}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif;font-size:14px;line-height:1.62;color:var(--text);background:transparent;margin:22px 26px;letter-spacing:0;font-synthesis:none}
+::selection{background:var(--selection);color:#fff}
+h3{font-size:17px;line-height:1.4;margin:20px 0 8px}ul{padding-left:20px}li{margin:6px 0;color:var(--text)}code{font-family:ui-monospace,Menlo,monospace;font-size:.92em}.warn{color:var(--warn)}
+</style></head>
+<body>
+<h3>1. 流量与数据范围</h3>
+<p>AgenticGuard 在本机识别 AI 与非 AI 会话，管理平台接入是可选的。没有平台身份时，本地代理、识别、资产、会话和统计继续独立运行；确认的 AI 请求由终端本地回源。</p>
+
+<h3>2. 所需权限（默认最高）</h3>
+<ul>
+<li>写入 <code>/usr/local/agenticguard/bin/agenticguard-control</code>，并仅为当前用户授予启动/停止 Guard 的免交互权限。</li>
+<li>安装并加载 macOS PF 网络透明规则。</li>
+<li>安装后由 AgenticGuard Desktop 导入平台签发的 CA 与 mTLS 凭据。</li>
+<li>写入 <code>/usr/local/agenticguard</code>、系统运行状态和日志目录。</li>
+<li>安装 <code>/Applications/AgenticGuard.app</code>。</li>
+<li>安装完成后由 AgenticGuard 独立引导一次“完全磁盘访问”授权；需要读取桌面、文档、下载和项目目录中的 Skill/配置时，必须由用户在系统设置中明确开启。</li>
+</ul>
+<p>安装器只部署程序、配置和系统服务，不以安装器身份读取用户的桌面、文稿或下载目录。安装完成后 Desktop 会显示授权引导并打开“隐私与安全性 → 完全磁盘访问”；用户在 AgenticGuard 中确认完成后才启动完整扫描。关闭主窗口后 Desktop 在菜单栏后台运行；选择“退出并停止保护”才会停止 Guard 并清理 PF 规则。</p>
+<p>本地/企业内部分发可使用包内 ad-hoc 签名，不依赖 Apple Developer 证书；若通过互联网公开分发，仍建议使用 Developer ID 签名和公证以通过 Gatekeeper。企业 MDM 可通过 PPPC 配置预授权完全磁盘访问，从而避免终端用户手工切换。</p>
+
+<h3>3. 安装内容</h3>
+<ul>
+<li>Intel（x86_64）与 Apple Silicon（arm64）原生 Guard 和 Desktop App。</li>
+<li>运行程序和配置随包提供；CA 与 mTLS 凭据由安全管理平台单独签发。</li>
+<li>Guard 静态配置：<code>/Library/LaunchDaemons/com.agenticguard.guard.plist</code></li>
+<li>生命周期控制器：<code>/usr/local/agenticguard/bin/agenticguard-control</code></li>
+<li>Desktop App：<code>/Applications/AgenticGuard.app</code></li>
+<li>程序与配置：<code>/usr/local/agenticguard</code></li>
+<li>运行状态：<code>/Library/Application Support/AgenticGuard</code></li>
+<li>日志：<code>/Library/Logs/AgenticGuard</code></li>
+<li>本地控制 API：<code>http://127.0.0.1:18081/</code></li>
+<li>导入凭据后产品根 CA 写入当前登录用户的受信任证书设置；旧版遗留的系统根 CA 会在升级或卸载时清理</li>
+</ul>
+<h3>安全说明</h3>
+<p>macOS 产品只使用系统 PF 和 <code>guard run</code>，不安装系统扩展或第三方网络内核组件。PF 只有在本地 MITM、透明路径金丝雀和独立安全看门狗全部通过时才启用；管理平台不可达不会阻止本地自治。</p>
+<p>安装器写入不随系统自动启动的 Guard 配置。关闭 Desktop 主窗口后应用留在菜单栏后台运行；选择“退出并停止保护”时结束 Guard 并清空 PF 规则。独立网络安全守护会在 Guard 不健康时恢复直连。</p>
+<p>本安装不创建 PAC。PF 接管非 root 业务 TCP；UDP/QUIC、DNS 等协议按独立策略处理。</p>
+<p>只有终端解码并确认的 AI 请求在管理平台可用时上送审计；非 AI 流量不上送正文。平台只返回可选的 allow/block 决策，源站连接始终由终端本地完成。</p>
+<p>MITM CA 允许终端在本机检查 TLS 明文，请确认组织已授权相应网络检查和审计。</p>
+<p class="warn">证书固定、自带信任库、双向 TLS 或 HTTP/3/QUIC 可能导致检查失败或绕过。</p>
+<h3>卸载</h3>
+<p>请运行随附的 AgenticGuard Uninstaller。卸载会移除服务、程序、配置、状态、日志、证书副本和按指纹匹配的产品 CA 信任记录。</p>
+</body></html>

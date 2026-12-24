@@ -1,0 +1,235 @@
+Unicode true
+RequestExecutionLevel admin
+ManifestDPIAware true
+
+!include "MUI2.nsh"
+!include "FileFunc.nsh"
+!include "LogicLib.nsh"
+!include "nsDialogs.nsh"
+
+!define PRODUCT_NAME "AgenticGuard"
+!define PRODUCT_VERSION "@VERSION@"
+!define PRODUCT_PUBLISHER "AgenticGuard"
+!define PRODUCT_WEB_SITE "https://localhost:18081/"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\AgenticGuard"
+!define SOURCE_DIR "@SOURCE_DIR@"
+!define OUTPUT_FILE "@OUTPUT_FILE@"
+!define ICON_FILE "@ICON_FILE@"
+!define HAS_CREDENTIAL_PACKAGE @HAS_CREDENTIAL_PACKAGE@
+
+Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
+OutFile "${OUTPUT_FILE}"
+InstallDir "C:\ProgramData\AgenticGuard"
+InstallDirRegKey HKLM "${UNINSTALL_KEY}" "InstallLocation"
+BrandingText "${PRODUCT_NAME} terminal security"
+ShowInstDetails show
+ShowUninstDetails show
+SetCompressor /SOLID lzma
+
+Var CredentialPassword
+Var CredentialPasswordFile
+Var CredentialPasswordProvided
+Var CredentialInstallArguments
+Var CAFile
+Var MTLSFile
+!if ${HAS_CREDENTIAL_PACKAGE}
+Var CredentialPasswordControl
+!endif
+
+!define MUI_ABORTWARNING
+!define MUI_ICON "${ICON_FILE}"
+!define MUI_UNICON "${ICON_FILE}"
+!define MUI_WELCOMEPAGE_TITLE "安装 AgenticGuard 终端"
+!if ${HAS_CREDENTIAL_PACKAGE}
+!define MUI_WELCOMEPAGE_TEXT "将安装 Guard、Desktop 和 WinDivert 网络入口。Windows 只需一次 UAC 管理员授权，不会请求 macOS 式完全磁盘访问或逐个文件夹权限。本安装包已包含当前终端的加密凭据，下一步输入分发密码，安装后将自动完成证书导入并启动 Guard。"
+!else
+!define MUI_WELCOMEPAGE_TEXT "将安装 Guard、Desktop 和 WinDivert 网络入口。Windows 只需一次 UAC 管理员授权，不会请求 macOS 式完全磁盘访问或逐个文件夹权限。平台 CA 与 mTLS 凭据安装后从 Desktop 导入。"
+!endif
+!define MUI_FINISHPAGE_TITLE "AgenticGuard 安装完成"
+!define MUI_FINISHPAGE_TEXT "Guard、Desktop、WinDivert 与系统服务已部署。后续不需要再次输入管理员凭据，也不会弹出目录访问授权。"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\desktop\AgenticGuard.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "启动 AgenticGuard"
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+Page custom CredentialPasswordPageCreate CredentialPasswordPageLeave
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
+
+Function .onInit
+    SetShellVarContext all
+    InitPluginsDir
+    StrCpy $CredentialPasswordFile "$PLUGINSDIR\agenticguard-package-password"
+    StrCpy $CredentialPasswordProvided "0"
+    StrCpy $CAFile ""
+    StrCpy $MTLSFile ""
+
+    ${GetParameters} $R0
+    ClearErrors
+    ${GetOptions} $R0 "/CREDPASSWORDFILE=" $R1
+    ${IfNot} ${Errors}
+        ${If} $R1 != ""
+            StrCpy $CredentialPasswordFile "$R1"
+            StrCpy $CredentialPasswordProvided "1"
+        ${EndIf}
+    ${EndIf}
+    ClearErrors
+
+    ${GetOptions} $R0 "/CA=" $R1
+    ${IfNot} ${Errors}
+        ${If} $R1 != ""
+            StrCpy $CAFile "$R1"
+        ${EndIf}
+    ${EndIf}
+    ClearErrors
+    ${GetOptions} $R0 "/MTLS=" $R1
+    ${IfNot} ${Errors}
+        ${If} $R1 != ""
+            StrCpy $MTLSFile "$R1"
+        ${EndIf}
+    ${EndIf}
+    ClearErrors
+    ${If} $CAFile != ""
+    ${AndIf} $MTLSFile == ""
+        MessageBox MB_ICONSTOP "通过安装参数提供凭据时，必须同时指定 /CA=<CA文件> 和 /MTLS=<客户端证书及私钥文件>。"
+        Abort
+    ${EndIf}
+    ${If} $CAFile == ""
+    ${AndIf} $MTLSFile != ""
+        MessageBox MB_ICONSTOP "通过安装参数提供凭据时，必须同时指定 /CA=<CA文件> 和 /MTLS=<客户端证书及私钥文件>。"
+        Abort
+    ${EndIf}
+
+    !if ${HAS_CREDENTIAL_PACKAGE}
+    ${If} $CAFile != ""
+        MessageBox MB_ICONSTOP "安装包已内嵌 .agcred 凭据，不能同时通过 /CA 和 /MTLS 指定文件。"
+        Abort
+    ${EndIf}
+    !endif
+
+    !if ${HAS_CREDENTIAL_PACKAGE}
+    ${If} ${Silent}
+    ${AndIf} $CredentialPasswordProvided != "1"
+        MessageBox MB_ICONSTOP "此安装包包含终端凭据。静默安装必须通过 /CREDPASSWORDFILE=<密码文件> 提供分发密码。"
+        Abort
+    ${EndIf}
+    !endif
+FunctionEnd
+
+Function CredentialPasswordPageCreate
+    !if ${HAS_CREDENTIAL_PACKAGE}
+    ${If} $CredentialPasswordProvided == "1"
+        Abort
+    ${EndIf}
+
+    !insertmacro MUI_HEADER_TEXT "终端接入密码" "安装包已包含当前终端的加密凭据"
+    nsDialogs::Create 1018
+    Pop $0
+    ${If} $0 == error
+        Abort
+    ${EndIf}
+
+    ${NSD_CreateLabel} 0 0 100% 26u "请输入管理平台为该终端生成的分发密码。密码只用于本机解包，不会发送到远端平台。"
+    Pop $0
+    ${NSD_CreatePassword} 0 34u 100% 14u ""
+    Pop $CredentialPasswordControl
+    ${NSD_SetFocus} $CredentialPasswordControl
+
+    nsDialogs::Show
+    !else
+    Abort
+    !endif
+FunctionEnd
+
+Function CredentialPasswordPageLeave
+    !if ${HAS_CREDENTIAL_PACKAGE}
+    ${NSD_GetText} $CredentialPasswordControl $CredentialPassword
+    StrLen $0 $CredentialPassword
+    IntCmp $0 6 password_length_ok password_too_short password_length_ok
+
+password_too_short:
+    MessageBox MB_ICONEXCLAMATION "分发密码至少需要 6 个字符。"
+    Abort
+
+password_length_ok:
+    ${If} $0 > 256
+        MessageBox MB_ICONEXCLAMATION "分发密码不能超过 256 个字节。"
+        Abort
+    ${EndIf}
+    FileOpen $0 "$CredentialPasswordFile" w
+    ${If} $0 == ""
+        MessageBox MB_ICONSTOP "无法创建临时密码文件：$CredentialPasswordFile"
+        Abort
+    ${EndIf}
+    ; Use a byte-order mark so PowerShell can distinguish UTF-16LE from an
+    ; arbitrary UTF-8 password file supplied for silent installation.
+    FileWriteByte $0 "255"
+    FileWriteByte $0 "254"
+    FileWriteUTF16LE $0 "$CredentialPassword"
+    FileClose $0
+    StrCpy $CredentialPassword ""
+    !endif
+FunctionEnd
+
+Function .onGUIEnd
+    Delete "$CredentialPasswordFile"
+    StrCpy $CredentialPassword ""
+FunctionEnd
+
+Section "AgenticGuard" SEC_MAIN
+    SetOutPath "$INSTDIR\app"
+    File /r "${SOURCE_DIR}\*.*"
+
+    DetailPrint "部署 Guard、Desktop 和 WinDivert"
+    StrCpy $CredentialInstallArguments ""
+    IfFileExists "$INSTDIR\app\credentials\terminal.agcred" 0 credential_arguments_ready
+        StrCpy $CredentialInstallArguments ' -CredentialPackage "$INSTDIR\app\credentials\terminal.agcred" -PasswordFile "$CredentialPasswordFile"'
+    credential_arguments_ready:
+    ${If} $CAFile != ""
+        StrCpy $CredentialInstallArguments ' -CAFile "$CAFile" -MTLSFile "$MTLSFile"'
+    ${EndIf}
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\app\packaging\windows\install-package.ps1" -InstallRoot "$INSTDIR" -LogPath "$INSTDIR\install-package.log"$CredentialInstallArguments'
+    Pop $0
+    Delete "$CredentialPasswordFile"
+    ${If} $0 != "0"
+        MessageBox MB_ICONSTOP "AgenticGuard 部署失败（exit $0）。请查看 $INSTDIR\install-package.log。"
+        SetErrorLevel 2
+        Abort
+    ${EndIf}
+    Delete "$INSTDIR\app\credentials\terminal.agcred"
+
+    WriteUninstaller "$INSTDIR\AgenticGuard-Uninstall.exe"
+    WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT_NAME}"
+    WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
+    WriteRegStr HKLM "${UNINSTALL_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
+    WriteRegStr HKLM "${UNINSTALL_KEY}" "URLInfoAbout" "${PRODUCT_WEB_SITE}"
+    WriteRegStr HKLM "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+    WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\desktop\AgenticGuard.exe"
+    WriteRegStr HKLM "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\AgenticGuard-Uninstall.exe"'
+    WriteRegDWORD HKLM "${UNINSTALL_KEY}" "NoModify" 1
+    WriteRegDWORD HKLM "${UNINSTALL_KEY}" "NoRepair" 1
+
+    ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+    IntFmt $0 "0x%08X" $0
+    WriteRegDWORD HKLM "${UNINSTALL_KEY}" "EstimatedSize" "$0"
+SectionEnd
+
+Section "Uninstall"
+    SetOutPath "$TEMP"
+    DetailPrint "移除 Guard、Desktop、WinDivert、证书和计划任务"
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\app\packaging\windows\uninstall-package.ps1" -InstallRoot "$INSTDIR" -LogPath "$INSTDIR\uninstall-package.log"'
+    Pop $0
+    ${If} $0 != "0"
+        MessageBox MB_ICONSTOP "AgenticGuard 卸载未完整完成（exit $0）。请查看 $INSTDIR\uninstall-package.log。"
+        SetErrorLevel 2
+        Abort
+    ${EndIf}
+
+    DeleteRegKey HKLM "${UNINSTALL_KEY}"
+    RMDir /r "$INSTDIR\app"
+    Delete "$INSTDIR\AgenticGuard-Uninstall.exe"
+    RMDir "$INSTDIR"
+SectionEnd

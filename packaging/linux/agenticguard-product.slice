@@ -1,0 +1,6 @@
+[Unit]
+Description=AgenticGuard Desktop application CPU budget
+
+[Slice]
+CPUQuota=10%
+CPUQuotaPeriodSec=1s

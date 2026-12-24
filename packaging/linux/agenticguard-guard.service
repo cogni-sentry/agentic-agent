@@ -1,0 +1,66 @@
+[Unit]
+Description=AgenticGuard terminal runtime
+Documentation=https://localhost:18081/
+Wants=network-online.target agenticguard-product.slice
+After=network-online.target agenticguard-product.slice
+
+[Service]
+Type=simple
+User=root
+Environment=GOMAXPROCS=4
+CPUWeight=9000
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=/usr/local/agenticguard/config/install.env
+Slice=agenticguard-guard.slice
+WorkingDirectory=/var/lib/agenticguard
+ExecStart=/usr/local/agenticguard/bin/agenticguard-service -- \
+    run \
+    --listen ${GUARD_LISTEN} \
+    --ui-listen ${GUARD_UI_LISTEN} \
+    --gateway ${GUARD_GATEWAY} \
+    --gateway-server-name ${GUARD_GATEWAY_SERVER_NAME} \
+    --gateway-ca ${GUARD_TRANSPORT_CA} \
+    --client-cert ${GUARD_CLIENT_CERT} \
+    --client-key ${GUARD_CLIENT_KEY} \
+    --local-mitm-dir ${GUARD_LOCAL_MITM_DIR} \
+    --app-id ${GUARD_APP_ID} \
+    --team-id ${GUARD_TEAM_ID} \
+    --terminal-id ${GUARD_TERMINAL_ID} \
+    --state-file ${GUARD_STATE_FILE} \
+    --state-db ${GUARD_STATE_DB} \
+    --db-max-bytes ${GUARD_DB_MAX_BYTES} \
+    --db-retention ${GUARD_DB_RETENTION} \
+    --db-retain-sessions ${GUARD_DB_RETAIN_SESSIONS} \
+    --bridge-socket ${GUARD_BRIDGE_SOCKET} \
+    --heartbeat-interval ${GUARD_HEARTBEAT_INTERVAL} \
+    --heartbeat-timeout ${GUARD_HEARTBEAT_TIMEOUT} \
+    --heartbeat-failures ${GUARD_HEARTBEAT_FAILURES} \
+    --gateway-connect-retries ${GUARD_GATEWAY_CONNECT_RETRIES} \
+    --product-app-cpu-governance=${GUARD_DESKTOP_ENABLED} \
+    --asset-discovery=${GUARD_ASSET_DISCOVERY} \
+    --asset-full-scan=true \
+    --asset-interval ${GUARD_ASSET_INTERVAL} \
+    --asset-full-interval ${GUARD_ASSET_FULL_INTERVAL} \
+    --asset-timeout ${GUARD_ASSET_TIMEOUT} \
+    --asset-cpu-budget ${GUARD_ASSET_CPU_BUDGET} \
+    --network-intercept=${GUARD_NETWORK_INTERCEPT} \
+    --network-intercept-mode ${GUARD_NETWORK_INTERCEPT_MODE} \
+    --network-intercept-cgroup ${GUARD_NETWORK_INTERCEPT_CGROUP} \
+    --pass-through-tcp-ports ${GUARD_PASS_THROUGH_TCP_PORTS} \
+    --origin-relay=${GUARD_ORIGIN_RELAY_ENABLED} \
+    --origin-relay-all-ports=${GUARD_ORIGIN_RELAY_ALL_PORTS} \
+    --origin-relay-domain ${GUARD_ORIGIN_RELAY_DOMAINS} \
+    --runtime-capture=${GUARD_ADR_ENABLED}
+Restart=on-failure
+RestartSec=3s
+KillMode=control-group
+TimeoutStopSec=20s
+ExecStopPost=-/usr/sbin/nft delete table inet agenticguard_guard
+ExecStopPost=-/usr/local/agenticguard/bin/agenticguard-cgroup-release
+MemoryHigh=450M
+MemoryMax=500M
+LimitNOFILE=65536
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

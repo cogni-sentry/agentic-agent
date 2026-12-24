@@ -1,0 +1,340 @@
+#!/bin/bash
+# Independent emergency network fence.
+#
+# This path deliberately does not call Guard, agenticguard-control, or the
+# management platform. It checks only Guard's local data-plane health endpoint
+# and directly removes the PF anchor leased to the current terminal when that
+# endpoint is unavailable. It never enumerates or flushes another PF anchor.
+# launchd schedules it independently from the lifecycle watchdog.
+set -uo pipefail
+
+HEALTH_URL="${AGENTICGUARD_FENCE_HEALTH_URL:-http://127.0.0.1:18080/healthz}"
+CURL="${AGENTICGUARD_FENCE_CURL:-/usr/bin/curl}"
+PFCTL="${AGENTICGUARD_FENCE_PFCTL:-/sbin/pfctl}"
+IFCONFIG="${AGENTICGUARD_FENCE_IFCONFIG:-/sbin/ifconfig}"
+SLEEP="${AGENTICGUARD_FENCE_SLEEP:-/bin/sleep}"
+NETWORKSETUP="${AGENTICGUARD_FENCE_NETWORKSETUP:-/usr/sbin/networksetup}"
+PGREP="${AGENTICGUARD_FENCE_PGREP:-/usr/bin/pgrep}"
+KILL="${AGENTICGUARD_FENCE_KILL:-/bin/kill}"
+LOCK_DIR="${AGENTICGUARD_FENCE_LOCK_DIR:-/Library/Application Support/AgenticGuard/runtime/network-fence.lock}"
+ANCHOR_FILE="${AGENTICGUARD_FENCE_ANCHOR_FILE:-/Library/Application Support/AgenticGuard/runtime/pf-anchor}"
+SYSTEM_PROXY_STATE_FILE="${AGENTICGUARD_FENCE_SYSTEM_PROXY_STATE_FILE:-/Library/Application Support/AgenticGuard/runtime/managed-system-proxy.tsv}"
+STARTUP_MARKER="${AGENTICGUARD_FENCE_STARTUP_MARKER:-/Library/Application Support/AgenticGuard/runtime/guard-startup}"
+REDIRECT_IP="${AGENTICGUARD_FENCE_REDIRECT_IP:-127.0.0.2}"
+UNHEALTHY_THRESHOLD="${AGENTICGUARD_FENCE_UNHEALTHY_THRESHOLD:-3}"
+UNRESPONSIVE_THRESHOLD="${AGENTICGUARD_FENCE_UNRESPONSIVE_THRESHOLD:-300}"
+
+log() {
+    printf '%s agenticguard-network-fence: %s\n' "$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
+}
+
+validate_redirect_ip() {
+    [[ "$REDIRECT_IP" =~ ^127\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    local a="${BASH_REMATCH[1]}" b="${BASH_REMATCH[2]}" c="${BASH_REMATCH[3]}"
+    ((10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255)) || return 1
+    [[ "$REDIRECT_IP" != "127.0.0.1" ]]
+}
+
+cleanup_lock() {
+    /bin/rm -f "$LOCK_DIR/owner" 2>/dev/null || true
+    /bin/rmdir "$LOCK_DIR" 2>/dev/null || true
+}
+
+acquire_lock() {
+    if /bin/mkdir -p "$(/usr/bin/dirname "$LOCK_DIR")" 2>/dev/null &&
+        /bin/mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" >"$LOCK_DIR/owner"
+        trap cleanup_lock EXIT INT TERM
+        return 0
+    fi
+    local owner=""
+    [[ -r "$LOCK_DIR/owner" ]] && owner="$(/bin/cat "$LOCK_DIR/owner" 2>/dev/null || true)"
+    if [[ "$owner" =~ ^[0-9]+$ ]] && /bin/kill -0 "$owner" 2>/dev/null; then
+        return 1
+    fi
+    /bin/rm -f "$LOCK_DIR/owner" 2>/dev/null || true
+    /bin/rmdir "$LOCK_DIR" 2>/dev/null || true
+    /bin/mkdir "$LOCK_DIR" 2>/dev/null || return 1
+    printf '%s\n' "$$" >"$LOCK_DIR/owner"
+    trap cleanup_lock EXIT INT TERM
+}
+
+local_data_plane_healthy() {
+    local attempt
+    for attempt in 1 2; do
+        if "$CURL" --noproxy '*' --silent --fail \
+            --connect-timeout 1 --max-time 1 "$HEALTH_URL" >/dev/null 2>&1; then
+            return 0
+        fi
+        ((attempt < 2)) && "$SLEEP" 0.1
+    done
+    return 1
+}
+
+startup_in_progress() {
+    local owner started now age
+    [[ -r "$STARTUP_MARKER" ]] || return 1
+    read -r owner started <"$STARTUP_MARKER" 2>/dev/null || return 1
+    [[ "$owner" =~ ^[0-9]+$ && "$started" =~ ^[0-9]+$ ]] || return 1
+    /bin/kill -0 "$owner" 2>/dev/null || return 1
+    now="$(/bin/date +%s)"
+    age=$((now - started))
+    ((age >= 0 && age <= 45))
+}
+
+anchors_active() {
+    local anchor rules table
+    anchor="$(managed_anchor 2>/dev/null || true)"
+    [[ -n "$anchor" ]] || return 1
+    for table in -sr -sn; do
+        if ! rules="$("$PFCTL" -a "$anchor" "$table" 2>/dev/null)"; then
+            return 0
+        fi
+        rules="$(printf '%s\n' "$rules" | /usr/bin/awk '
+            /^No ALTQ support in kernel$/ { next }
+            /^ALTQ related functions disabled$/ { next }
+            length($0) { print; exit }
+        ')"
+        [[ -n "$rules" ]] && return 0
+    done
+    return 1
+}
+
+managed_anchor() {
+    [[ -r "$ANCHOR_FILE" ]] || return 1
+    local anchor
+    anchor="$(/bin/cat "$ANCHOR_FILE" 2>/dev/null | /usr/bin/tr -d '[:space:]')"
+    [[ "$anchor" =~ ^com\.apple/agenticguard-[0-9a-f]{16}$ ]] || return 1
+    printf '%s\n' "$anchor"
+}
+
+clear_pf_anchors() {
+    local anchor
+    anchor="$(managed_anchor 2>/dev/null || true)"
+    # With no valid current-terminal lease, this process does not own any
+    # network state. Leaving it untouched is safer than guessing from a fixed
+    # anchor or a reusable loopback address.
+    [[ -n "$anchor" ]] || return 0
+    "$PFCTL" -a "$anchor" -F all >/dev/null 2>&1 || true
+    # Anchors contain rules, not established state. Kill only PF states
+    # redirected to Guard's dedicated loopback address; this avoids leaving
+    # long-lived sockets pointed at a stopped or restarted listener.
+    "$PFCTL" -k 0.0.0.0/0 -k "$REDIRECT_IP" >/dev/null 2>&1 || true
+    "$PFCTL" -k "$REDIRECT_IP" >/dev/null 2>&1 || true
+    "$PFCTL" -k ::/0 -k ::1 >/dev/null 2>&1 || true
+}
+
+restore_system_proxies() {
+    if [[ -e "$SYSTEM_PROXY_STATE_FILE" ]]; then
+        local service kind server port failed=false
+        if [[ ! -r "$SYSTEM_PROXY_STATE_FILE" ]]; then
+            log "ERROR: managed system proxy state is unreadable"
+            return 1
+        fi
+        while IFS=$'\t' read -r service kind server port; do
+            [[ -n "$service" && -n "$server" && "$port" =~ ^[0-9]+$ ]] || {
+                failed=true
+                continue
+            }
+            ((port > 0 && port <= 65535)) || {
+                failed=true
+                continue
+            }
+            case "$kind" in
+                webproxy|securewebproxy) ;;
+                *)
+                    failed=true
+                    continue
+                    ;;
+            esac
+            if ! "$NETWORKSETUP" -set"$kind" "$service" "$server" "$port" ||
+                ! "$NETWORKSETUP" -set"$kind"state "$service" on; then
+                failed=true
+            fi
+        done <"$SYSTEM_PROXY_STATE_FILE"
+        if [[ "$failed" == "false" ]]; then
+            /bin/rm -f "$SYSTEM_PROXY_STATE_FILE" 2>/dev/null || true
+            return 0
+        fi
+        log "ERROR: could not restore original system proxy; retaining state for retry"
+        return 1
+    fi
+
+    # Legacy cleanup for proxy entries created by older releases without a
+    # persisted original value.
+    local services service proxy kind
+    services="$("$NETWORKSETUP" -listallnetworkservices 2>/dev/null | /usr/bin/tail -n +2 || true)"
+    while IFS= read -r service; do
+        [[ -z "$service" || "$service" == \** ]] && continue
+        for kind in webproxy securewebproxy socksfirewallproxy; do
+            proxy="$("$NETWORKSETUP" -get"$kind" "$service" 2>/dev/null || true)"
+            if [[ "$proxy" == *"Enabled: Yes"* &&
+                "$proxy" == *"Server: 127.0.0.1"* &&
+                ( "$proxy" == *"Port: 18080"* ||
+                    "$proxy" == *"Port: 18081"* ||
+                    "$proxy" == *"Port: 18082"* ) ]]; then
+                "$NETWORKSETUP" -set"$kind"state "$service" off || true
+            fi
+        done
+        proxy="$("$NETWORKSETUP" -getautoproxyurl "$service" 2>/dev/null || true)"
+        if [[ "$proxy" == *"agenticguard"* && "$proxy" == *"Enabled: Yes"* ]]; then
+            "$NETWORKSETUP" -setautoproxystate "$service" off || true
+        fi
+    done <<<"$services"
+}
+
+primary_guard_pid() {
+    "$PGREP" -f '^/usr/local/agenticguard/bin/guard run( |$)' 2>/dev/null |
+        /usr/bin/head -n 1 || true
+}
+
+stop_unresponsive_guard() {
+    local pid="$1"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+    "$KILL" -TERM "$pid" 2>/dev/null || true
+    "$SLEEP" 0.5
+    if "$KILL" -0 "$pid" 2>/dev/null; then
+        "$KILL" -KILL "$pid" 2>/dev/null || true
+    fi
+    "$IFCONFIG" lo0 -alias "$REDIRECT_IP" >/dev/null 2>&1 || true
+    log "terminated unresponsive Guard data-plane process pid=$pid"
+}
+
+validate_redirect_ip || {
+    log "ERROR: AGENTICGUARD_FENCE_REDIRECT_IP must be a loopback IPv4 address other than 127.0.0.1"
+    exit 1
+}
+[[ "$UNHEALTHY_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || {
+    log "ERROR: AGENTICGUARD_FENCE_UNHEALTHY_THRESHOLD must be a positive integer"
+    exit 1
+}
+[[ "$UNRESPONSIVE_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || {
+    log "ERROR: AGENTICGUARD_FENCE_UNRESPONSIVE_THRESHOLD must be a positive integer"
+    exit 1
+}
+
+acquire_lock || exit 0
+cleanup_unhealthy_data_plane() {
+    local attempt
+    for attempt in 1 2 3; do
+        clear_pf_anchors
+        if ! anchors_active; then
+            if [[ "$attempt" -gt 1 ]]; then
+                log "cleared managed PF anchors after $attempt attempts"
+            fi
+            return 0
+        fi
+        log "managed PF anchors remain after cleanup attempt $attempt"
+        [[ "$attempt" -lt 3 ]] && "$SLEEP" 1
+    done
+    log "ERROR: local data plane is unhealthy and managed PF anchors could not be cleared"
+    return 1
+}
+
+if [[ "${1:-}" == "--observe" ]]; then
+    iterations=0
+    unhealthy_iterations=0
+    saw_active_rules=false
+    observed_guard_pid=""
+    unresponsive_iterations=0
+    max_iterations="${AGENTICGUARD_FENCE_MAX_ITERATIONS:-0}"
+    while true; do
+        if local_data_plane_healthy; then
+            unhealthy_iterations=0
+            saw_active_rules=false
+            observed_guard_pid=""
+            unresponsive_iterations=0
+        else
+            if startup_in_progress; then
+                # The lifecycle controller is deliberately handing off the
+                # proxy or waiting for a new Guard and owns cleanup/rollback.
+                # A fresh, live PID plus marker prevents this independent
+                # observer from cancelling a legitimate startup halfway
+                # through and creating a restart storm.
+                iterations=$((iterations + 1))
+                if [[ "$max_iterations" =~ ^[0-9]+$ &&
+                    "$max_iterations" -gt 0 &&
+                    "$iterations" -ge "$max_iterations" ]]; then
+                    exit 0
+                fi
+                "$SLEEP" 1
+                continue
+            fi
+            unhealthy_iterations=$((unhealthy_iterations + 1))
+            if anchors_active; then
+                saw_active_rules=true
+            fi
+            current_guard_pid="$(primary_guard_pid)"
+            guard_process_missing=false
+            [[ -n "$current_guard_pid" ]] || guard_process_missing=true
+            if [[ -n "$current_guard_pid" &&
+                "$current_guard_pid" != "$observed_guard_pid" ]]; then
+                # A newly started Guard gets a fresh readiness grace period.
+                observed_guard_pid="$current_guard_pid"
+                unresponsive_iterations=0
+            fi
+            if [[ -n "$observed_guard_pid" &&
+                "$current_guard_pid" == "$observed_guard_pid" &&
+                "$saw_active_rules" == "true" ]]; then
+                unresponsive_iterations=$((unresponsive_iterations + 1))
+            fi
+            if ((unhealthy_iterations < UNHEALTHY_THRESHOLD)) &&
+                [[ "$guard_process_missing" != "true" ]]; then
+                # A live Guard can have a single slow health response during
+                # startup, asset scanning or UI work. Requiring consecutive
+                # failures avoids tearing down a healthy capture path and
+                # immediately rebuilding it. If the process is already gone,
+                # however, there is no data plane to recover: clear the leased
+                # PF state after the first failed probe, except for the
+                # controller-owned startup window handled above.
+                iterations=$((iterations + 1))
+                if [[ "$max_iterations" =~ ^[0-9]+$ &&
+                    "$max_iterations" -gt 0 &&
+                    "$iterations" -ge "$max_iterations" ]]; then
+                    exit 0
+                fi
+                "$SLEEP" 1
+                continue
+            fi
+            restore_system_proxies
+            cleanup_unhealthy_data_plane || true
+            # The dedicated loopback address is shared by isolated tests and
+            # may be owned by another AgenticGuard instance. Without a lease
+            # for this production terminal, removing it would break that
+            # instance even though this fence has no managed rules to clear.
+            if [[ -z "$current_guard_pid" &&
+                -n "$(managed_anchor 2>/dev/null || true)" ]]; then
+                "$IFCONFIG" lo0 -alias "$REDIRECT_IP" >/dev/null 2>&1 || true
+            fi
+            # Keep the PF cleanup immediate, but only terminate the exact same
+            # unhealthy process after a long grace period. Restarting Guard
+            # creates a new PID and must never be mistaken for a stuck old
+            # process.
+            if ((unresponsive_iterations >= UNRESPONSIVE_THRESHOLD)); then
+                stop_unresponsive_guard "$observed_guard_pid"
+                cleanup_unhealthy_data_plane || true
+                restore_system_proxies
+                observed_guard_pid=""
+                unresponsive_iterations=0
+                saw_active_rules=false
+            fi
+        fi
+        iterations=$((iterations + 1))
+        if [[ "$max_iterations" =~ ^[0-9]+$ &&
+            "$max_iterations" -gt 0 &&
+            "$iterations" -ge "$max_iterations" ]]; then
+            exit 0
+        fi
+        "$SLEEP" 1
+    done
+fi
+
+if local_data_plane_healthy; then
+    exit 0
+fi
+
+restore_system_proxies
+if cleanup_unhealthy_data_plane; then
+    exit 0
+fi
+exit 75

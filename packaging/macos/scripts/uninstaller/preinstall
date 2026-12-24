@@ -1,0 +1,140 @@
+#!/bin/bash
+set -euo pipefail
+
+LABEL="com.agenticguard.guard"
+TRANSPARENT_LABEL="com.agenticguard.transparent"
+NETWORK_SAFETY_LABEL="com.agenticguard.network-safety"
+NETWORK_FENCE_LABEL="com.agenticguard.network-fence"
+BIN="/usr/local/agenticguard/bin/guard"
+CONTROL="/usr/local/agenticguard/bin/agenticguard-control"
+STATE_FILE="/Library/Application Support/AgenticGuard/guard-state.json"
+LAUNCH_DIR="/Library/LaunchDaemons"
+MITM_NAME="AgenticGuard MITM Root CA"
+TRANSPORT_NAME="AgenticGuard Transport Root CA"
+FINGERPRINT_FILE="/usr/local/agenticguard/config/ca-fingerprints"
+SYSTEM_KEYCHAIN="/Library/Keychains/System.keychain"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# shellcheck source=lib/node-extra-ca.sh
+source "$SCRIPT_DIR/node-extra-ca.sh"
+# shellcheck source=lib/root-ca-trust.sh
+source "$SCRIPT_DIR/root-ca-trust.sh"
+# shellcheck source=lib/curl-ca-bundle.sh
+source "$SCRIPT_DIR/curl-ca-bundle.sh"
+# shellcheck source=lib/user-root-ca-trust.sh
+source "$SCRIPT_DIR/user-root-ca-trust.sh"
+# shellcheck source=lib/user-product-state.sh
+source "$SCRIPT_DIR/user-product-state.sh"
+
+logger -t AgenticGuard "Starting uninstall"
+launchctl bootout "system/$NETWORK_SAFETY_LABEL" >/dev/null 2>&1 || true
+rm -f "$LAUNCH_DIR/$NETWORK_SAFETY_LABEL.plist"
+launchctl bootout "system/$NETWORK_FENCE_LABEL" >/dev/null 2>&1 || true
+rm -f "$LAUNCH_DIR/$NETWORK_FENCE_LABEL.plist"
+CONSOLE_UID="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)"
+if [[ -n "$CONSOLE_UID" && "$CONSOLE_UID" != "0" ]]; then
+    launchctl asuser "$CONSOLE_UID" /usr/bin/pkill -x agenticguard-desktop >/dev/null 2>&1 || true
+fi
+
+agenticguard_uninstall_node_extra_ca
+agenticguard_cleanup_user_product_state
+if ! agenticguard_remove_curl_ca_bundle; then
+    logger -t AgenticGuard "Failed to remove AgenticGuard curl CA bundle section"
+    exit 1
+fi
+case "/var/backups/agenticguard" in
+    /var/backups/agenticguard) rm -rf "/var/backups/agenticguard" ;;
+esac
+
+PF_ANCHOR_FILE="/Library/Application Support/AgenticGuard/runtime/pf-anchor"
+PF_ANCHOR=""
+if [[ -r "$PF_ANCHOR_FILE" ]]; then
+    PF_ANCHOR="$(/usr/bin/tr -d '[:space:]' <"$PF_ANCHOR_FILE" 2>/dev/null || true)"
+    [[ "$PF_ANCHOR" =~ ^com\.apple/agenticguard-[0-9a-f]{16}$ ]] || PF_ANCHOR=""
+fi
+if [[ -x "$CONTROL" && -r "/usr/local/agenticguard/config/install.env" ]]; then
+    "$CONTROL" stop >/dev/null 2>&1 || true
+fi
+if [[ -n "$PF_ANCHOR" ]]; then
+    if ! /sbin/pfctl -a "$PF_ANCHOR" -F all >/dev/null 2>&1; then
+        logger -t AgenticGuard "Failed to flush PF anchor $PF_ANCHOR"
+        exit 1
+    fi
+    if /sbin/pfctl -a "$PF_ANCHOR" -sr 2>/dev/null | grep -q .; then
+        logger -t AgenticGuard "PF anchor $PF_ANCHOR still contains rules after flush"
+        exit 1
+    fi
+    /sbin/pfctl -k 0.0.0.0/0 -k 127.0.0.2 >/dev/null 2>&1 || true
+    /sbin/pfctl -k 127.0.0.2 >/dev/null 2>&1 || true
+    /sbin/pfctl -k ::/0 -k ::1 >/dev/null 2>&1 || true
+    /sbin/ifconfig lo0 -alias 127.0.0.2 >/dev/null 2>&1 || true
+fi
+launchctl bootout "system/$TRANSPARENT_LABEL" >/dev/null 2>&1 || true
+
+if [[ -x "$BIN" ]]; then
+    "$BIN" --uninstall \
+        --system \
+        --yes \
+        --load \
+        --remove-ca=false \
+        --state-file "$STATE_FILE" \
+        --launch-agent-dir "$LAUNCH_DIR"
+else
+    launchctl bootout "system/$LABEL" >/dev/null 2>&1 || true
+    rm -f "$LAUNCH_DIR/$LABEL.plist" "$LAUNCH_DIR/$TRANSPARENT_LABEL.plist"
+fi
+rm -f "$LAUNCH_DIR/$LABEL.plist".before-* \
+    "$LAUNCH_DIR/$TRANSPARENT_LABEL.plist".before-* \
+    "$LAUNCH_DIR/$NETWORK_SAFETY_LABEL.plist".before-*
+
+# Older releases used exact, legacy local-CA and per-terminal names. Remove
+# every certificate in the product namespace instead of relying on one fixed
+# name or a fingerprint embedded in this uninstaller release.
+if ! agenticguard_remove_named_root_cas "AgenticGuard" "$SYSTEM_KEYCHAIN"; then
+    logger -t AgenticGuard "Failed to remove all AgenticGuard system root CAs"
+    exit 1
+fi
+if ! agenticguard_remove_user_product_cas; then
+    logger -t AgenticGuard "Failed to remove AgenticGuard user trust roots"
+    exit 1
+fi
+if [[ -r "$FINGERPRINT_FILE" ]]; then
+    while read -r fingerprint; do
+        [[ -n "$fingerprint" ]] || continue
+        security delete-certificate -Z "$fingerprint" "$SYSTEM_KEYCHAIN" >/dev/null 2>&1 || true
+    done <"$FINGERPRINT_FILE"
+fi
+
+case "/usr/local/agenticguard" in
+    /usr/local/agenticguard) rm -rf "/usr/local/agenticguard" ;;
+esac
+case "/Library/Application Support/AgenticGuard" in
+    "/Library/Application Support/AgenticGuard") rm -rf "/Library/Application Support/AgenticGuard" ;;
+esac
+case "/Library/Logs/AgenticGuard" in
+    /Library/Logs/AgenticGuard) rm -rf "/Library/Logs/AgenticGuard" ;;
+esac
+case "/Library/Application Support/AgenticGuard-upgrade-db-backup" in
+    "/Library/Application Support/AgenticGuard-upgrade-db-backup")
+        rm -rf "/Library/Application Support/AgenticGuard-upgrade-db-backup" ;;
+esac
+case "/Applications/AgenticGuard.app" in
+    /Applications/AgenticGuard.app) rm -rf "/Applications/AgenticGuard.app" ;;
+esac
+rm -f "/etc/sudoers.d/agenticguard"
+rm -f "/Library/LaunchAgents/com.agenticguard.install-user-trust.plist"
+for temp_root in /var/tmp /private/tmp /var/log; do
+    [[ -d "$temp_root" ]] || continue
+    /usr/bin/find "$temp_root" -maxdepth 1 -name 'agenticguard-*' \
+        -exec /bin/rm -rf -- {} + 2>/dev/null || true
+done
+/usr/bin/find /private/tmp -maxdepth 1 -name 'com_agenticguard_desktop_*.sock' \
+    -exec /bin/rm -f -- {} + 2>/dev/null || true
+/usr/bin/find /Library/Logs/DiagnosticReports -maxdepth 1 \
+    -name 'agenticguard-desktop_*' -exec /bin/rm -rf -- {} + 2>/dev/null || true
+
+pkgutil --forget com.agenticguard.guard >/dev/null 2>&1 || true
+pkgutil --forget com.agenticguard.guard.current >/dev/null 2>&1 || true
+pkgutil --forget com.agenticguard.guard.all >/dev/null 2>&1 || true
+logger -t AgenticGuard "Uninstall completed"
+exit 0

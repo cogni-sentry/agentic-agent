@@ -1,0 +1,2791 @@
+version: "1.0"
+
+# Cross-cutting discovery adaptation. Vendor paths, launcher forms, review
+# signals and plugin layout knowledge belong here rather than in Go code.
+discovery:
+  scanned_surfaces:
+    - processes
+    - filesystem
+    - installed_applications
+    - ide_extensions
+    - packages
+    - binaries
+    - probes
+    - skills
+    - mcp_config
+    - a2a_agent_cards
+    - browser_extensions
+    - ai_artifacts
+  out_of_scope:
+    - remote_cloud_agents
+    - container_workloads
+    - wsl_distribution_scan
+    - execution_history_without_sensor
+  limits:
+    max_assets: 2000
+    max_review_items: 500
+    max_coverage_issues: 500
+  scope:
+    enterprise_markers:
+      - "/etc/"
+      - "/library/application support/claudecode/"
+      - "/programdata/claudecode/"
+      - "/application support/adr/"
+    project_roots: [dev, src, workspace, workspaces, work, code, repos, repositories, projects]
+    project_files: [.mcp.json]
+    user_roots: [.claude, .codex, .cursor, .gemini, .codeium, library, .config, appdata]
+    plugin_path_markers: [/plugins/]
+  mcp:
+    server_keys: [mcpservers, mcp_servers, servers, context_servers, mcp]
+    package_launchers:
+      - { command: npx }
+      - { command: bunx }
+      - { command: uvx }
+      - { command: pipx }
+      - { command: pnpm, subcommands: [dlx] }
+    container_launchers:
+      - { command: docker }
+      - { command: podman }
+    container_run_subcommands: [run, container]
+    container_options_with_value:
+      - --env
+      - -e
+      - --volume
+      - -v
+      - --name
+      - --platform
+      - --network
+      - --entrypoint
+      - -w
+      - --workdir
+    mutable_versions: [latest]
+  evidence:
+    max_files: 200
+    paths:
+      - { path: "~/.codex/config.toml" }
+      - { path: "~/.claude/settings.json" }
+      - { path: "~/.claude.json" }
+      - { path: "~/.cursor/mcp.json" }
+      - { path: "~/.config/a2a/agent-card.json" }
+      - { path: "%APPDATA%/Codex/config.toml", os: windows }
+      - { path: "%APPDATA%/Claude/claude_desktop_config.json", os: windows }
+    model_paths:
+      - { path: "~/.ollama/models/manifests/**/*.json" }
+      - { path: "~/.lmstudio/models/**/*.gguf" }
+      - { path: "~/.lmstudio/models/**/*.safetensors" }
+      - { path: "~/.cache/huggingface/hub/**/*.safetensors" }
+      - { path: "~/.cache/huggingface/hub/**/config.json" }
+  artifacts:
+    plugin_container_names: [cache, marketplaces, local, installed, repos, data]
+    plugin_manifest_files:
+      - .codex-plugin/plugin.json
+      - .claude-plugin/plugin.json
+      - plugin.json
+    plain_plugin_markers: [.claude/plugins]
+  review:
+    minimum_score: 3
+    signals:
+      - { value: openai, weight: 2, match: substring }
+      - { value: anthropic, weight: 2, match: substring }
+      - { value: langchain, weight: 2, match: substring }
+      - { value: llamaindex, weight: 2, match: substring }
+      - { value: huggingface, weight: 2, match: substring }
+      - { value: generative ai, weight: 2, match: substring }
+      - { value: large language model, weight: 2, match: substring }
+      - { value: chatgpt, weight: 2, match: substring }
+      - { value: llm, weight: 3, match: delimited }
+      - { value: ai-agent, weight: 3, match: delimited }
+      - { value: ai_agent, weight: 3, match: delimited }
+      - { value: ai-assistant, weight: 3, match: delimited }
+      - { value: ai_assistant, weight: 3, match: delimited }
+  redaction:
+    secret_args: [--token, --api-key, --apikey, --password, --secret, -t, authorization, authorization:, bearer]
+    secret_query_parameters: [access_token, token, api_key, apikey, secret, password]
+    secret_prefixes: [authorization:, bearer]
+  process:
+    remote_transport_processes: [ssh, scp, sftp, autossh, mosh]
+    remote_agent_mentions: [codex, claude, gemini, aider]
+    helper_path_markers:
+      - crashpad_handler
+      - /contents/frameworks/
+      - /contents/resources/
+      - /contents/xpcservices/
+      - /contents/helpers/
+      - /updater.app/contents/macos/updater
+      - /extension-host/
+      - /usr/libexec/com.apple.safari.
+      - /safarishared.framework/
+      - /safarisafebrowsing.framework/
+    helper_executable_markers: [codex, chatgpt, claude, windsurf, cursor]
+    ide_extension_markers:
+      - /extensions/
+      - /.vscode/
+      - /.cursor/
+      - /.windsurf/
+      - /.trae/
+      - code-oss/extensions/
+
+agents:
+  # ============================================================
+  # Installed-software open-world discovery
+  # Explicit product rules below take priority. This rule only emits
+  # "possible" assets when native application metadata contains a
+  # deliberately strong AI product signal, so ordinary software is
+  # never inferred as AI from the word "assistant" alone.
+  # ============================================================
+  - name: generic-ai-application
+    display_name: "AI Application"
+    description: "AI desktop application discovered from installed-software metadata"
+    category: "desktop_assistant"
+    min_confidence: possible
+    application:
+      discover_all_ai: true
+      keywords:
+        - "ai assistant"
+        - "ai agent"
+        - "artificial intelligence"
+        - "generative ai"
+        - "large language model"
+        - "llm"
+        - "copilot"
+        - "智能助手"
+        - "人工智能"
+        - "大模型"
+    skills: { enabled: false }
+
+  # ============================================================
+  # Generic AI IDE / editor extensions
+  # Explicit product rules below retain priority; this pass discovers
+  # additional AI extensions from their published package.json metadata.
+  # ============================================================
+  - name: generic-ai-extension
+    display_name: "AI Editor Extension"
+    description: "AI-related IDE or editor extension discovered from its manifest"
+    category: "ide_extension"
+    min_confidence: possible
+    ide:
+      discover_all_ai: true
+      scan_paths:
+        - path: "~/.vscode/extensions"
+          label: "VS Code"
+        - path: "~/.vscode-oss/extensions"
+          label: "VS Code OSS"
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+        - path: "~/.windsurf/extensions"
+          label: "Windsurf"
+        - path: "~/.trae/extensions"
+          label: "Trae"
+        - path: "~/.antigravity/extensions"
+          label: "Antigravity"
+    skills:
+      enabled: false
+
+  # ============================================================
+  # IDE Extensions (VS Code / Cursor)
+  # ============================================================
+  - name: github-copilot
+    display_name: "GitHub Copilot"
+    description: "GitHub Copilot AI coding assistant"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.cursor/extensions/GitHub.copilot*
+    ide:
+      scan_paths:
+        - path: "~/.vscode/extensions"
+          label: "VS Code"
+        - path: "~/.vscode-oss/extensions"
+          label: "VS Code OSS"
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+        - path: "~/.windsurf/extensions"
+          label: "Windsurf"
+    features:
+      extensions:
+        - "GitHub.copilot"
+      binaries:
+        - copilot
+    skills:
+      enabled: true
+
+  - name: github-copilot-cli
+    display_name: "GitHub Copilot CLI"
+    description: "GitHub Copilot terminal coding agent"
+    category: "cli_agent"
+    min_confidence: possible
+    skills: { enabled: false }
+    process:
+      match_logic: or
+      cmd_patterns:
+        - type: regex
+          value: "(?:^|/)(?:node_modules|\\.npm|nvm/versions/node/[^/]+/lib/node_modules)/(?:@github/copilot|@github/copilot-[a-z0-9-]+)/(?:index|dist/index)\\.js(?:\\s|$)"
+          weight: 14
+        - type: regex
+          value: "(?:^|\\s)(?:copilot|github-copilot)(?:\\s+[^\\s]+)*\\s+--allow-all-tools(?:\\s|$)"
+          weight: 12
+
+  - name: github-copilot-agent
+    display_name: "GitHub Copilot Agent"
+    description: "GitHub Copilot with agent mode enabled (Copilot Chat extension)"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.cursor/extensions/GitHub.copilot-chat*
+      - path: ~/.vscode/extensions/GitHub.copilot-chat*
+    ide:
+      scan_paths:
+        - path: "~/.vscode/extensions"
+          label: "VS Code"
+        - path: "~/.vscode-oss/extensions"
+          label: "VS Code OSS"
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+        - path: "~/.windsurf/extensions"
+          label: "Windsurf"
+    features:
+      extensions:
+        - "GitHub.copilot-chat"
+      agent_signals:
+        - "createAgent"
+        - "registerAgent"
+        - "tool_use"
+        - "onAgent:copilot"
+    skills:
+      enabled: true
+
+  - name: cline
+    display_name: "Cline"
+    description: "Cline AI coding agent for VS Code"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.cline
+    ide:
+      scan_paths:
+        - path: "~/.vscode/extensions"
+          label: "VS Code"
+        - path: "~/.vscode-oss/extensions"
+          label: "VS Code OSS"
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+    features:
+      extensions:
+        - "saoudrizwan.claude-dev"
+      agent_signals:
+        - "createAgent"
+        - "tool_use"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.cline/skills
+
+  - name: continue
+    display_name: "Continue"
+    description: "Continue open-source AI code assistant"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.continue
+      - path: ~/.continue/config.yaml
+      - path: ~/.continue/config.json
+    ide:
+      scan_paths:
+        - path: "~/.vscode/extensions"
+          label: "VS Code"
+        - path: "~/.vscode-oss/extensions"
+          label: "VS Code OSS"
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+    features:
+      extensions:
+        - "Continue.continue"
+      agent_signals:
+        - "agent"
+        - "tool"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.continue/agents
+
+  - name: roo-code
+    display_name: "Roo Code"
+    description: "AI coding agent for VS Code"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.roo-code
+    ide:
+      scan_paths:
+        - path: "~/.vscode/extensions"
+          label: "VS Code"
+        - path: "~/.vscode-oss/extensions"
+          label: "VS Code OSS"
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+    features:
+      extensions:
+        - "rooveterinaryinc.roo-cline"
+      agent_signals:
+        - agent
+        - coding
+    skills:
+      enabled: true
+
+  - name: augment
+    display_name: "Augment"
+    description: "AI-powered development environment"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.augment
+    ide:
+      scan_paths:
+        - path: "~/.vscode/extensions"
+          label: "VS Code"
+        - path: "~/.vscode-oss/extensions"
+          label: "VS Code OSS"
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+    features:
+      extensions:
+        - "augment.vscode-augment"
+      agent_signals:
+        - agent
+    skills:
+      enabled: true
+
+  - name: amazon-q-developer
+    display_name: "Amazon Q Developer"
+    description: "AWS-native AI coding assistant"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.aws/q
+    ide:
+      scan_paths:
+        - path: "~/.vscode/extensions"
+          label: "VS Code"
+        - path: "~/.vscode-oss/extensions"
+          label: "VS Code OSS"
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+    features:
+      extensions:
+        - "amazonwebservices.amazon-q-vscode"
+      processes:
+        - codewhisperer
+    skills:
+      enabled: true
+
+  - name: tabnine
+    display_name: "Tabnine"
+    description: "Privacy-focused AI code completion"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.tabnine
+      - path: "%APPDATA%/TabNine"
+        os: windows
+    ide:
+      scan_paths:
+        - path: "~/.vscode/extensions"
+          label: "VS Code"
+        - path: "~/.vscode-oss/extensions"
+          label: "VS Code OSS"
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+    features:
+      extensions:
+        - "TabNine.tabnine-vscode"
+      processes:
+        - tabnine
+    skills:
+      enabled: true
+
+  - name: sourcegraph-cody
+    display_name: "Sourcegraph Cody"
+    description: "AI coding assistant with enterprise context engine"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.sourcegraph
+    ide:
+      scan_paths:
+        - path: "~/.vscode/extensions"
+          label: "VS Code"
+        - path: "~/.vscode-oss/extensions"
+          label: "VS Code OSS"
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+    features:
+      extensions:
+        - "sourcegraph.cody-ai"
+    skills:
+      enabled: true
+
+  - name: codebuddy
+    display_name: "CodeBuddy (腾讯)"
+    description: "Tencent cloud AI coding assistant with Craft mode"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.codebuddy
+    ide:
+      scan_paths:
+        - path: "~/.vscode/extensions"
+          label: "VS Code"
+        - path: "~/.vscode-oss/extensions"
+          label: "VS Code OSS"
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+    features:
+      extensions:
+        - "tencent.codebuddy"
+    skills:
+      enabled: true
+
+  - name: qoder
+    display_name: "Qoder (阿里)"
+    description: "Alibaba intelligent coding platform"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.qoder
+    ide:
+      scan_paths:
+        - path: "~/.vscode/extensions"
+          label: "VS Code"
+        - path: "~/.vscode-oss/extensions"
+          label: "VS Code OSS"
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+    features:
+      extensions:
+        - "alibaba.qoder"
+      processes:
+        - qoder
+    skills:
+      enabled: true
+
+  - name: lingma
+    display_name: "Lingma (通义灵码)"
+    description: "Alibaba Tongyi Lingma coding agent"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.lingma
+      - path: "%APPDATA%/Lingma"
+        os: windows
+    ide:
+      scan_paths:
+        - path: "~/.vscode/extensions"
+          label: "VS Code"
+        - path: "~/.vscode-oss/extensions"
+          label: "VS Code OSS"
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+    features:
+      extensions:
+        - "alibaba.tongyi-lingma"
+    skills:
+      enabled: true
+
+  - name: trae
+    display_name: "Trae"
+    description: "ByteDance AI IDE"
+    category: "desktop_app"
+    min_confidence: possible
+    paths:
+      - path: ~/.trae
+    ide:
+      scan_paths:
+        - path: "~/.trae/extensions"
+          label: "Trae"
+    features:
+      extensions:
+        - "bytedance.trae"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.trae/skills
+
+  # ============================================================
+  # CLI Agents (Process + Binary + Package detection)
+  # ============================================================
+  - name: aider
+    display_name: "Aider"
+    description: "Aider AI pair programming tool"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.aider.conf.yml
+    features:
+      processes:
+        - aider
+      binaries:
+        - aider
+      packages:
+        - aider-chat
+      version_regex: "aider[- ]v?([0-9]+\\.[0-9]+\\.[0-9]+)"
+      version_flag: "--version"
+    probe:
+      command: aider
+      args: ["--version"]
+      version_regex: "aider[- ]v?([0-9]+\\.[0-9]+\\.[0-9]+)"
+    config:
+      format: env
+      paths:
+        - ~/.aider.conf.yml
+        - .env
+      field_map:
+        model: "AIDER_MODEL"
+        api_key: "OPENAI_API_KEY"
+        editor: "AIDER_EDITOR"
+    skills:
+      enabled: true
+
+  - name: claude-code
+    display_name: "Claude Code"
+    description: "Anthropic Claude Code CLI agent"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.claude
+      - path: ~/.claude-code
+    features:
+      processes:
+        - claude-code
+      binaries:
+        - claude
+      packages:
+        - "@anthropic-ai/claude-code"
+      version_regex: "claude.code.*(?:v|@)?([0-9]+\\.[0-9]+\\.[0-9]+)"
+      version_flag: "--version"
+    probe:
+      command: claude
+      args: ["--version"]
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.claude/skills
+        - ~/.claude-code/skills
+        - "~/*/*/.claude/skills"
+
+  - name: openclaw
+    display_name: "OpenClaw"
+    description: "OpenClaw personal AI agent"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.openclaw
+      - path: ~/.openclaw/openclaw.json
+    features:
+      processes:
+        - openclaw
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.openclaw/skills
+        - ~/.openclaw/tools
+
+  - name: hermes-agent
+    display_name: "Hermes Agent"
+    description: "NousResearch self-improving AI agent with built-in learning loop, messaging gateway, and skills system"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.hermes
+      - path: "%LOCALAPPDATA%/hermes"
+        os: windows
+    features:
+      processes:
+        - hermes
+      binaries:
+        - hermes
+      packages:
+        - hermes-agent
+      version_regex: "Hermes Agent v?([0-9]+\\.[0-9]+\\.[0-9]+)"
+      version_flag: "--version"
+    probe:
+      command: hermes
+      args: ["--version"]
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.hermes/skills
+        - "%LOCALAPPDATA%/hermes/skills"
+    config:
+      format: json
+      paths:
+        - ~/.hermes/config.json
+        - "%LOCALAPPDATA%/hermes/config.json"
+      field_map:
+        model: "model"
+        provider: "provider"
+
+  - name: gemini-cli
+    display_name: "Gemini CLI"
+    description: "Google Gemini CLI agent with MCP support"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.gemini
+    features:
+      processes:
+        - gemini-cli
+      binaries:
+        - gemini
+      packages:
+        - "@google/gemini-cli"
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+      version_flag: "--version"
+    probe:
+      command: gemini
+      args: ["--version"]
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+    process:
+      match_logic: or
+      cmd_patterns:
+        - type: regex
+          value: "(?:^|/)(?:node_modules|npx)/@google/gemini-cli/"
+          weight: 12
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.gemini/skills
+
+  - name: devin
+    display_name: "Devin"
+    description: "Fully autonomous AI software engineer"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.devin
+    features:
+      processes:
+        - devin
+        - cognition
+    skills:
+      enabled: true
+
+  - name: codex-cli
+    display_name: "OpenAI Codex CLI"
+    description: "OpenAI terminal agent with multi-agent collaboration"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.codex
+    process:
+      match_logic: or
+      name_patterns:
+        - type: exact
+          value: codex
+          weight: 12
+      cmd_patterns:
+        - type: regex
+          value: "(^|/)codex(?: |$)"
+          weight: 12
+        - type: regex
+          value: "(?:^|/)node_modules/@openai/codex/(?:bin/)?codex\\.js(?:\\s|$)"
+          weight: 14
+    features:
+      packages:
+        - "@openai/codex"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.codex/skills
+        - "~/.codex/plugins/cache/*/*/*/skills"
+        - "~/*/*/.codex/skills"
+        - "~/*/*/.codex/plugins/cache/*/*/*/skills"
+
+  - name: qwen-code
+    display_name: "Qwen Code"
+    description: "Alibaba Qwen coding agent"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.qwen
+    features:
+      processes:
+        - qwen-code
+        - qwen
+      packages:
+        - "@qwen-code/qwen-code"
+    binary:
+      names:
+        - type: exact
+          value: qwen-code
+          weight: 10
+        - type: exact
+          value: qwen
+          weight: 10
+      version_flag: "--version"
+      version_regex: "(?:^|\\n)v?([0-9]+\\.[0-9]+\\.[0-9]+)"
+    probe:
+      command: qwen
+      args: ["--version"]
+      version_regex: "(?:^|\\n)v?([0-9]+\\.[0-9]+\\.[0-9]+)"
+    process:
+      match_logic: or
+      name_patterns:
+        - type: exact
+          value: qwen-code
+          weight: 12
+        - type: exact
+          value: qwen
+          weight: 12
+      cmd_patterns:
+        - type: regex
+          value: "(?:^|[\\s/])qwen(?:-code)?(?:\\s|$)"
+          weight: 12
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.qwen/skills
+
+  - name: openhands
+    display_name: "OpenHands"
+    description: "Open-source AI software dev agent"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.openhands
+    features:
+      processes:
+        - openhands
+    skills:
+      enabled: true
+
+  - name: goose
+    display_name: "Goose"
+    description: "AI development agent"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.goose
+      - path: ~/.config/goose/config.yaml
+      - path: "%APPDATA%/Block/goose/config/config.yaml"
+        os: windows
+    features:
+      processes:
+        - goose
+    skills:
+      enabled: true
+
+  - name: warp
+    display_name: "Warp"
+    description: "AI-powered terminal"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.warp
+      - path: "%APPDATA%/Warp"
+        os: windows
+    features:
+      processes:
+        - warp
+    skills:
+      enabled: true
+
+  - name: opencode
+    display_name: "OpenCode"
+    description: "Open-source AI coding agent (formerly SST) with desktop app and built-in agents"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.opencode
+      - path: "%APPDATA%/opencode"
+        os: windows
+    features:
+      processes:
+        - opencode
+      binaries:
+        - opencode
+      packages:
+        - opencode-ai
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+      version_flag: "--version"
+    probe:
+      command: opencode
+      args: ["--version"]
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+    skills:
+      enabled: true
+
+  - name: reasonix
+    display_name: "Reasonix (DeepSeek)"
+    description: "DeepSeek-native AI coding agent for terminal, config-driven Go binary with plugin system"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.reasonix
+      - path: "%APPDATA%/reasonix"
+        os: windows
+    features:
+      processes:
+        - reasonix
+      binaries:
+        - reasonix
+      packages:
+        - reasonix
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+      version_flag: "--version"
+    probe:
+      command: reasonix
+      args: ["--version"]
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+    skills:
+      enabled: true
+
+  - name: kiro
+    display_name: "Kiro (AWS)"
+    description: "AWS agentic IDE and CLI with MCP/ACP/Skills support"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.kiro
+      - path: "%APPDATA%/Kiro"
+        os: windows
+    features:
+      processes:
+        - kiro-cli
+        - kiro
+      binaries:
+        - kiro-cli
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+      version_flag: "--version"
+    probe:
+      command: kiro-cli
+      args: ["--version"]
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.kiro/skills
+        - "%APPDATA%/Kiro/skills"
+
+  - name: omp
+    display_name: "Oh My Pi (omp)"
+    description: "AI coding agent for the terminal with hash-anchored edits, LSP, debugger, browser, and subagents"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.omp
+      - path: "%APPDATA%/omp"
+        os: windows
+    features:
+      processes:
+        - omp
+      binaries:
+        - omp
+      packages:
+        - "@oh-my-pi/pi-coding-agent"
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+      version_flag: "--version"
+    probe:
+      command: omp
+      args: ["--version"]
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.omp/skills
+        - "%APPDATA%/omp/skills"
+
+  - name: grok-cli
+    display_name: "Grok CLI"
+    description: "Open-source coding agent for the xAI Grok API with sub-agents, skills, remote control, and sandbox"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.grok
+      - path: "%APPDATA%/grok"
+        os: windows
+    features:
+      processes:
+        - grok
+      binaries:
+        - grok
+      packages:
+        - grok-dev
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+      version_flag: "--version"
+    probe:
+      command: grok
+      args: ["--version"]
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.grok/skills
+        - .agents/skills
+
+  - name: open-interpreter
+    display_name: "Open Interpreter"
+    description: "Lightweight coding agent for open models (DeepSeek, Kimi, Qwen) with multi-harness emulation"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.openinterpreter
+      - path: "%APPDATA%/openinterpreter"
+        os: windows
+    features:
+      processes:
+        - interpreter
+      binaries:
+        - interpreter
+      packages:
+        - open-interpreter
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+      version_flag: "--version"
+    probe:
+      command: interpreter
+      args: ["--version"]
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.openinterpreter/skills
+        - "%APPDATA%/openinterpreter/skills"
+
+  - name: openspec
+    display_name: "OpenSpec"
+    description: "Spec-driven development (SDD) framework for AI coding assistants — CLI + slash-command workflow"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.config/openspec
+        os: linux
+      - path: ~/Library/Application Support/openspec
+        os: darwin
+      - path: "%APPDATA%/openspec"
+        os: windows
+      - path: ~/.local/share/openspec
+        os: linux
+      - path: ~/Library/Application Support/openspec
+        os: darwin
+      - path: "%LOCALAPPDATA%/openspec"
+        os: windows
+    features:
+      processes:
+        - openspec
+      binaries:
+        - openspec
+      packages:
+        - "@fission-ai/openspec"
+      version_regex: "openspec[\\s@]?v?([0-9]+\\.[0-9]+\\.[0-9]+)"
+      version_flag: "--version"
+    probe:
+      command: openspec
+      args: ["--version"]
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+    config:
+      format: json
+      paths:
+        - ~/.config/openspec/config.json
+        - ~/Library/Application Support/openspec/config.json
+        - "%APPDATA%/openspec/config.json"
+      field_map:
+        profile: "profile"
+        delivery: "delivery"
+    skills:
+      enabled: true
+      scan_paths:
+        - .agents/skills
+        - ~/.agents/skills
+
+  # ============================================================
+  # Desktop Applications
+  # ============================================================
+  - name: claude-desktop
+    display_name: "Claude Desktop"
+    description: "Anthropic Claude Desktop application"
+    category: "desktop_app"
+    min_confidence: possible
+    paths:
+      - path: ~/Library/Application Support/Claude
+        os: darwin
+      - path: ~/.config/Claude
+        os: linux
+      - path: "%APPDATA%/Claude"
+        os: windows
+      - path: ~/Library/Application Support/Claude/claude_desktop_config.json
+        os: darwin
+      - path: ~/.config/Claude/claude_desktop_config.json
+        os: linux
+      - path: "%APPDATA%/Claude/claude_desktop_config.json"
+        os: windows
+    application:
+      ids: [com.anthropic.claudefordesktop]
+      names: [Claude Desktop, Claude]
+    features:
+      processes:
+        - Claude
+        - Claude Desktop
+      version_regex: "Claude Desktop[- ]?v?([0-9]+\\.[0-9]+\\.[0-9]+)"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/Library/Application Support/Claude/skills
+        - ~/.config/Claude/skills
+        - "%APPDATA%/Claude/skills"
+
+  - name: chatgpt-desktop
+    display_name: "ChatGPT Desktop"
+    description: "OpenAI ChatGPT desktop application"
+    category: "desktop_app"
+    min_confidence: possible
+    paths:
+      - path: ~/Library/Application Support/ChatGPT
+        os: darwin
+      - path: ~/.config/ChatGPT
+        os: linux
+      - path: "%APPDATA%/ChatGPT"
+        os: windows
+    application:
+      ids: [com.openai.codex, com.openai.chat]
+      names: [ChatGPT]
+    features:
+      processes:
+        - chatgpt
+        - ChatGPT
+    skills:
+      enabled: true
+
+  - name: deepseek-harness
+    display_name: "DeepSeek Harness"
+    description: "DeepSeek desktop agent harness with local coding sessions, tools, and extensible profiles"
+    category: "desktop_app"
+    min_confidence: possible
+    paths:
+      - path: "%LOCALAPPDATA%/Programs/DeepSeek Harness"
+        os: windows
+      - path: "/Applications/DeepSeek Harness.app"
+        os: darwin
+      - path: "/Applications/DeepSeekHarness.app"
+        os: darwin
+      - path: "~/Applications/DeepSeek Harness.app"
+        os: darwin
+      - path: "~/Applications/DeepSeekHarness.app"
+        os: darwin
+      - path: "%APPDATA%/@deepseek-ai/dsh-desktop"
+        os: windows
+      - path: "~/Library/Application Support/@deepseek-ai/dsh-desktop"
+        os: darwin
+      - path: "~/.config/@deepseek-ai/dsh-desktop"
+        os: linux
+    application:
+      ids: [com.deepseek.dsh]
+      names: [DeepSeek Harness]
+    files:
+      - path: "%LOCALAPPDATA%/Programs/DeepSeek Harness/DeepSeek Harness.exe"
+        file_type: file
+        os: windows
+      - path: "/Applications/DeepSeek Harness.app/Contents/Resources/app.asar"
+        file_type: file
+        os: darwin
+      - path: "/Applications/DeepSeekHarness.app/Contents/Resources/app.asar"
+        file_type: file
+        os: darwin
+    process:
+      match_logic: or
+      name_patterns:
+        - type: exact
+          value: "DeepSeek Harness"
+          weight: 10
+    config:
+      format: json
+      paths:
+        - ~/.dsh/profiles/desktop/package.json
+      field_map:
+        profile_name: "name"
+        profile_bundles: "dsh.profile.bundles"
+    skills:
+      enabled: true
+
+  - name: deepseek-harness-workspace
+    display_name: "DeepSeek Harness Workspace"
+    description: "Local DeepSeek Harness state, sessions, or profile data without a verified desktop installation"
+    category: "ai_workspace"
+    min_confidence: possible
+    files:
+      - path: "~/.dsh/profiles/**/package.json"
+        file_type: file
+        required: true
+        contains: '"dsh"'
+        max_file_size: 1048576
+    config:
+      format: json
+      paths:
+        - ~/.dsh/profiles/desktop/package.json
+      field_map:
+        profile_name: "name"
+        profile_bundles: "dsh.profile.bundles"
+    skills:
+      enabled: false
+
+  # ============================================================
+  # General browsers. These are AI-using applications when gateway
+  # observations show access to AI services.
+  # ============================================================
+  - name: google-chrome
+    display_name: "Google Chrome"
+    description: "General-purpose browser; AI usage is confirmed from network evidence"
+    category: "browser"
+    min_confidence: possible
+    paths:
+      - path: "/Applications/Google Chrome.app"
+        os: darwin
+      - path: "/Applications/Google Chrome Canary.app"
+        os: darwin
+      - path: "/usr/bin/google-chrome"
+        os: linux
+      - path: "/usr/bin/google-chrome-stable"
+        os: linux
+      - path: "%PROGRAMFILES%/Google/Chrome/Application/chrome.exe"
+        os: windows
+      - path: "%PROGRAMFILES(X86)%/Google/Chrome/Application/chrome.exe"
+        os: windows
+    features:
+      processes:
+        - chrome
+        - "Google Chrome"
+        - google-chrome
+    skills:
+      enabled: false
+
+  - name: microsoft-edge
+    display_name: "Microsoft Edge"
+    description: "General-purpose browser; AI usage is confirmed from network evidence"
+    category: "browser"
+    min_confidence: possible
+    paths:
+      - path: "/Applications/Microsoft Edge.app"
+        os: darwin
+      - path: "/usr/bin/microsoft-edge"
+        os: linux
+      - path: "%PROGRAMFILES(X86)%/Microsoft/Edge/Application/msedge.exe"
+        os: windows
+    features:
+      processes:
+        - "Microsoft Edge"
+        - msedge
+    skills:
+      enabled: false
+
+  - name: mozilla-firefox
+    display_name: "Mozilla Firefox"
+    description: "General-purpose browser; AI usage is confirmed from network evidence"
+    category: "browser"
+    min_confidence: possible
+    paths:
+      - path: "/Applications/Firefox.app"
+        os: darwin
+      - path: "/usr/bin/firefox"
+        os: linux
+      - path: "%PROGRAMFILES%/Mozilla Firefox/firefox.exe"
+        os: windows
+    features:
+      processes:
+        - firefox
+    skills:
+      enabled: false
+
+  - name: apple-safari
+    display_name: "Safari"
+    description: "General-purpose browser; AI usage is confirmed from network evidence"
+    category: "browser"
+    min_confidence: possible
+    paths:
+      - path: "/Applications/Safari.app"
+        os: darwin
+    features:
+      processes:
+        - Safari
+    skills:
+      enabled: false
+
+  - name: arc-browser
+    display_name: "Arc"
+    description: "General-purpose browser; AI usage is confirmed from network evidence"
+    category: "browser"
+    min_confidence: possible
+    paths:
+      - path: "/Applications/Arc.app"
+        os: darwin
+      - path: "%LOCALAPPDATA%/Programs/Arc/Arc.exe"
+        os: windows
+    features:
+      processes:
+        - Arc
+    skills:
+      enabled: false
+
+  - name: brave-browser
+    display_name: "Brave"
+    description: "General-purpose browser; AI usage is confirmed from network evidence"
+    category: "browser"
+    min_confidence: possible
+    paths:
+      - path: "/Applications/Brave Browser.app"
+        os: darwin
+      - path: "/usr/bin/brave-browser"
+        os: linux
+      - path: "%PROGRAMFILES%/BraveSoftware/Brave-Browser/Application/brave.exe"
+        os: windows
+    features:
+      processes:
+        - "Brave Browser"
+    skills:
+      enabled: false
+
+  # ============================================================
+  # Local model runtimes and RAG applications
+  # ============================================================
+  - name: ollama
+    display_name: "Ollama"
+    description: "Local model runtime"
+    category: "model_runtime"
+    min_confidence: possible
+    paths:
+      - path: ~/.ollama
+      - path: "/Applications/Ollama.app"
+        os: darwin
+      - path: "%LOCALAPPDATA%/Programs/Ollama"
+        os: windows
+    features:
+      processes: [ollama]
+      binaries: [ollama]
+    files:
+      - path: "~/.ollama/models/manifests/**"
+        file_type: file
+      - path: "~/.ollama/models/blobs/**"
+        file_type: file
+    skills:
+      enabled: false
+
+  - name: llama-cpp-server
+    display_name: "llama.cpp Server"
+    description: "Local llama.cpp model inference server"
+    category: "model_runtime"
+    min_confidence: possible
+    skills: { enabled: false }
+    process:
+      match_logic: and
+      name_patterns:
+        - type: exact
+          value: llama-server
+          weight: 12
+      cmd_patterns:
+        - type: regex
+          value: "(?:^|\\s)(?:-m|--model)(?:\\s+|=)\\S+"
+          weight: 8
+
+  - name: text-generation-inference
+    display_name: "Text Generation Inference"
+    description: "Hugging Face text-generation-inference model server"
+    category: "model_runtime"
+    min_confidence: possible
+    skills: { enabled: false }
+    process:
+      match_logic: and
+      name_patterns:
+        - type: exact
+          value: text-generation-launcher
+          weight: 12
+      cmd_patterns:
+        - type: contains
+          value: "text-generation-launcher"
+          weight: 8
+
+  - name: vllm-server
+    display_name: "vLLM Server"
+    description: "vLLM OpenAI-compatible model server"
+    category: "model_runtime"
+    min_confidence: possible
+    skills: { enabled: false }
+    process:
+      match_logic: or
+      name_patterns:
+        - type: exact
+          value: vllm
+          weight: 12
+      cmd_patterns:
+        - type: regex
+          value: "(?:^|\\s)(?:-m\\s+)?vllm(?:\\.entrypoints\\.openai\\.api_server)?(?:\\s+serve\\b|\\s+--model\\b)"
+          weight: 10
+
+  - name: jan-server
+    display_name: "Jan"
+    description: "Jan desktop assistant backend"
+    category: "desktop_assistant"
+    min_confidence: possible
+    skills: { enabled: false }
+    process:
+      match_logic: or
+      name_patterns:
+        - type: exact
+          value: jan
+          weight: 10
+      cmd_patterns:
+        - type: regex
+          value: "(?:^|\\s)-m(?:\\s+|=)jan_server(?:\\s|$)"
+          weight: 12
+        - type: regex
+          value: "(?:^|/)jan(?:\\s|$)"
+          weight: 8
+
+  - name: lm-studio-server
+    display_name: "LM Studio Server"
+    description: "LM Studio local model server command"
+    category: "model_runtime"
+    min_confidence: possible
+    skills: { enabled: false }
+    process:
+      match_logic: and
+      name_patterns:
+        - type: exact
+          value: lms
+          weight: 10
+      cmd_patterns:
+        - type: contains
+          value: "lms server start"
+          weight: 10
+
+  - name: local-model-script
+    display_name: "Local Model API Script"
+    description: "Script that calls an LLM model API from a local project"
+    category: "model_gateway"
+    min_confidence: possible
+    skills: { enabled: false }
+    process:
+      match_logic: or
+      cmd_patterns:
+        - type: regex
+          value: "(?:^|\\s)(?:python[0-9.]*|node|ruby|perl|pwsh|powershell)(?:\\s+[^\\s]+)*\\s--model(?:\\s+|=)(?:gpt-[0-9][^\\s]*|o[0-9][^\\s]*|claude-[^\\s]+|gemini-[^\\s]+|mistral[^\\s]*|qwen[^\\s]*|llama[^\\s]*)(?:\\s|$)"
+          weight: 10
+
+  - name: github-mcp-server
+    display_name: "GitHub MCP Server"
+    description: "GitHub Model Context Protocol server process"
+    category: "mcp_server"
+    min_confidence: possible
+    skills: { enabled: false }
+    process:
+      match_logic: or
+      name_patterns:
+        - type: exact
+          value: github-mcp-server
+          weight: 12
+      cmd_patterns:
+        - type: regex
+          value: "(?:^|/)github-mcp-server(?:\\s|$)"
+          weight: 10
+
+  - name: mcp-server-runtime
+    display_name: "MCP Server Runtime"
+    description: "MCP server launched from a package runner or standard server package"
+    category: "mcp_server"
+    min_confidence: possible
+    skills: { enabled: false }
+    process:
+      match_logic: or
+      name_patterns:
+        - type: contains
+          value: "mcp-server-"
+          weight: 12
+      cmd_patterns:
+        - type: regex
+          value: "(?:^|/)(?:npx|bunx|uvx|pnpm(?:\\s+dlx)?|pipx\\s+run)(?:\\s+-{1,2}[^\\s]+)*\\s+(?:@[a-z0-9._-]+/)?(?:mcp-server-[a-z0-9._-]+|server-[a-z0-9._-]+)(?:\\s|$)"
+          weight: 12
+        - type: regex
+          value: "(?:^|/)(?:node_modules|\\.npm)/(?:@[a-z0-9._-]+/)?(?:server-[a-z0-9._-]+|mcp-server-[a-z0-9._-]+)(?:/|\\s|$)"
+          weight: 10
+        - type: regex
+          value: "(?:^|\\s)(?:mcp-server-[a-z0-9._-]+)(?:\\s|$)"
+          weight: 10
+
+  - name: agent-api-server
+    display_name: "Agent API Server"
+    description: "Local API server hosting an AI agent application"
+    category: "agent_framework"
+    min_confidence: possible
+    skills: { enabled: false }
+    process:
+      match_logic: and
+      name_patterns:
+        - type: exact
+          value: uvicorn
+          weight: 8
+      cmd_patterns:
+        - type: regex
+          value: "(?:^|\\s)uvicorn\\s+[^\\s:]*agent[^\\s:]*:app(?:\\s|$)"
+          weight: 12
+
+  - name: azure-openai-config
+    display_name: "Azure OpenAI Client"
+    description: "Local client configuration for Azure OpenAI"
+    category: "ai_service"
+    min_confidence: possible
+    skills: { enabled: false }
+    files:
+      - path: "~/.azure/openai.json"
+        file_type: file
+      - path: "~/.config/azure/openai.json"
+        file_type: file
+      - path: "%APPDATA%/azure/openai.json"
+        file_type: file
+        os: windows
+
+  - name: lm-studio
+    display_name: "LM Studio"
+    description: "Local model runtime and desktop application"
+    category: "model_runtime"
+    min_confidence: possible
+    paths:
+      - path: ~/.lmstudio
+      - path: "/Applications/LM Studio.app"
+        os: darwin
+      - path: "%LOCALAPPDATA%/LM-Studio"
+        os: windows
+    features:
+      processes: ["LM Studio", lm-studio]
+      binaries: [lm-studio]
+    files:
+      - path: "~/.lmstudio/models/**/*.gguf"
+        file_type: file
+      - path: "~/.lmstudio/models/**/*.safetensors"
+        file_type: file
+    skills:
+      enabled: false
+
+  - name: anythingllm
+    display_name: "AnythingLLM"
+    description: "Local RAG workspace and desktop application"
+    category: "rag_component"
+    min_confidence: possible
+    paths:
+      - path: ~/.anythingllm
+      - path: "/Applications/AnythingLLM.app"
+        os: darwin
+      - path: "%APPDATA%/anythingllm-desktop"
+        os: windows
+    features:
+      processes: [AnythingLLM, anythingllm]
+    skills:
+      enabled: false
+
+  - name: open-webui
+    display_name: "Open WebUI"
+    description: "Self-hosted AI and RAG workspace"
+    category: "rag_component"
+    min_confidence: ghost
+    paths:
+      - path: ~/.open-webui
+      - path: ~/open-webui
+    features:
+      processes: [open-webui]
+      packages: [open-webui]
+      binaries: [open-webui]
+    skills:
+      enabled: false
+
+  - name: ragflow
+    display_name: "RAGFlow"
+    description: "RAG engine and document intelligence platform"
+    category: "rag_platform"
+    min_confidence: possible
+    paths:
+      - path: ~/ragflow
+      - path: ~/.ragflow
+    features:
+      processes: [ragflow]
+      packages: [ragflow, ragflow-sdk]
+      binaries: [ragflow]
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.ragflow/skills
+
+  # ============================================================
+  # IDEs with AI capabilities
+  # ============================================================
+  - name: cursor
+    display_name: "Cursor"
+    description: "AI-first code editor based on VS Code"
+    category: "desktop_app"
+    min_confidence: possible
+    paths:
+      - path: ~/.cursor
+      - path: ~/Library/Application Support/Cursor
+        os: darwin
+      - path: "%APPDATA%/Cursor"
+        os: windows
+    application:
+      ids: [com.todesktop.230313mzl4w4u92]
+      names: [Cursor]
+    ide:
+      scan_paths:
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+    features:
+      extensions:
+        - "cursor"
+    process:
+      match_logic: and
+      name_patterns:
+        - type: exact
+          value: cursor
+      exe_patterns:
+        - type: contains
+          value: /cursor
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.cursor/skills
+        - "~/*/*/.cursor/skills"
+
+  - name: cursor-agent
+    display_name: "Cursor Agent CLI"
+    description: "Cursor background/headless coding agent executable"
+    category: "cli_agent"
+    min_confidence: possible
+    skills: { enabled: false }
+    process:
+      match_logic: or
+      name_patterns:
+        - type: exact
+          value: cursor-agent
+      cmd_patterns:
+        - type: regex
+          value: "(?:^|[\\s/])cursor-agent(?:\\s|$)"
+      exe_patterns:
+        - type: contains
+          value: /cursor-agent
+
+  - name: cursor-composer
+    display_name: "Cursor Composer"
+    description: "Cursor IDE Composer Agent (agent mode enabled)"
+    category: "ide_extension"
+    min_confidence: possible
+    ide:
+      scan_paths:
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+    features:
+      extensions:
+        - "cursor"
+      agent_signals:
+        - "createAgent"
+        - "composer"
+        - "toolUse"
+        - "agent"
+    skills:
+      enabled: true
+
+  - name: windsurf
+    display_name: "Windsurf IDE"
+    description: "Codeium Windsurf AI-powered IDE"
+    category: "desktop_app"
+    min_confidence: possible
+    paths:
+      - path: ~/.windsurf
+      - path: "%APPDATA%/Windsurf"
+        os: windows
+    application:
+      ids: [com.exafunction.windsurf]
+      names: [Windsurf]
+    ide:
+      scan_paths:
+        - path: "~/.windsurf/extensions"
+          label: "Windsurf"
+      keywords:
+        - "windsurf"
+        - "codeium"
+    features:
+      processes:
+        - windsurf
+    process:
+      match_logic: or
+      name_patterns:
+        - type: exact
+          value: windsurf
+          weight: 12
+      cmd_patterns:
+        - type: regex
+          value: "(?:^|/)(?:windsurf)(?:\\s|$)"
+          weight: 10
+    skills:
+      enabled: true
+
+  # ============================================================
+  # Desktop & Personal Assistants
+  # ============================================================
+  - name: workbuddy
+    display_name: "WorkBuddy"
+    description: "Tencent full-scene workplace AI agent"
+    category: "desktop_assistant"
+    min_confidence: possible
+    paths:
+      - path: ~/.workbuddy
+    application:
+      ids:
+        - com.tencent.workbuddy.mac
+        - com.tencent.workbuddy
+      names:
+        - WorkBuddy
+    features:
+      processes:
+        - WorkBuddy
+    skills:
+      enabled: true
+
+  - name: marvis
+    display_name: "Marvis"
+    description: "OS-level assistant with multi-expert agent collaboration"
+    category: "desktop_assistant"
+    min_confidence: possible
+    paths:
+      - path: ~/Library/Application Support/Marvis
+        os: darwin
+      - path: "%APPDATA%/Marvis"
+        os: windows
+    features:
+      processes:
+        - Marvis
+    skills:
+      enabled: true
+
+  - name: qclaw
+    display_name: "Qclaw"
+    description: "Tencent PC Manager privacy-first desktop agent"
+    category: "desktop_assistant"
+    min_confidence: possible
+    paths:
+      - path: ~/.Qclaw
+      - path: "%APPDATA%/Qclaw"
+        os: windows
+    application:
+      ids:
+        - com.tencent.qclaw
+      names:
+        - QClaw
+    features:
+      processes:
+        - Qclaw
+    skills:
+      enabled: true
+
+  - name: qoderwork
+    display_name: "QoderWork (阿里)"
+    description: "Alibaba office AI agent with self-reflection"
+    category: "desktop_assistant"
+    min_confidence: possible
+    paths:
+      - path: ~/.QoderWork
+      - path: "%APPDATA%/QoderWork"
+        os: windows
+    features:
+      processes:
+        - QoderWork
+    skills:
+      enabled: true
+
+  - name: trae-work
+    display_name: "TRAE Work"
+    description: "ByteDance Feishu-integrated AI assistant"
+    category: "desktop_assistant"
+    min_confidence: possible
+    paths:
+      - path: ~/.trae
+    features:
+      processes:
+        - TRAE
+    skills:
+      enabled: true
+
+  - name: doubao-pro
+    display_name: "豆包专业版"
+    description: "ByteDance office-focused desktop AI agent"
+    category: "desktop_assistant"
+    min_confidence: possible
+    paths:
+      - path: ~/.doubao
+    application:
+      ids:
+        - com.bot.neotix.doubao
+      names:
+        - Doubao
+        - 豆包
+    features:
+      processes:
+        - doubao
+        - 豆包
+    skills:
+      enabled: true
+
+  - name: qianwen-desktop
+    display_name: "通义千问"
+    description: "Alibaba Tongyi Qianwen desktop AI assistant"
+    category: "desktop_assistant"
+    min_confidence: possible
+    application:
+      ids:
+        - com.alibaba.tongyi
+        - com.alibaba.qianwen
+      names:
+        - Qianwen
+        - 通义千问
+        - 千问
+    skills:
+      enabled: false
+
+  - name: lingguang-desktop
+    display_name: "灵光"
+    description: "Ant Group Lingguang AI assistant"
+    category: "desktop_assistant"
+    min_confidence: possible
+    application:
+      ids:
+        - com.antgroup.leopard.ios
+      names:
+        - 灵光
+        - LEOPARD
+    skills:
+      enabled: false
+
+  - name: kimi-work
+    display_name: "Kimi Work"
+    description: "Moonshot AI knowledge worker agent"
+    category: "desktop_assistant"
+    min_confidence: possible
+    paths:
+      - path: ~/.kimi
+    features:
+      processes:
+        - Kimi
+    skills:
+      enabled: true
+
+  - name: dumate
+    display_name: "DuMate (百度)"
+    description: "Baidu AI information processing agent"
+    category: "desktop_assistant"
+    min_confidence: possible
+    paths:
+      - path: ~/.DuMate
+      - path: "%APPDATA%/DuMate"
+        os: windows
+    features:
+      processes:
+        - DuMate
+    skills:
+      enabled: true
+
+  - name: jieyue-ai
+    display_name: "阶跃AI"
+    description: "StepStar OpenClaw-based desktop agent"
+    category: "desktop_assistant"
+    min_confidence: possible
+    paths:
+      - path: ~/.jieyue
+      - path: "%APPDATA%/jieyue"
+        os: windows
+    features:
+      processes:
+        - jieyue
+    skills:
+      enabled: true
+
+  - name: autoclaw
+    display_name: "AutoClaw (智谱AI)"
+    description: "Zhipu AI desktop agent with 50 skills"
+    category: "desktop_assistant"
+    min_confidence: possible
+    paths:
+      - path: ~/.AutoClaw
+      - path: "%APPDATA%/AutoClaw"
+        os: windows
+    features:
+      processes:
+        - AutoClaw
+    skills:
+      enabled: true
+
+  - name: lobsterai
+    display_name: "lobsterAI (网易)"
+    description: "NetEase phone-PC interop agent"
+    category: "desktop_assistant"
+    min_confidence: possible
+    paths:
+      - path: ~/.lobster
+      - path: "%APPDATA%/lobster"
+        os: windows
+    features:
+      processes:
+        - lobster
+    skills:
+      enabled: true
+
+  - name: cola
+    display_name: "Cola"
+    description: "AI OS with conscious memory"
+    category: "desktop_assistant"
+    min_confidence: possible
+    paths:
+      - path: ~/.Cola
+      - path: "%APPDATA%/Cola"
+        os: windows
+    features:
+      processes:
+        - Cola
+    skills:
+      enabled: true
+
+  - name: alice
+    display_name: "Alice"
+    description: "Personified companion desktop agent"
+    category: "desktop_assistant"
+    min_confidence: possible
+    paths:
+      - path: ~/.Alice
+      - path: "%APPDATA%/Alice"
+        os: windows
+    process:
+      match_logic: or
+      name_patterns:
+        - type: exact
+          value: Alice
+          weight: 12
+    skills:
+      enabled: true
+
+  - name: niuma-ai
+    display_name: "牛马AI"
+    description: "Local-first privacy offline agent"
+    category: "desktop_assistant"
+    min_confidence: possible
+    paths:
+      - path: ~/.niuma
+      - path: "%APPDATA%/niuma"
+        os: windows
+    features:
+      processes:
+        - niuma
+    skills:
+      enabled: true
+
+  # ============================================================
+  # Browser Agents
+  # ============================================================
+  - name: manus
+    display_name: "Manus"
+    description: "Autonomous digital worker with browser extension"
+    category: "browser_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.manus
+      - path: "%APPDATA%/Manus"
+        os: windows
+    features:
+      processes:
+        - Manus
+    skills:
+      enabled: true
+
+  - name: claude-computer-use
+    display_name: "Claude Computer Use"
+    description: "Anthropic desktop/browser control"
+    category: "browser_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.computer-use
+      - path: ~/Library/Application Support/Claude/computer-use
+        os: darwin
+    process:
+      match_logic: or
+      name_patterns:
+        - type: exact
+          value: "Claude Computer Use"
+          weight: 12
+      cmd_patterns:
+        - type: regex
+          value: "(^|/)Claude Computer Use(?:\\.app)?(?:/| )"
+          weight: 12
+    skills:
+      enabled: true
+
+  - name: fellou
+    display_name: "Fellou"
+    description: "Agent-native browser"
+    category: "browser_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.fellou
+      - path: "%APPDATA%/Fellou"
+        os: windows
+    features:
+      processes:
+        - Fellou
+    skills:
+      enabled: true
+
+  - name: genspark
+    display_name: "Genspark"
+    description: "Browser with 169+ on-device models"
+    category: "browser_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.genspark
+      - path: "%APPDATA%/Genspark"
+        os: windows
+    features:
+      processes:
+        - Genspark
+    skills:
+      enabled: true
+
+  - name: autoglm
+    display_name: "AutoGLM (智谱AI)"
+    description: "Cloud device operation agent"
+    category: "browser_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.autoglm
+      - path: "%APPDATA%/AutoGLM"
+        os: windows
+    features:
+      processes:
+        - AutoGLM
+    skills:
+      enabled: true
+
+  # ============================================================
+  # Agent Frameworks (SDK-level detection)
+  # ============================================================
+  - name: dify
+    display_name: "Dify"
+    description: "Open-source LLM app dev platform"
+    category: "agent_framework"
+    min_confidence: possible
+    paths:
+      - path: ~/.dify
+      - path: "%APPDATA%/Dify"
+        os: windows
+    features:
+      processes:
+        - dify
+    skills:
+      enabled: true
+
+  - name: coze
+    display_name: "扣子 (Coze)"
+    description: "ByteDance low-code agent platform"
+    category: "agent_framework"
+    min_confidence: possible
+    paths:
+      - path: ~/.coze
+      - path: "%APPDATA%/Coze"
+        os: windows
+    features:
+      processes:
+        - coze
+    skills:
+      enabled: true
+
+  - name: llm-sdk-detected
+    display_name: "LLM SDK (Generic)"
+    description: "Detected via LLM SDK dependencies (LangChain, OpenAI, etc.)"
+    category: "sdk_detection"
+    min_confidence: ghost
+    paths:
+      - path: ~/Library/Caches/langchain
+        os: darwin
+      - path: ~/.cache/langchain
+        os: linux
+      - path: "%LOCALAPPDATA%/langchain"
+        os: windows
+    features:
+      processes:
+        - langchain
+        - langgraph
+        - llama_index
+        - autogen
+        - crewai
+
+  - name: langchain
+    display_name: "LangChain/LangGraph"
+    description: "Multi-agent orchestration framework"
+    category: "agent_framework"
+    min_confidence: ghost
+    features:
+      packages:
+        - langchain
+        - langgraph
+
+  - name: llamaindex
+    display_name: "LlamaIndex"
+    description: "Data-centric RAG agent framework"
+    category: "agent_framework"
+    min_confidence: ghost
+    features:
+      packages:
+        - llama-index
+        - llama_index
+
+  - name: autogen
+    display_name: "AutoGen (微软)"
+    description: "Microsoft multi-agent framework"
+    category: "agent_framework"
+    min_confidence: ghost
+    features:
+      packages:
+        - autogen
+        - pyautogen
+        - autogen-agentchat
+
+  - name: crewai
+    display_name: "CrewAI"
+    description: "Role-based multi-agent framework"
+    category: "agent_framework"
+    min_confidence: ghost
+    features:
+      packages:
+        - crewai
+
+  # ============================================================
+  # Web Tools
+  # ============================================================
+  - name: bolt-new
+    display_name: "Bolt.new"
+    description: "Browser-based full-stack web app generator"
+    category: "web_tool"
+    min_confidence: ghost
+    paths:
+      - path: ~/.bolt
+    skills:
+      enabled: true
+
+  - name: replit-agent
+    display_name: "Replit Agent"
+    description: "Full-stack app generator and auto-deployer"
+    category: "web_tool"
+    min_confidence: ghost
+    paths:
+      - path: ~/.replit
+    skills:
+      enabled: true
+
+  - name: dingtalk-ai
+    display_name: "钉钉AI助理"
+    description: "DingTalk collaborative AI assistant"
+    category: "agent_framework"
+    min_confidence: possible
+    paths:
+      - path: ~/.dingtalk
+      - path: "%APPDATA%/DingTalk"
+        os: windows
+    features:
+      processes:
+        - dingtalk
+    skills:
+      enabled: true
+
+  - name: tencent-yuanqi
+    display_name: "腾讯元器"
+    description: "WeChat ecosystem agent platform"
+    category: "agent_framework"
+    min_confidence: possible
+    paths:
+      - path: ~/.yuanqi
+      - path: "%APPDATA%/yuanqi"
+        os: windows
+    features:
+      processes:
+        - yuanqi
+    skills:
+      enabled: true
+
+  # ============================================================
+  # Google AI Agents
+  # ============================================================
+
+  - name: gemini-code-assist
+    display_name: "Gemini Code Assist"
+    description: "Google Gemini Code Assist (formerly Duet AI) — AI coding assistant for VS Code and JetBrains"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.gemini-code-assist
+    ide:
+      scan_paths:
+        - path: "~/.vscode/extensions"
+          label: "VS Code"
+        - path: "~/.vscode-oss/extensions"
+          label: "VS Code OSS"
+        - path: "~/.cursor/extensions"
+          label: "Cursor"
+        - path: "~/.local/share"
+          label: "JetBrains (Linux)"
+          os: linux
+        - path: "~/Library/Application Support"
+          label: "JetBrains (macOS)"
+          os: darwin
+        - path: "%APPDATA%"
+          label: "JetBrains (Windows)"
+          os: windows
+    features:
+      extensions:
+        - "Google.geminicodeassist"
+        - "google.geminicodeassist"
+      agent_signals:
+        - "agent"
+        - "createAgent"
+        - "tool_use"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.gemini-code-assist/skills
+
+  - name: gemini-code-assist-jetbrains
+    display_name: "Gemini Code Assist (JetBrains)"
+    description: "Google Gemini Code Assist plugin for IntelliJ / PyCharm / GoLand / WebStorm"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.local/share/JetBrains
+        os: linux
+      - path: ~/Library/Application Support/JetBrains
+        os: darwin
+      - path: "%APPDATA%/JetBrains"
+        os: windows
+    ide:
+      scan_paths:
+        - path: "~/.local/share"
+          label: "JetBrains (Linux)"
+          os: linux
+        - path: "~/Library/Application Support"
+          label: "JetBrains (macOS)"
+          os: darwin
+        - path: "%APPDATA%"
+          label: "JetBrains (Windows)"
+          os: windows
+      keywords:
+        - "gemini"
+        - "code assist"
+    features:
+      processes:
+        - gemini-code-assist
+      agent_signals:
+        - "agent"
+        - "gemini"
+    skills:
+      enabled: true
+
+  - name: google-antigravity
+    display_name: "Google Antigravity"
+    description: "Google Antigravity — next-gen agentic development platform (IDE + CLI + SDK)"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.antigravity
+      - path: ~/Library/Application Support/Antigravity
+        os: darwin
+      - path: "%APPDATA%/Antigravity"
+        os: windows
+    features:
+      processes:
+        - antigravity
+        - antigravity-cli
+      binaries:
+        - antigravity
+      packages:
+        - "@google/antigravity-cli"
+      version_regex: "antigravity.*v?([0-9]+\\.[0-9]+\\.[0-9]+)"
+      version_flag: "--version"
+    probe:
+      command: antigravity
+      args: ["--version"]
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+    config:
+      format: json
+      paths:
+        - ~/.antigravity/config.json
+        - ~/Library/Application Support/Antigravity/config.json
+        - "%APPDATA%/Antigravity/config.json"
+      field_map:
+        model: "model"
+        project: "project"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.antigravity/skills
+
+  - name: google-antigravity-ide
+    display_name: "Google Antigravity IDE"
+    description: "Google Antigravity — fully-featured agentic IDE"
+    category: "ide_extension"
+    min_confidence: possible
+    paths:
+      - path: ~/.antigravity/ide
+      - path: ~/Library/Application Support/Antigravity
+        os: darwin
+      - path: "%APPDATA%/Antigravity"
+        os: windows
+    ide:
+      scan_paths:
+        - path: "~/.antigravity/extensions"
+          label: "Antigravity"
+    features:
+      processes:
+        - antigravity-ide
+      extensions:
+        - "google.antigravity-ide"
+        - "google.antigravity"
+      agent_signals:
+        - "agent"
+        - "createAgent"
+        - "tool_use"
+        - "skills"
+        - "subagents"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.antigravity/skills
+
+  - name: google-adk
+    display_name: "Google ADK"
+    description: "Google Agent Development Kit — open-source Python framework for building AI agents"
+    category: "agent_framework"
+    min_confidence: ghost
+    paths:
+      - path: ~/.agents/skills
+    features:
+      processes:
+        - adk
+      binaries:
+        - adk
+      packages:
+        - google-adk
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+      version_flag: "--version"
+    probe:
+      command: adk
+      args: ["--version"]
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.agents/skills
+        - .agents/skills
+
+  - name: google-project-mariner
+    display_name: "Project Mariner"
+    description: "Google DeepMind browser AI agent based on Chrome"
+    category: "browser_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.mariner
+      - path: "%APPDATA%/Mariner"
+        os: windows
+    features:
+      processes:
+        - mariner
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.mariner/skills
+
+  - name: google-notebooklm
+    display_name: "NotebookLM"
+    description: "Google AI notebook assistant"
+    category: "desktop_app"
+    min_confidence: possible
+    paths:
+      - path: ~/.config/notebooklm
+        os: linux
+      - path: ~/Library/Application Support/NotebookLM
+        os: darwin
+      - path: "%APPDATA%/NotebookLM"
+        os: windows
+    features:
+      processes:
+        - notebooklm
+        - NotebookLM
+    skills:
+      enabled: true
+
+  # ============================================================
+  # AI Memory and Infrastructure Components
+  # Package evidence is intentionally ghost-confidence: an installed
+  # SDK does not prove that it is actively used by an application.
+  # ============================================================
+  - name: mem0
+    display_name: "Mem0"
+    description: "Universal memory layer for AI applications"
+    category: "memory_layer"
+    min_confidence: ghost
+    features:
+      packages: [mem0ai]
+
+  - name: letta
+    display_name: "Letta"
+    description: "Stateful agent and long-term memory platform"
+    category: "memory_layer"
+    min_confidence: ghost
+    features:
+      packages: [letta, memgpt]
+
+  - name: zep
+    display_name: "Zep / Graphiti"
+    description: "Temporal knowledge graph and agent memory platform"
+    category: "memory_layer"
+    min_confidence: ghost
+    features:
+      packages: [zep-cloud, graphiti-core]
+
+  - name: chroma
+    display_name: "Chroma"
+    description: "Open-source vector database for AI applications"
+    category: "vector_database"
+    min_confidence: ghost
+    features:
+      packages: [chromadb]
+
+  - name: qdrant
+    display_name: "Qdrant"
+    description: "Vector search engine and database"
+    category: "vector_database"
+    min_confidence: ghost
+    features:
+      packages: [qdrant-client]
+
+  - name: weaviate
+    display_name: "Weaviate"
+    description: "Cloud-native vector database"
+    category: "vector_database"
+    min_confidence: ghost
+    features:
+      packages: [weaviate-client]
+
+  - name: milvus
+    display_name: "Milvus"
+    description: "Distributed vector database"
+    category: "vector_database"
+    min_confidence: ghost
+    features:
+      packages: [pymilvus]
+
+  - name: lancedb
+    display_name: "LanceDB"
+    description: "Developer-friendly embedded vector database"
+    category: "vector_database"
+    min_confidence: ghost
+    features:
+      packages: [lancedb]
+
+  - name: sentence-transformers
+    display_name: "Sentence Transformers"
+    description: "Embedding and reranker model library"
+    category: "embedding_service"
+    min_confidence: ghost
+    features:
+      packages: [sentence-transformers]
+
+  - name: flagembedding
+    display_name: "FlagEmbedding"
+    description: "Embedding and reranking toolkit"
+    category: "embedding_service"
+    min_confidence: ghost
+    features:
+      packages: [FlagEmbedding]
+
+  - name: langfuse
+    display_name: "Langfuse"
+    description: "LLM tracing, evaluation, and observability platform"
+    category: "observability"
+    min_confidence: ghost
+    features:
+      packages: [langfuse]
+
+  - name: arize-phoenix
+    display_name: "Arize Phoenix"
+    description: "Open-source LLM tracing and evaluation"
+    category: "observability"
+    min_confidence: ghost
+    features:
+      packages: [arize-phoenix]
+
+  - name: pydantic-ai
+    display_name: "PydanticAI"
+    description: "Typed agent framework with model/provider integrations"
+    category: "agent_framework"
+    min_confidence: ghost
+    features:
+      packages: [pydantic-ai]
+
+  - name: smolagents
+    display_name: "smolagents"
+    description: "Lightweight agent framework from Hugging Face"
+    category: "agent_framework"
+    min_confidence: ghost
+    features:
+      packages: [smolagents]
+
+  # ============================================================
+  # MCP servers configured by local AI clients
+  # ============================================================
+  - name: mcp-client-config
+    display_name: "MCP Client"
+    description: "MCP server definitions configured by local AI clients"
+    category: "mcp_server"
+    min_confidence: confirmed
+    skills: { enabled: false }
+    mcp:
+      config_paths:
+        - path: "~/Library/Application Support/Claude/claude_desktop_config.json"
+          os: darwin
+        - path: "~/.config/Claude/claude_desktop_config.json"
+          os: linux
+        - path: "%APPDATA%/Claude/claude_desktop_config.json"
+          os: windows
+        - path: "~/.claude.json"
+        - path: "~/.aws/amazonq/mcp.json"
+        - path: "%USERPROFILE%/.aws/amazonq/mcp.json"
+          os: windows
+        - path: "~/.cursor/mcp.json"
+        - path: "~/*/.cursor/mcp.json"
+        - path: "~/dev/*/.cursor/mcp.json"
+        - path: "~/src/*/.cursor/mcp.json"
+        - path: "~/workspace/*/.cursor/mcp.json"
+        - path: "~/code/*/.cursor/mcp.json"
+        - path: "~/projects/*/.cursor/mcp.json"
+        - path: "~/*/*/.cursor/mcp.json"
+        - path: "~/Library/Application Support/Code/User/mcp.json"
+          os: darwin
+        - path: "~/.config/Code/User/mcp.json"
+          os: linux
+        - path: "%APPDATA%/Code/User/mcp.json"
+          os: windows
+        - path: "~/*/.vscode/mcp.json"
+        - path: "~/dev/*/.vscode/mcp.json"
+        - path: "~/src/*/.vscode/mcp.json"
+        - path: "~/workspace/*/.vscode/mcp.json"
+        - path: "~/code/*/.vscode/mcp.json"
+        - path: "~/projects/*/.vscode/mcp.json"
+        - path: "~/*/*/.vscode/mcp.json"
+        - path: "~/.codex/config.toml"
+        - path: "~/.cline/data/settings/cline_mcp_settings.json"
+        - path: "~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+          os: darwin
+        - path: "~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+          os: linux
+        - path: "%APPDATA%/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+          os: windows
+        - path: "~/.codeium/windsurf/mcp_config.json"
+        - path: "%APPDATA%/Codeium/windsurf/mcp_config.json"
+          os: windows
+        - path: "~/.continue/config.json"
+        - path: "~/.continue/config.yaml"
+        - path: "~/.config/zed/settings.json"
+        - path: "~/Library/Application Support/JetBrains/options/mcp.json"
+          os: darwin
+        - path: "~/.config/JetBrains/options/mcp.json"
+          os: linux
+        - path: "%APPDATA%/JetBrains/options/mcp.json"
+          os: windows
+        - path: "~/.config/opencode/opencode.json"
+        - path: "%APPDATA%/opencode/opencode.json"
+          os: windows
+        - path: "~/.config/goose/config.yaml"
+          server_keys: [extensions]
+        - path: "%APPDATA%/Block/goose/config/config.yaml"
+          os: windows
+          server_keys: [extensions]
+        - path: "~/dev/*/.mcp.json"
+        - path: "~/src/*/.mcp.json"
+        - path: "~/workspace/*/.mcp.json"
+        - path: "~/code/*/.mcp.json"
+        - path: "~/projects/*/.mcp.json"
+        - path: "~/repos/*/.mcp.json"
+        - path: "~/*/*/.mcp.json"
+        - path: "/Library/Application Support/ClaudeCode/managed-settings.json"
+          os: darwin
+        - path: "/etc/claude-code/managed-settings.json"
+          os: linux
+        - path: "C:/ProgramData/ClaudeCode/managed-settings.json"
+          os: windows
+
+  # ============================================================
+  # Browser AI extensions
+  # ============================================================
+  - name: ai-browser-extensions
+    display_name: "AI Browser Extension"
+    description: "AI assistant or agent extension installed in a Chromium browser"
+    category: "ai_browser_extension"
+    min_confidence: possible
+    skills: { enabled: false }
+    browser:
+      scan_paths:
+        - path: "~/Library/Application Support/Google/Chrome/*/Extensions"
+          label: "Google Chrome"
+          os: darwin
+        - path: "~/Library/Application Support/Microsoft Edge/*/Extensions"
+          label: "Microsoft Edge"
+          os: darwin
+        - path: "~/Library/Application Support/BraveSoftware/Brave-Browser/*/Extensions"
+          label: "Brave"
+          os: darwin
+        - path: "~/.config/google-chrome/*/Extensions"
+          label: "Google Chrome"
+          os: linux
+        - path: "~/.config/chromium/*/Extensions"
+          label: "Chromium"
+          os: linux
+        - path: "~/.config/microsoft-edge/*/Extensions"
+          label: "Microsoft Edge"
+          os: linux
+        - path: "~/.config/BraveSoftware/Brave-Browser/*/Extensions"
+          label: "Brave"
+          os: linux
+        - path: "%LOCALAPPDATA%/Google/Chrome/User Data/*/Extensions"
+          label: "Google Chrome"
+          os: windows
+        - path: "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Extensions"
+          label: "Microsoft Edge"
+          os: windows
+      extensions:
+        # ChatGPT for Google, Monica, Sider, Merlin, MaxAI and Grammarly.
+        - "jgjaeacdkonaoafenlfkkkmbaopkbilf"
+        - "ofpnmcalabcbjgholdjcjblkibolbppb"
+        - "difoiogjjojoaoomphldepapgpbgkhkb"
+        - "camppjleccjaphfdbohjdohecfnoikec"
+        - "cgbogdmdefihhljhfeiklfiedefalcde"
+        - "kbfnbcaeplbcioakkpcpgfkobkghlhen"
+        # Manus Browser Operator and EasyClaw Browser Assistant.
+        - "cecngibhkljoiafhjfmcgbmikfogdiko"
+        - "dnnnpknldmkaejffpeacnanjhmimcecf"
+      keywords:
+        - "chatgpt"
+        - "ai assistant"
+        - "ai sidebar"
+        - "ai copilot"
+        - "llm assistant"
+        - "browser operator"
+        - "browser assistant"
+        - "browser agent"
+        - "ai browser"
+
+  # ============================================================
+  # A2A Agent Cards
+  # ============================================================
+  # A2A publishes agent capabilities at /.well-known/agent-card.json. Local
+  # development and agent platforms often store the same JSON on disk; scan
+  # those cards without treating a declared endpoint as live reachability.
+  - name: a2a-agent-cards
+    display_name: "A2A Agent"
+    description: "Interoperable agent declared by an A2A Agent Card"
+    category: "a2a_agent"
+    min_confidence: confirmed
+    skills: { enabled: false }
+    a2a:
+      card_paths:
+        - path: "~/.well-known/agent-card.json"
+        - path: "~/.a2a/agent-card.json"
+        - path: "~/dev/*/.well-known/agent-card.json"
+        - path: "~/src/*/.well-known/agent-card.json"
+        - path: "~/workspace/*/.well-known/agent-card.json"
+        - path: "~/code/*/.well-known/agent-card.json"
+        - path: "~/projects/*/.well-known/agent-card.json"
+        - path: "~/repos/*/.well-known/agent-card.json"
+        - path: "~/*/*/.well-known/agent-card.json"
+        - path: "~/.config/a2a/agent-card.json"
+        - path: "%APPDATA%/a2a/agent-card.json"
+          os: windows
+
+  # ============================================================
+  # Additional RAG and model platforms
+  # ============================================================
+  - name: flowise
+    display_name: "Flowise"
+    description: "Low-code LLM and RAG application platform"
+    category: "rag_platform"
+    min_confidence: ghost
+    features:
+      processes: [flowise]
+      binaries: [flowise]
+      packages: [flowise]
+
+  - name: langflow
+    display_name: "Langflow"
+    description: "Visual builder for agent and RAG workflows"
+    category: "rag_platform"
+    min_confidence: ghost
+    features:
+      processes: [langflow]
+      binaries: [langflow]
+      packages: [langflow]
+
+  - name: localai
+    display_name: "LocalAI"
+    description: "OpenAI-compatible local model API and model gateway"
+    category: "model_gateway"
+    min_confidence: possible
+    features:
+      processes: [local-ai, localai]
+      binaries: [local-ai, localai]
+
+  - name: vllm
+    display_name: "vLLM"
+    description: "High-throughput local model serving runtime"
+    category: "model_gateway"
+    min_confidence: ghost
+    features:
+      processes: [vllm]
+      binaries: [vllm]
+      packages: [vllm]
+
+  # ============================================================
+  # Programmable AI surfaces
+  # ============================================================
+  - name: ai-local-stores
+    display_name: "AI Local Store"
+    description: "AI application configuration, database and local conversation storage"
+    category: "ai_storage"
+    min_confidence: confirmed
+    skills: { enabled: false }
+    artifacts:
+      paths:
+        # Codex / ChatGPT Desktop
+        - { path: "~/.codex/config.toml", kind: "configuration", category: "ai_configuration", asset_type: "config", client: "Codex" }
+        - { path: "%APPDATA%/Codex/config.toml", kind: "configuration", category: "ai_configuration", asset_type: "config", client: "Codex", os: windows }
+        - { path: "~/.codex/sessions", kind: "conversation_store", category: "ai_conversation_store", asset_type: "database", client: "Codex" }
+        - { path: "~/.codex/archived_sessions", kind: "conversation_store", category: "ai_conversation_store", asset_type: "database", client: "Codex" }
+        - { path: "~/.codex/*.sqlite", kind: "database", category: "ai_database", asset_type: "database", client: "Codex" }
+        - { path: "~/.codex/sqlite/*.db", kind: "database", category: "ai_database", asset_type: "database", client: "Codex" }
+        # DeepSeek Harness
+        - { path: "~/.dsh/profiles", kind: "configuration_store", category: "ai_configuration", asset_type: "config", client: "DeepSeek Harness" }
+        - { path: "~/.dsh/sessions", kind: "conversation_store", category: "ai_conversation_store", asset_type: "database", client: "DeepSeek Harness" }
+        - { path: "~/.dsh/storages", kind: "conversation_cache", category: "ai_conversation_store", asset_type: "database", client: "DeepSeek Harness" }
+        # WorkBuddy
+        - { path: "~/.workbuddy/settings.json", kind: "configuration", category: "ai_configuration", asset_type: "config", client: "WorkBuddy" }
+        - { path: "~/.workbuddy/app/app-config.json", kind: "configuration", category: "ai_configuration", asset_type: "config", client: "WorkBuddy" }
+        - { path: "~/.workbuddy/plugins/configured-plugins.json", kind: "configuration", category: "ai_configuration", asset_type: "config", client: "WorkBuddy" }
+        - { path: "~/.workbuddy/projects", kind: "conversation_store", category: "ai_conversation_store", asset_type: "database", client: "WorkBuddy" }
+        - { path: "%APPDATA%/WorkBuddy/projects", kind: "conversation_store", category: "ai_conversation_store", asset_type: "database", client: "WorkBuddy", os: windows }
+        - { path: "~/.workbuddy/edge-sync-mapping-v4.db", kind: "database", category: "ai_database", asset_type: "database", client: "WorkBuddy" }
+        - { path: "~/.workbuddy/security/threat-database", kind: "database", category: "ai_database", asset_type: "database", client: "WorkBuddy" }
+        # Doubao Chromium IndexedDB stores
+        - { path: "~/Library/Containers/com.bot.neotix.doubao/Data/Library/Application Support/Doubao/Default/IndexedDB/*.indexeddb.leveldb", kind: "conversation_store", category: "ai_conversation_store", asset_type: "database", client: "Doubao", os: darwin }
+        - { path: "~/Library/Application Support/Doubao/Default/IndexedDB/*.indexeddb.leveldb", kind: "conversation_store", category: "ai_conversation_store", asset_type: "database", client: "Doubao", os: darwin }
+        - { path: "%LOCALAPPDATA%/Doubao/User Data/Default/IndexedDB/*.indexeddb.leveldb", kind: "conversation_store", category: "ai_conversation_store", asset_type: "database", client: "Doubao", os: windows }
+        - { path: "%APPDATA%/Doubao/Default/IndexedDB/*.indexeddb.leveldb", kind: "conversation_store", category: "ai_conversation_store", asset_type: "database", client: "Doubao", os: windows }
+        - { path: "~/.config/Doubao/Default/IndexedDB/*.indexeddb.leveldb", kind: "conversation_store", category: "ai_conversation_store", asset_type: "database", client: "Doubao", os: linux }
+        - { path: "~/.config/doubao/Default/IndexedDB/*.indexeddb.leveldb", kind: "conversation_store", category: "ai_conversation_store", asset_type: "database", client: "Doubao", os: linux }
+
+  - name: ai-programmable-surfaces
+    display_name: "AI Programmable Surface"
+    description: "Commands, subagents, hooks, instructions and plugins that alter AI behavior"
+    category: "ai_artifact"
+    min_confidence: confirmed
+    skills: { enabled: false }
+    artifacts:
+      paths:
+        - { path: "~/.claude/commands/*.md", kind: "command", category: "ai_command", client: "Claude Code" }
+        - { path: "~/.gemini/commands/*.toml", kind: "command", category: "ai_command", client: "Gemini CLI" }
+        - { path: "~/.codex/prompts/*.md", kind: "command", category: "ai_command", client: "Codex" }
+        - { path: "~/dev/*/.claude/commands/*.md", kind: "command", category: "ai_command", client: "Claude Code" }
+        - { path: "~/src/*/.claude/commands/*.md", kind: "command", category: "ai_command", client: "Claude Code" }
+        - { path: "~/workspace/*/.claude/commands/*.md", kind: "command", category: "ai_command", client: "Claude Code" }
+        - { path: "~/*/*/.claude/commands/*.md", kind: "command", category: "ai_command", client: "Claude Code" }
+        - { path: "~/.claude/output-styles/*.md", kind: "output_style", category: "ai_output_style", client: "Claude Code" }
+        - { path: "~/.claude/agents/*.md", kind: "agent_definition", category: "ai_agent_definition", client: "Claude Code" }
+        - { path: "~/.cursor/agents/*.md", kind: "agent_definition", category: "ai_agent_definition", client: "Cursor" }
+        - { path: "~/.codeium/windsurf/agents/*.md", kind: "agent_definition", category: "ai_agent_definition", client: "Windsurf" }
+        - { path: "~/dev/*/.claude/agents/*.md", kind: "agent_definition", category: "ai_agent_definition", client: "Claude Code" }
+        - { path: "~/src/*/.claude/agents/*.md", kind: "agent_definition", category: "ai_agent_definition", client: "Claude Code" }
+        - { path: "~/*/*/.claude/agents/*.md", kind: "agent_definition", category: "ai_agent_definition", client: "Claude Code" }
+        - { path: "~/.claude/plugins/*", kind: "plugin", category: "ai_plugin", client: "Claude Code" }
+        - { path: "~/.codex/plugins/*", kind: "plugin", category: "ai_plugin", client: "Codex" }
+        - { path: "~/.codex/plugins/cache/*/*/*", kind: "plugin", category: "ai_plugin", client: "Codex" }
+        - { path: "~/.cursor/plugins/*", kind: "plugin", category: "ai_plugin", client: "Cursor" }
+        - { path: "~/*/*/.claude/plugins/*", kind: "plugin", category: "ai_plugin", client: "Claude Code" }
+        - { path: "~/*/*/.codex/plugins/*", kind: "plugin", category: "ai_plugin", client: "Codex" }
+        - { path: "~/*/*/.codex/plugins/cache/*/*/*", kind: "plugin", category: "ai_plugin", client: "Codex" }
+        - { path: "~/*/*/.cursor/plugins/*", kind: "plugin", category: "ai_plugin", client: "Cursor" }
+        - { path: "~/.claude/CLAUDE.md", kind: "instructions", category: "ai_instruction", client: "Claude Code" }
+        - { path: "~/.codex/AGENTS.md", kind: "instructions", category: "ai_instruction", client: "Codex" }
+        - { path: "~/.gemini/GEMINI.md", kind: "instructions", category: "ai_instruction", client: "Gemini CLI" }
+        - { path: "~/dev/*/CLAUDE.md", kind: "instructions", category: "ai_instruction", client: "Claude Code" }
+        - { path: "~/dev/*/AGENTS.md", kind: "instructions", category: "ai_instruction", client: "Codex" }
+        - { path: "~/src/*/AGENTS.md", kind: "instructions", category: "ai_instruction", client: "Codex" }
+        - { path: "~/workspace/*/AGENTS.md", kind: "instructions", category: "ai_instruction", client: "Codex" }
+        - { path: "~/*/*/CLAUDE.md", kind: "instructions", category: "ai_instruction", client: "Claude Code" }
+        - { path: "~/*/*/AGENTS.md", kind: "instructions", category: "ai_instruction", client: "Codex" }
+        - { path: "~/*/*/GEMINI.md", kind: "instructions", category: "ai_instruction", client: "Gemini CLI" }
+      config_paths:
+        - { path: "~/.claude/settings.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
+        - { path: "~/dev/*/.claude/settings.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
+        - { path: "~/dev/*/.claude/settings.local.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
+        - { path: "~/*/*/.claude/settings.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
+        - { path: "~/*/*/.claude/settings.local.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
+
+# ============================================================
+# Package Manager Definitions (rule-driven)
+# ============================================================
+# Define custom package managers here. These override or augment
+# the built-in defaults. Each manager specifies:
+#   command:       The binary to invoke (must be in $PATH)
+#   list_args:     Arguments passed to the command to list packages
+#   output_format: Parser to use for the command output
+#   timeout:       Timeout in seconds (optional, default 3)
+#
+# Supported output_format values:
+#   json_npm    — npm list --json (nested dependencies object)
+#   json_pip    — pip list --format=json (flat array of {name, version})
+#   text_apt    — apt list --installed (name=ver ...)
+#   text_brew   — brew list --versions (name ver ...)
+#   text_cargo  — cargo install --list (name vver ...)
+#   text_gem    — gem list (name (ver, ...))
+#   text_generic — fallback: first token=package, second token=version
+# ============================================================
+package_managers:
+  npm:
+    command: npm
+    list_args: ["list", "-g", "--depth=0", "--json"]
+    output_format: json_npm
+    timeout: 10
+  pip:
+    command: pip
+    list_args: ["list", "--format=json"]
+    output_format: json_pip
+    timeout: 10
+  pip3:
+    command: pip3
+    list_args: ["list", "--format=json"]
+    output_format: json_pip
+    timeout: 10
+  apt:
+    command: apt
+    list_args: ["list", "--installed"]
+    output_format: text_apt
+    timeout: 10
+  brew:
+    command: brew
+    list_args: ["list", "--versions"]
+    output_format: text_brew
+    timeout: 10
+  cargo:
+    command: cargo
+    list_args: ["install", "--list"]
+    output_format: text_cargo
+    timeout: 10
+  gem:
+    command: gem
+    list_args: ["list"]
+    output_format: text_gem
+    timeout: 10

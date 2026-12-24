@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=network-proxy-cleanup.sh
+source "$SCRIPT_DIR/network-proxy-cleanup.sh"
+
+agenticguard_cleanup_network_proxy_state
+pkgutil --forget com.agenticguard.guard.uninstaller >/dev/null 2>&1 || true
+logger -t AgenticGuard "Uninstaller receipt removed"
+exit 0

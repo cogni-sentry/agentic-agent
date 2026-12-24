@@ -1,0 +1,665 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+LABEL="com.agenticguard.guard"
+TRANSPARENT_LABEL="com.agenticguard.transparent"
+NETWORK_SAFETY_LABEL="com.agenticguard.network-safety"
+NETWORK_FENCE_LABEL="com.agenticguard.network-fence"
+USER_CA_LABEL="com.agenticguard.install-user-trust"
+BIN="/usr/local/agenticguard/bin/guard"
+CONTROL="/usr/local/agenticguard/bin/agenticguard-control"
+ENV_FILE="/usr/local/agenticguard/config/install.env"
+DEPLOYMENT_FILE="/usr/local/agenticguard/config/deployment.env"
+STATE_FILE="/Library/Application Support/AgenticGuard/guard-state.json"
+STATE_DIR="$(dirname "$STATE_FILE")"
+UPGRADE_DB_BACKUP="/Library/Application Support/AgenticGuard-upgrade-db-backup"
+LAUNCH_DIR="/Library/LaunchDaemons"
+PLIST="$LAUNCH_DIR/$LABEL.plist"
+TRANSPARENT_PLIST="$LAUNCH_DIR/$TRANSPARENT_LABEL.plist"
+NETWORK_SAFETY_PLIST="$LAUNCH_DIR/$NETWORK_SAFETY_LABEL.plist"
+NETWORK_FENCE_PLIST="$LAUNCH_DIR/$NETWORK_FENCE_LABEL.plist"
+USER_CA_PLIST="/Library/LaunchAgents/$USER_CA_LABEL.plist"
+USER_CA_STATUS="/var/tmp/agenticguard-user-ca.status"
+SUDOERS_FILE="/etc/sudoers.d/agenticguard"
+ACCESS_PENDING_FILE="/Library/Application Support/AgenticGuard/tcc-onboarding-pending"
+ACCESS_ACK_FILE="/Library/Application Support/AgenticGuard/tcc-onboarding-complete"
+ACCESS_ONBOARDING_VERSION="macos-full-disk-access-v3"
+SYSTEM_KEYCHAIN="/Library/Keychains/System.keychain"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+MITM_CA_NAME="AgenticGuard MITM Root CA"
+TRANSPORT_CA_NAME="AgenticGuard Transport Root CA"
+MITM_CA_TEMP=""
+TRANSPORT_CA_TEMP=""
+USER_CA_BUNDLE=""
+USER_CA_ADDED_FILE=""
+DEFER_DESKTOP_FILE="/var/tmp/agenticguard-defer-desktop"
+
+# shellcheck source=lib/node-extra-ca.sh
+source "$SCRIPT_DIR/node-extra-ca.sh"
+# shellcheck source=lib/root-ca-trust.sh
+source "$SCRIPT_DIR/root-ca-trust.sh"
+# shellcheck source=lib/curl-ca-bundle.sh
+source "$SCRIPT_DIR/curl-ca-bundle.sh"
+# shellcheck source=lib/user-root-ca-trust.sh
+source "$SCRIPT_DIR/user-root-ca-trust.sh"
+# shellcheck source=lib/upgrade-db-backup.sh
+source "$SCRIPT_DIR/upgrade-db-backup.sh"
+
+bootstrap_network_daemon() {
+    local label="$1" plist="$2" attempt
+    /bin/launchctl bootout "system/$label" >/dev/null 2>&1 || true
+    # bootout is asynchronous. Wait until the old job disappears before
+    # bootstrapping the replacement; a job that is still unloading can make
+    # bootstrap fail or can disappear immediately after an old `print` succeeds.
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        /bin/launchctl print "system/$label" >/dev/null 2>&1 || break
+        /bin/sleep 0.1
+    done
+    for attempt in 1 2 3 4 5; do
+        /bin/launchctl bootstrap system "$plist" >/dev/null 2>&1 || true
+        /bin/sleep 0.2
+        if /bin/launchctl print "system/$label" >/dev/null 2>&1; then
+            # Verify the job survives the immediate executable/startup path.
+            # A stale unloaded service can remain visible for a fraction of a
+            # second and disappear after bootstrap was not actually accepted.
+            /bin/sleep 0.5
+            if /bin/launchctl print "system/$label" >/dev/null 2>&1; then
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+install_network_safety_daemon() {
+    local temporary
+    temporary="$(/usr/bin/mktemp /var/tmp/agenticguard-network-safety.XXXXXX)" || return 1
+    /bin/cat >"$temporary" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$NETWORK_SAFETY_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$CONTROL</string>
+        <string>recover-network</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>2</integer>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <!-- recover-network starts Guard as a background child before the
+         periodic controller exits. Keep that managed process group alive
+         instead of letting launchd clean it up with the short-lived job. -->
+    <key>AbandonProcessGroup</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/AgenticGuard/network-safety.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/AgenticGuard/network-safety.stderr.log</string>
+</dict>
+</plist>
+EOF
+    chmod 0644 "$temporary"
+    chown root:0 "$temporary"
+    if ! /usr/bin/plutil -lint "$temporary" >/dev/null; then
+        rm -f "$temporary"
+        return 1
+    fi
+    /usr/bin/install -m 0644 -o root -g wheel "$temporary" "$NETWORK_SAFETY_PLIST"
+    rm -f "$temporary"
+    launchctl bootout "system/$NETWORK_SAFETY_LABEL" >/dev/null 2>&1 || true
+    bootstrap_network_daemon "$NETWORK_SAFETY_LABEL" "$NETWORK_SAFETY_PLIST"
+}
+
+install_network_fence_daemon() {
+    local temporary
+    temporary="$(/usr/bin/mktemp /var/tmp/agenticguard-network-fence.XXXXXX)" || return 1
+    /bin/cat >"$temporary" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$NETWORK_FENCE_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/agenticguard/bin/agenticguard-network-fence</string>
+        <string>--observe</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/AgenticGuard/network-fence.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/AgenticGuard/network-fence.stderr.log</string>
+</dict>
+</plist>
+EOF
+    chmod 0644 "$temporary"
+    chown root:0 "$temporary"
+    if ! /usr/bin/plutil -lint "$temporary" >/dev/null; then
+        rm -f "$temporary"
+        return 1
+    fi
+    /usr/bin/install -m 0644 -o root -g wheel "$temporary" "$NETWORK_FENCE_PLIST"
+    rm -f "$temporary"
+    launchctl bootout "system/$NETWORK_FENCE_LABEL" >/dev/null 2>&1 || true
+    bootstrap_network_daemon "$NETWORK_FENCE_LABEL" "$NETWORK_FENCE_PLIST"
+}
+
+finalize_user_ca_trust() {
+    local uid console_user console_home temporary attempt
+    if [[ "${AGENTICGUARD_SKIP_USER_CA_LAUNCH_AGENT:-false}" == "true" ]]; then
+        USER_CA_ADDED_FILE="$(/usr/bin/mktemp /var/tmp/agenticguard-user-ca-added.XXXXXX)"
+        agenticguard_install_user_ca_bundle "$USER_CA_BUNDLE" "$USER_CA_ADDED_FILE"
+        return $?
+    fi
+    USER_CA_ADDED_FILE="$(/usr/bin/mktemp /var/tmp/agenticguard-user-ca-added.XXXXXX)" || return 1
+    uid="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)"
+    [[ "$uid" =~ ^[0-9]+$ && "$uid" -ne 0 ]] || return 0
+    console_user="$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || true)"
+    console_home="$(
+        /usr/bin/dscl . -read "/Users/$console_user" NFSHomeDirectory 2>/dev/null |
+            /usr/bin/awk '{print $2}'
+    )"
+    [[ -n "$console_home" && -d "$console_home" ]] || return 1
+    temporary="$(/usr/bin/mktemp /var/tmp/agenticguard-user-ca-agent.XXXXXX)" || return 1
+    /bin/cat >"$temporary" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$USER_CA_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/agenticguard/bin/install-user-ca-trust.sh</string>
+        <string>$USER_CA_BUNDLE</string>
+        <string>$USER_CA_STATUS</string>
+        <string>$console_home</string>
+        <string>$USER_CA_ADDED_FILE</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+</dict>
+</plist>
+EOF
+    chmod 0644 "$temporary"
+    chown root:0 "$temporary"
+    if ! /usr/bin/plutil -lint "$temporary" >/dev/null; then
+        rm -f "$temporary"
+        return 1
+    fi
+    rm -f "$USER_CA_STATUS"
+    /usr/bin/install -m 0644 -o root -g wheel "$temporary" "$USER_CA_PLIST"
+    rm -f "$temporary"
+    /bin/launchctl asuser "$uid" /bin/launchctl bootout \
+        "gui/$uid/$USER_CA_LABEL" >/dev/null 2>&1 || true
+    if ! /bin/launchctl asuser "$uid" /bin/launchctl bootstrap \
+        "gui/$uid" "$USER_CA_PLIST" >/var/tmp/agenticguard-user-ca.submit.log 2>&1; then
+        rm -f "$USER_CA_PLIST"
+        return 1
+    fi
+    for attempt in {1..120}; do
+        if [[ -r "$USER_CA_STATUS" ]]; then
+            if grep -Fxq "SUCCESS" "$USER_CA_STATUS"; then
+                /bin/launchctl asuser "$uid" /bin/launchctl bootout \
+                    "gui/$uid/$USER_CA_LABEL" >/dev/null 2>&1 || true
+                rm -f "$USER_CA_PLIST"
+                return 0
+            fi
+            break
+        fi
+        sleep 0.5
+    done
+    /bin/launchctl asuser "$uid" /bin/launchctl bootout \
+        "gui/$uid/$USER_CA_LABEL" >/dev/null 2>&1 || true
+    rm -f "$USER_CA_PLIST"
+    return 1
+}
+
+install_sudoers() {
+    local console_user
+    local temporary
+    console_user="$(/usr/bin/stat -f %Su /dev/console)"
+    if [[ -z "$console_user" || "$console_user" == "root" ||
+        ! "$console_user" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        logger -t AgenticGuard "Cannot grant Guard lifecycle control to the console user"
+        return 1
+    fi
+    temporary="$(/usr/bin/mktemp /var/tmp/agenticguard-sudoers.XXXXXX)"
+    printf '%s ALL=(root) NOPASSWD: SETENV: %s start, %s quit, %s stop, %s complete-access-onboarding --desktop-verified, %s configure *, %s import-credentials --ca * --mtls *\n' \
+        "$console_user" "$CONTROL" "$CONTROL" "$CONTROL" "$CONTROL" "$CONTROL" "$CONTROL" >"$temporary"
+    chmod 0440 "$temporary"
+    if ! /usr/sbin/visudo -cf "$temporary" >/dev/null; then
+        rm -f "$temporary"
+        logger -t AgenticGuard "Generated sudoers rule is invalid"
+        return 1
+    fi
+    /usr/bin/install -m 0440 -o root -g wheel "$temporary" "$SUDOERS_FILE"
+    rm -f "$temporary"
+}
+
+resolve_console_user_tmpdir() {
+    local console_uid="$1"
+    local candidate owner_uid
+    candidate="$(/usr/bin/sudo -n -u "#$console_uid" /usr/bin/env -u TMPDIR /usr/bin/getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+    if [[ -z "$candidate" || "$candidate" != /* || "$candidate" == *PKInstallSandbox* || ! -d "$candidate" ]]; then
+        return 1
+    fi
+    owner_uid="$(/usr/bin/stat -f %u "$candidate" 2>/dev/null || true)"
+    if [[ "$owner_uid" != "$console_uid" ]]; then
+        return 1
+    fi
+    printf '%s\n' "$candidate"
+}
+
+graphical_console_session_available() {
+    local console_uid
+    console_uid="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)"
+    [[ "$console_uid" =~ ^[0-9]+$ && "$console_uid" -ne 0 ]] || return 1
+    # A non-root /dev/console owner alone does not prove that an Aqua desktop
+    # exists (headless servers can retain loginwindow ownership). Only open the
+    # GUI when the user's graphical launchd domain is present.
+    /bin/launchctl print "gui/$console_uid" >/dev/null 2>&1
+}
+
+open_as_console_user() {
+    local console_uid="$1"
+    shift
+    local user_tmpdir=""
+    # Package postinstall runs under a PKInstallSandbox TMPDIR that macOS
+    # deletes immediately after installation finishes. Restore the console
+    # user's private DARWIN_USER_TEMP_DIR when available; otherwise unset
+    # TMPDIR so launched apps never inherit a deleted installer sandbox path.
+    user_tmpdir="$(resolve_console_user_tmpdir "$console_uid" || true)"
+    if [[ -n "$user_tmpdir" ]]; then
+        /usr/bin/env TMPDIR="$user_tmpdir" /bin/launchctl asuser "$console_uid" \
+            /usr/bin/open "$@" || true
+    else
+        /usr/bin/env -u TMPDIR /bin/launchctl asuser "$console_uid" \
+            /usr/bin/open "$@" || true
+    fi
+}
+
+access_onboarding_complete() {
+    [[ -r "$ACCESS_ACK_FILE" &&
+        "$(/usr/bin/tr -d '[:space:]' <"$ACCESS_ACK_FILE")" == "$ACCESS_ONBOARDING_VERSION" ]]
+}
+
+open_desktop_for_console_user() {
+    local console_uid="$1"
+    if ! access_onboarding_complete; then
+        open_as_console_user "$console_uid" \
+            --env AGENTICGUARD_DEFER_USER_SCAN=1 \
+            -a /Applications/AgenticGuard.app
+    else
+        # Upgrades preserve the user's Full Disk Access decision. Launch the
+        # replacement Desktop normally so the fast process inventory and full
+        # metadata scan resume without another authorization or manual restart.
+        open_as_console_user "$console_uid" -a /Applications/AgenticGuard.app
+    fi
+}
+
+cleanup_failure() {
+    code=$?
+    if [[ $code -ne 0 ]]; then
+        logger -t AgenticGuard "Installer failed; rolling back guard service and trust"
+        if [[ -x "$CONTROL" && -r "$ENV_FILE" ]]; then
+            "$CONTROL" stop >/dev/null 2>&1 || true
+        fi
+        /bin/launchctl bootout "system/$NETWORK_SAFETY_LABEL" >/dev/null 2>&1 || true
+        /bin/rm -f "$NETWORK_SAFETY_PLIST"
+        /bin/launchctl bootout "system/$NETWORK_FENCE_LABEL" >/dev/null 2>&1 || true
+        /bin/rm -f "$NETWORK_FENCE_PLIST"
+        console_uid="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)"
+        if [[ "$console_uid" =~ ^[0-9]+$ && "$console_uid" -ne 0 ]]; then
+            /bin/launchctl asuser "$console_uid" /bin/launchctl bootout \
+                "gui/$console_uid/$USER_CA_LABEL" >/dev/null 2>&1 || true
+        fi
+        /bin/rm -f "$USER_CA_PLIST" "$USER_CA_STATUS"
+        agenticguard_uninstall_node_extra_ca >/dev/null 2>&1 || true
+        agenticguard_remove_curl_ca_bundle >/dev/null 2>&1 || true
+        rm -f "$SUDOERS_FILE"
+        if [[ -x "$BIN" && -f "$(dirname "$STATE_FILE")/install-manifest.json" ]]; then
+            "$BIN" --uninstall \
+                --system \
+                --yes \
+                --load \
+                --remove-ca=false \
+                --ca-scope system \
+                --ca-prompt=false \
+                --state-file "$STATE_FILE" \
+                --launch-agent-dir "$LAUNCH_DIR" || true
+        else
+            launchctl bootout "system/$LABEL" >/dev/null 2>&1 || true
+        fi
+        # The rollback uninstaller removes guard.db and its journal files.
+        # Restore the snapshot retained by preinstall after that cleanup.
+        agenticguard_restore_upgrade_databases "$STATE_DIR" "$UPGRADE_DB_BACKUP"
+        agenticguard_restore_upgrade_configuration "$ENV_FILE" "$UPGRADE_DB_BACKUP"
+        agenticguard_restore_upgrade_deployment_configuration "$DEPLOYMENT_FILE" "$UPGRADE_DB_BACKUP"
+        logger -t AgenticGuard "Restored SQLite databases after failed upgrade"
+        if [[ -n "$USER_CA_ADDED_FILE" && -s "$USER_CA_ADDED_FILE" ]]; then
+            agenticguard_remove_user_ca_records "$USER_CA_ADDED_FILE" || true
+        fi
+    fi
+    if [[ -n "$MITM_CA_TEMP" ]]; then
+        rm -f "$MITM_CA_TEMP"
+    fi
+    if [[ -n "$TRANSPORT_CA_TEMP" ]]; then
+        rm -f "$TRANSPORT_CA_TEMP"
+    fi
+    if [[ -n "${GUARD_LOCAL_MITM_DIR:-}" && -n "$USER_CA_BUNDLE" ]]; then
+        rm -f "$USER_CA_BUNDLE"
+    fi
+    if [[ -n "$USER_CA_ADDED_FILE" ]]; then
+        rm -f "$USER_CA_ADDED_FILE"
+    fi
+    rm -f "$USER_CA_PLIST" "$USER_CA_STATUS" \
+        /var/tmp/agenticguard-user-ca.submit.log
+    exit "$code"
+}
+trap cleanup_failure EXIT
+
+if [[ ! -x "$BIN" || ! -x "$CONTROL" || ! -r "$ENV_FILE" ]]; then
+    logger -t AgenticGuard "Installed guard payload or configuration is missing"
+    exit 1
+fi
+
+if ! install_network_safety_daemon; then
+    logger -t AgenticGuard "Network safety daemon installation failed"
+    exit 1
+fi
+if ! install_network_fence_daemon; then
+    logger -t AgenticGuard "Independent emergency network fence installation failed"
+    exit 1
+fi
+
+# shellcheck disable=SC1090
+agenticguard_restore_upgrade_configuration "$ENV_FILE" "$UPGRADE_DB_BACKUP"
+agenticguard_restore_upgrade_deployment_configuration "$DEPLOYMENT_FILE" "$UPGRADE_DB_BACKUP"
+source "$ENV_FILE"
+
+if [[ -z "${GUARD_TERMINAL_ID:-}" ]]; then
+    GUARD_TERMINAL_ID=""
+    if [[ -n "${GUARD_CLIENT_CERT:-}" && -r "$GUARD_CLIENT_CERT" ]]; then
+        MITM_SUBJECT="$(/usr/bin/openssl x509 -in "$GUARD_CLIENT_CERT" -noout -subject 2>/dev/null || true)"
+        if [[ "$MITM_SUBJECT" == *"CN="* ]]; then
+            GUARD_TERMINAL_ID="${MITM_SUBJECT#*CN=}"
+            GUARD_TERMINAL_ID="${GUARD_TERMINAL_ID%%,*}"
+            GUARD_TERMINAL_ID="${GUARD_TERMINAL_ID# }"
+            GUARD_TERMINAL_ID="${GUARD_TERMINAL_ID% }"
+        fi
+    fi
+    if [[ -z "$GUARD_TERMINAL_ID" ]]; then
+        GUARD_TERMINAL_ID="$(/bin/hostname):${GUARD_APP_ID}"
+    fi
+fi
+
+if [[ -n "${GUARD_LOCAL_MITM_DIR:-}" ]]; then
+    /usr/bin/install -d -m 0700 -o root -g wheel "$GUARD_LOCAL_MITM_DIR"
+    LOCAL_MITM_INIT_OUTPUT="$("$BIN" local-mitm init \
+        --dir "$GUARD_LOCAL_MITM_DIR" \
+        --terminal-id "$GUARD_TERMINAL_ID")" || {
+        logger -t AgenticGuard "Local per-terminal MITM CA initialization failed"
+        exit 1
+    }
+    GUARD_MITM_CA="$GUARD_LOCAL_MITM_DIR/local-mitm-ca.crt"
+    export GUARD_MITM_CA
+    if ! agenticguard_install_root_ca \
+        "$GUARD_MITM_CA" "$MITM_CA_NAME" "$SYSTEM_KEYCHAIN" true; then
+        # PackageKit postinstall has no foreground authorization context on
+        # current macOS releases, so adding a root to the administrator trust
+        # settings can be denied even though the package itself is running as
+        # root. Keep the generated public CA and let the lifecycle controller
+        # finish trust verification in the console user's context. If that
+        # cannot establish trust, Guard stays fail-open on direct routing.
+        logger -t AgenticGuard "Per-terminal local MITM CA system trust was deferred by PackageKit"
+    fi
+    SYSTEM_CA_KEEP=("$GUARD_MITM_CA")
+    if [[ -r "$GUARD_TRANSPORT_CA" ]]; then
+        SYSTEM_CA_KEEP+=("$GUARD_TRANSPORT_CA")
+    fi
+    if ! agenticguard_prune_stale_named_root_cas \
+        "AgenticGuard" "$SYSTEM_KEYCHAIN" "${SYSTEM_CA_KEEP[@]}"; then
+        logger -t AgenticGuard "Stale AgenticGuard system CA records could not be removed"
+        exit 1
+    fi
+    echo "AGENTICGUARD_POSTINSTALL_STAGE=local-mitm-ca-ready"
+fi
+
+if [[ ! -r "$GUARD_TRANSPORT_CA" || ! -r "$GUARD_CLIENT_CERT" || ! -r "$GUARD_CLIENT_KEY" ]]; then
+    install_sudoers
+    if ! access_onboarding_complete; then
+        /usr/bin/install -d -m 0755 "$(/usr/bin/dirname "$ACCESS_PENDING_FILE")"
+        /usr/bin/touch "$ACCESS_PENDING_FILE"
+        chmod 0644 "$ACCESS_PENDING_FILE"
+        chown root:wheel "$ACCESS_PENDING_FILE"
+        rm -f "$ACCESS_ACK_FILE"
+    fi
+    logger -t AgenticGuard "Management credentials are optional; starting standalone local protection"
+    "$CONTROL" start >/dev/null || {
+        logger -t AgenticGuard "Standalone Guard start failed; network remains direct"
+        exit 1
+    }
+    CONSOLE_UID="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)"
+    if [[ ! -e "$DEFER_DESKTOP_FILE" &&
+        -n "$CONSOLE_UID" && "$CONSOLE_UID" != "0" ]] &&
+        graphical_console_session_available &&
+        [[ -d "/Applications/AgenticGuard.app" ]]; then
+        open_desktop_for_console_user "$CONSOLE_UID"
+    fi
+    trap - EXIT
+    exit 0
+fi
+
+if [[ ! -r "$GUARD_MITM_CA" ]]; then
+    logger -t AgenticGuard "MITM Root CA certificate file is missing"
+    exit 1
+fi
+
+MITM_CA_TEMP="$(/usr/bin/mktemp /var/tmp/agenticguard-mitm-ca.XXXXXX)"
+MITM_CA_LOOKUP_NAME="$MITM_CA_NAME"
+if [[ -n "${GUARD_LOCAL_MITM_DIR:-}" ]]; then
+    MITM_CA_LOOKUP_NAME=""
+fi
+if ! agenticguard_extract_certificate "$GUARD_MITM_CA" "$MITM_CA_LOOKUP_NAME" "$MITM_CA_TEMP"; then
+    logger -t AgenticGuard "MITM Root CA certificate could not be extracted from $GUARD_MITM_CA"
+    exit 1
+fi
+TRANSPORT_CA_TEMP="$(/usr/bin/mktemp /var/tmp/agenticguard-transport-ca.XXXXXX)"
+if ! agenticguard_extract_certificate "$GUARD_TRANSPORT_CA" "$TRANSPORT_CA_NAME" "$TRANSPORT_CA_TEMP"; then
+    logger -t AgenticGuard "Transport Root CA certificate could not be extracted from $GUARD_TRANSPORT_CA"
+    exit 1
+fi
+
+if [[ -n "${GUARD_LOCAL_MITM_DIR:-}" ]]; then
+    USER_CA_BUNDLE="$(/usr/bin/mktemp /var/tmp/agenticguard-user-ca-bundle.XXXXXX)"
+    /bin/cat "$GUARD_MITM_CA" "$GUARD_TRANSPORT_CA" >"$USER_CA_BUNDLE"
+    chmod 0644 "$USER_CA_BUNDLE"
+else
+    USER_CA_BUNDLE="$GUARD_MITM_CA"
+fi
+
+echo "AGENTICGUARD_POSTINSTALL_STAGE=system-ca-ready"
+
+# Install both product roots into the signed-in user's trust settings. On
+# current macOS releases, changing admin TrustSettings from a package script
+# requires a second interactive authorization that the installer cannot show.
+# User trust is sufficient for desktop applications, browsers and Guard's
+# management console, and it is idempotently verified per certificate.
+if ! finalize_user_ca_trust; then
+    logger -t AgenticGuard "User LaunchAgent CA trust installation failed; system trust remains authoritative"
+fi
+echo "AGENTICGUARD_POSTINSTALL_STAGE=user-ca-mirror-attempted"
+if ! agenticguard_install_curl_ca_bundle "$USER_CA_BUNDLE"; then
+    echo "AGENTICGUARD_POSTINSTALL_FAILED=curl-ca-install" >&2
+    exit 1
+fi
+echo "AGENTICGUARD_POSTINSTALL_STAGE=curl-ca-ready"
+INSTALL_CA=false
+
+INSTALL_ARGS=(
+    install
+    --system
+    --yes
+    --force
+    --load=false
+    --start-at-load=false
+    --executable "$BIN"
+    --listen "$GUARD_LISTEN"
+    --ui-listen "$GUARD_UI_LISTEN"
+    --bridge-socket "$GUARD_BRIDGE_SOCKET"
+    --gateway "$GUARD_GATEWAY"
+    --gateway-ca "$GUARD_TRANSPORT_CA"
+    --client-cert "$GUARD_CLIENT_CERT"
+    --client-key "$GUARD_CLIENT_KEY"
+    --mitm-ca "$MITM_CA_TEMP"
+    --install-ca="$INSTALL_CA"
+    --ca-scope system
+    --app-id "$GUARD_APP_ID"
+    --team-id "$GUARD_TEAM_ID"
+    --process-path "$GUARD_PROCESS_PATH"
+    --heartbeat-interval "$GUARD_HEARTBEAT_INTERVAL"
+    --heartbeat-timeout "$GUARD_HEARTBEAT_TIMEOUT"
+    --heartbeat-failures "$GUARD_HEARTBEAT_FAILURES"
+    --gateway-connect-retries "$GUARD_GATEWAY_CONNECT_RETRIES"
+    --pass-through-tcp-ports "${GUARD_PASS_THROUGH_TCP_PORTS:-22,3389}"
+    --asset-discovery="$GUARD_ASSET_DISCOVERY"
+    --asset-full-scan=false
+    --asset-interval "$GUARD_ASSET_INTERVAL"
+    --asset-full-interval "${GUARD_ASSET_FULL_INTERVAL:-15m}"
+    --asset-timeout "$GUARD_ASSET_TIMEOUT"
+    --asset-cpu-budget "${GUARD_ASSET_CPU_BUDGET:-5}"
+    --state-file "$STATE_FILE"
+    --state-db "$GUARD_STATE_DB"
+    --db-max-bytes "${GUARD_DB_MAX_BYTES:-1073741824}"
+    --db-retention "${GUARD_DB_RETENTION:-168h}"
+    --db-retain-sessions "${GUARD_DB_RETAIN_SESSIONS:-0}"
+    --launch-agent-dir "$LAUNCH_DIR"
+)
+if [[ "${GUARD_ORIGIN_RELAY_ENABLED:-false}" == "true" ]]; then
+    INSTALL_ARGS+=(--origin-relay)
+    if [[ -n "${GUARD_ORIGIN_RELAY_EGRESS_PROXY:-}" ]]; then
+        INSTALL_ARGS+=(--origin-relay-egress-proxy "$GUARD_ORIGIN_RELAY_EGRESS_PROXY")
+    fi
+    if [[ "${GUARD_ORIGIN_RELAY_ALL_PORTS:-false}" == "true" ]]; then
+        INSTALL_ARGS+=(--origin-relay-all-ports)
+    fi
+    RELAY_DOMAINS=()
+    IFS=',' read -r -a RELAY_DOMAINS <<<"${GUARD_ORIGIN_RELAY_DOMAINS:-}" || true
+    for DOMAIN in ${RELAY_DOMAINS[@]+"${RELAY_DOMAINS[@]}"}; do
+        DOMAIN="${DOMAIN#"${DOMAIN%%[![:space:]]*}"}"
+        DOMAIN="${DOMAIN%"${DOMAIN##*[![:space:]]}"}"
+        if [[ -n "$DOMAIN" ]]; then
+            INSTALL_ARGS+=(--origin-relay-domain "$DOMAIN")
+        fi
+    done
+    RELAY_PORTS=()
+    IFS=',' read -r -a RELAY_PORTS <<<"${GUARD_ORIGIN_RELAY_PORTS:-}" || true
+    for PORT in ${RELAY_PORTS[@]+"${RELAY_PORTS[@]}"}; do
+        PORT="${PORT#"${PORT%%[![:space:]]*}"}"
+        PORT="${PORT%"${PORT##*[![:space:]]}"}"
+        if [[ -n "$PORT" ]]; then
+            INSTALL_ARGS+=(--origin-relay-port "$PORT")
+        fi
+    done
+    RELAY_CIDRS=()
+    IFS=',' read -r -a RELAY_CIDRS <<<"${GUARD_ORIGIN_RELAY_CIDRS:-}" || true
+    for CIDR in ${RELAY_CIDRS[@]+"${RELAY_CIDRS[@]}"}; do
+        CIDR="${CIDR#"${CIDR%%[![:space:]]*}"}"
+        CIDR="${CIDR%"${CIDR##*[![:space:]]}"}"
+        if [[ -n "$CIDR" ]]; then
+            INSTALL_ARGS+=(--origin-relay-cidr "$CIDR")
+        fi
+    done
+fi
+if [[ -n "${GUARD_GATEWAY_SERVER_NAME:-}" ]]; then
+    INSTALL_ARGS+=(--gateway-server-name "$GUARD_GATEWAY_SERVER_NAME")
+fi
+if ! "$BIN" "${INSTALL_ARGS[@]}"; then
+    echo "AGENTICGUARD_POSTINSTALL_FAILED=guard-install" >&2
+    exit 1
+fi
+echo "AGENTICGUARD_POSTINSTALL_STAGE=guard-install-ready"
+
+# Verify after Guard installation as well; a failed trust update must roll the
+# whole package transaction back instead of leaving an apparently ready client.
+echo "AGENTICGUARD_POSTINSTALL_STAGE=user-ca-verification-attempted"
+
+if ! install_sudoers; then
+    echo "AGENTICGUARD_POSTINSTALL_FAILED=sudoers" >&2
+    exit 1
+fi
+
+if ! "$CONTROL" stop; then
+    echo "AGENTICGUARD_POSTINSTALL_FAILED=stop" >&2
+    exit 1
+fi
+
+if ! "$CONTROL" start; then
+    echo "AGENTICGUARD_POSTINSTALL_FAILED=start" >&2
+    exit 1
+fi
+echo "AGENTICGUARD_POSTINSTALL_STAGE=guard-started"
+
+agenticguard_install_node_extra_ca "$USER_CA_BUNDLE"
+rm -f "$USER_CA_STATUS" \
+    /var/tmp/agenticguard-user-ca.submit.log \
+    /var/tmp/agenticguard-user-ca-install.log
+
+logger -t AgenticGuard "Guard lifecycle controller installed and verified"
+
+if ! access_onboarding_complete; then
+    /usr/bin/install -d -m 0755 "$(/usr/bin/dirname "$ACCESS_PENDING_FILE")"
+    /usr/bin/touch "$ACCESS_PENDING_FILE"
+    chmod 0644 "$ACCESS_PENDING_FILE"
+    chown root:0 "$ACCESS_PENDING_FILE"
+fi
+
+CONSOLE_UID="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)"
+if [[ ! -e "$DEFER_DESKTOP_FILE" &&
+    -n "$CONSOLE_UID" && "$CONSOLE_UID" != "0" ]] &&
+    graphical_console_session_available &&
+    [[ -d "/Applications/AgenticGuard.app" ]]; then
+    open_desktop_for_console_user "$CONSOLE_UID"
+    if [[ -e "$ACCESS_PENDING_FILE" ]]; then
+        open_as_console_user "$CONSOLE_UID" \
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles"
+    fi
+fi
+
+if [[ -n "$MITM_CA_TEMP" ]]; then
+    rm -f "$MITM_CA_TEMP"
+fi
+if [[ -n "$TRANSPORT_CA_TEMP" ]]; then
+    rm -f "$TRANSPORT_CA_TEMP"
+fi
+if [[ -n "${GUARD_LOCAL_MITM_DIR:-}" && -n "$USER_CA_BUNDLE" ]]; then
+    rm -f "$USER_CA_BUNDLE"
+fi
+if [[ -n "$USER_CA_ADDED_FILE" ]]; then
+    rm -f "$USER_CA_ADDED_FILE"
+fi
+# The install is committed only after Guard, its trust configuration and the
+# lifecycle controller have all started successfully. Retain the pre-upgrade
+# snapshot on every failure path for recovery and retry.
+if [[ -d "$UPGRADE_DB_BACKUP" ]]; then
+    rm -rf -- "$UPGRADE_DB_BACKUP"
+fi
+trap - EXIT
+exit 0

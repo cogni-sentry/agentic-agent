@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<style>
+:root{
+  color-scheme:light dark;
+  --text:#1d1d1f;
+  --muted:#55555b;
+  --panel:#f4f5f7;
+  --panel-line:#d9dadd;
+  --divider:#e5e6e8;
+  --selection:#1769d2
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --text:#f4f5f7;
+    --muted:#c4c6ca;
+    --panel:#242426;
+    --panel-line:#3b3b3f;
+    --divider:#343438;
+    --selection:#4b93ef
+  }
+}
+*{box-sizing:border-box}
+html{
+  color-scheme:light dark;
+  -webkit-text-size-adjust:100%;
+  text-rendering:optimizeLegibility
+}
+body{
+  margin:22px 26px;
+  color:var(--text);
+  background:transparent;
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+  font-size:15px;
+  font-weight:400;
+  line-height:1.65;
+  letter-spacing:0;
+  font-synthesis:none
+}
+::selection{background:var(--selection);color:#fff}
+h2{
+  margin:0 0 14px;
+  font-size:22px;
+  line-height:1.32;
+  font-weight:650;
+  letter-spacing:-.01em
+}
+p{margin:0 0 16px}
+.note{
+  margin:18px 0;
+  padding:4px 16px;
+  border:1px solid var(--panel-line);
+  border-radius:10px;
+  background:var(--panel);
+  color:var(--text)
+}
+.item{
+  display:grid;
+  grid-template-columns:112px minmax(0,1fr);
+  gap:12px;
+  padding:11px 0;
+  border-bottom:1px solid var(--divider)
+}
+.item:last-child{border-bottom:0}
+.item strong{font-weight:600;color:var(--text)}
+.item span{color:var(--muted)}
+.fine{color:var(--muted);font-size:13.5px;line-height:1.6}
+@media (max-width:620px){
+  body{margin:18px 20px}
+  .item{grid-template-columns:1fr;gap:2px}
+}
+</style>
+</head>
+<body>
+<h2>安装 AgenticGuard Guard + Desktop</h2>
+<p>安装器会完成 Guard 和 Desktop App 部署，并自动把 App 安装到“应用程序”。CA 与 mTLS 凭据随后由 Desktop 导入。</p>
+<div class="note">
+  <div class="item"><strong>保护范围</strong><span>macOS 在 PF 网络层接管业务 TCP，不要求应用读取代理设置。Guard 在本机识别 AI 与非 AI；管理平台身份是可选的，未接入平台时本地识别、会话和界面继续独立运行。</span></div>
+  <div class="item"><strong>隐私授权</strong><span>安装器不会读取你的桌面、文稿或下载目录。安装完成后由 AgenticGuard 单独引导一次“完全磁盘访问”授权；授权前标准扫描和网络保护已可运行，授权后才读取受保护目录。</span></div>
+  <div class="item"><strong>安装权限</strong><span>Guard 需要最高级别系统权限；凭据导入后由窄范围生命周期控制器加载 PF 规则并写入当前用户的根证书信任。</span></div>
+  <div class="item"><strong>后台运行</strong><span>关闭主窗口后 Desktop 留在菜单栏；选择“退出并停止保护”会完整退出 Guard 并清空 PF 规则。重启后若 Guard 未运行，网络安全守护会自动清空遗留规则。</span></div>
+  <div class="item"><strong>架构与依赖</strong><span>同时支持 Intel 和 Apple Silicon；只随包提供 Guard 和 Desktop，不需要第三方网络扩展或内核驱动，CA/mTLS 凭据由平台单独签发。</span></div>
+</div>
+<p class="fine">安装包含 Guard + Desktop 管理员授权、产品根 CA 信任授权，以及一次完全磁盘访问授权。完全磁盘访问只用于完整 Skill 与受保护目录资产清点；无 MDM 的本地安装无法静默代授权。</p>
+</body>
+</html>

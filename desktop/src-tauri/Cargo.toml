@@ -1,0 +1,21 @@
+[package]
+name = "agenticguard-desktop"
+version = "0.3.32"
+description = "Local AgenticGuard desktop management console"
+authors = ["AgenticGuard"]
+edition = "2021"
+
+[lib]
+name = "agenticguard_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"

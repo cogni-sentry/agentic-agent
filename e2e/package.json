@@ -1,0 +1,16 @@
+{
+  "name": "agenticguard-e2e",
+  "private": true,
+  "version": "0.3.32",
+  "type": "module",
+  "scripts": {
+    "readme:gif": "node desktop/readme-demo-gif.mjs",
+    "readme:screenshots": "node desktop/update-readme-screenshots.mjs",
+    "test:desktop": "playwright test --config desktop/playwright.config.ts"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.56.1",
+    "gifenc": "^1.0.3",
+    "pngjs": "^7.0.0"
+  }
+}

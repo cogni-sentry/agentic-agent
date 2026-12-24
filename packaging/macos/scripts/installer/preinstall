@@ -1,0 +1,150 @@
+#!/bin/bash
+set -euo pipefail
+
+LABEL="com.agenticguard.guard"
+TRANSPARENT_LABEL="com.agenticguard.transparent"
+NETWORK_SAFETY_LABEL="com.agenticguard.network-safety"
+NETWORK_FENCE_LABEL="com.agenticguard.network-fence"
+BIN="/usr/local/agenticguard/bin/guard"
+CONTROL="/usr/local/agenticguard/bin/agenticguard-control"
+ENV_FILE="/usr/local/agenticguard/config/install.env"
+DEPLOYMENT_FILE="/usr/local/agenticguard/config/deployment.env"
+STATE_FILE="/Library/Application Support/AgenticGuard/guard-state.json"
+STATE_DIR="$(dirname "$STATE_FILE")"
+STATE_DB="$STATE_DIR/guard.db"
+# Keep the upgrade snapshot outside STATE_DIR. A failed postinstall invokes the
+# new binary's uninstaller, which removes guard.db from STATE_DIR; the backup
+# must survive that cleanup so the EXIT trap can restore the pre-upgrade data.
+UPGRADE_DB_BACKUP="/Library/Application Support/AgenticGuard-upgrade-db-backup"
+NODE_CA_STATE_BACKUP="$STATE_DIR/.node-extra-ca.env.upgrade-backup"
+NODE_CA_BUNDLE_BACKUP="$STATE_DIR/.node-extra-ca.pem.upgrade-backup"
+CA_BUNDLE_BACKUP="$STATE_DIR/.ca.pem.upgrade-backup"
+MTLS_BUNDLE_BACKUP="$STATE_DIR/.mtls.pem.upgrade-backup"
+LAUNCH_DIR="/Library/LaunchDaemons"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=lib/user-product-state.sh
+source "$SCRIPT_DIR/user-product-state.sh"
+# shellcheck source=lib/upgrade-db-backup.sh
+source "$SCRIPT_DIR/upgrade-db-backup.sh"
+# shellcheck source=lib/terminate-product-processes.sh
+source "$SCRIPT_DIR/terminate-product-processes.sh"
+
+cleanup_legacy_product_tmp() {
+    local root
+    for root in /private/tmp /var/tmp /var/log; do
+        [[ -d "$root" ]] || continue
+        /usr/bin/find "$root" -maxdepth 1 -name 'agenticguard-*' \
+            -exec /bin/rm -rf -- {} + 2>/dev/null || true
+    done
+}
+
+logger -t AgenticGuard "Starting installer preflight"
+launchctl bootout "system/$NETWORK_SAFETY_LABEL" >/dev/null 2>&1 || true
+rm -f "$LAUNCH_DIR/$NETWORK_SAFETY_LABEL.plist"
+launchctl bootout "system/$NETWORK_FENCE_LABEL" >/dev/null 2>&1 || true
+rm -f "$LAUNCH_DIR/$NETWORK_FENCE_LABEL.plist"
+agenticguard_terminate_legacy_processes
+cleanup_legacy_product_tmp
+
+# Stop the user-facing App before replacing its bundle. This process is
+# unprivileged and is relaunched from /Applications by postinstall.
+CONSOLE_UID="$(stat -f %u /dev/console 2>/dev/null || true)"
+if [[ -n "$CONSOLE_UID" && "$CONSOLE_UID" != "0" ]]; then
+    launchctl asuser "$CONSOLE_UID" /usr/bin/pkill -x agenticguard-desktop >/dev/null 2>&1 || true
+fi
+
+# Stop writers before taking a recoverable database snapshot.
+PF_ANCHOR_FILE="/Library/Application Support/AgenticGuard/runtime/pf-anchor"
+PF_ANCHOR=""
+if [[ -r "$PF_ANCHOR_FILE" ]]; then
+    PF_ANCHOR="$(/usr/bin/tr -d '[:space:]' <"$PF_ANCHOR_FILE" 2>/dev/null || true)"
+    [[ "$PF_ANCHOR" =~ ^com\.apple/agenticguard-[0-9a-f]{16}$ ]] || PF_ANCHOR=""
+fi
+if [[ -x "$CONTROL" && -r "/usr/local/agenticguard/config/install.env" ]]; then
+    "$CONTROL" stop >/dev/null 2>&1 || true
+fi
+launchctl bootout "system/$LABEL" >/dev/null 2>&1 || true
+launchctl bootout "system/$TRANSPARENT_LABEL" >/dev/null 2>&1 || true
+if [[ -n "$PF_ANCHOR" ]]; then
+    /sbin/pfctl -a "$PF_ANCHOR" -F all >/dev/null 2>&1 || true
+    /sbin/pfctl -k 0.0.0.0/0 -k 127.0.0.2 >/dev/null 2>&1 || true
+    /sbin/pfctl -k 127.0.0.2 >/dev/null 2>&1 || true
+    /sbin/pfctl -k ::/0 -k ::1 >/dev/null 2>&1 || true
+    /sbin/ifconfig lo0 -alias 127.0.0.2 >/dev/null 2>&1 || true
+fi
+rm -f "/etc/sudoers.d/agenticguard"
+
+# The macOS pkg upgrade path runs the previous uninstaller first. Preserve the
+# Node/Electron trust state across that transaction so an existing enterprise
+# NODE_EXTRA_CA_CERTS bundle is still merged into the new managed bundle.
+if [[ -f "$STATE_DIR/node-extra-ca.env" ]]; then
+    cp -p "$STATE_DIR/node-extra-ca.env" "$NODE_CA_STATE_BACKUP"
+fi
+if [[ -f "/usr/local/agenticguard/config/certs/node-extra-ca.pem" ]]; then
+    cp -p "/usr/local/agenticguard/config/certs/node-extra-ca.pem" "$NODE_CA_BUNDLE_BACKUP"
+fi
+if [[ -f "/usr/local/agenticguard/config/certs/ca.pem" ]]; then
+    cp -p "/usr/local/agenticguard/config/certs/ca.pem" "$CA_BUNDLE_BACKUP"
+fi
+if [[ -f "/usr/local/agenticguard/config/certs/mtls.pem" ]]; then
+    cp -p "/usr/local/agenticguard/config/certs/mtls.pem" "$MTLS_BUNDLE_BACKUP"
+fi
+agenticguard_backup_upgrade_configuration "$ENV_FILE" "$UPGRADE_DB_BACKUP"
+agenticguard_backup_upgrade_deployment_configuration "$DEPLOYMENT_FILE" "$UPGRADE_DB_BACKUP"
+
+# The previous release uninstaller may not cover Desktop caches/preferences or
+# legacy local-CA LaunchAgents. Clean the same exact allowlist before upgrade,
+# but retain the user's existing Full Disk Access decision across upgrades.
+agenticguard_cleanup_user_product_state false
+
+if [[ -f "$STATE_DB" || -f "$STATE_DB.analytics" ]]; then
+    agenticguard_backup_upgrade_databases "$STATE_DIR" "$UPGRADE_DB_BACKUP"
+    logger -t AgenticGuard "Preserved guard SQLite databases for upgrade"
+fi
+
+if [[ -x "$BIN" ]]; then
+    if ! "$BIN" --uninstall \
+        --system \
+        --yes \
+        --load \
+        --remove-ca=false \
+        --ca-scope system \
+        --ca-prompt=false \
+        --state-file "$STATE_FILE" \
+        --launch-agent-dir "$LAUNCH_DIR"; then
+        logger -t AgenticGuard "Existing installation could not be removed before upgrade"
+        exit 1
+    fi
+fi
+
+# Clean up a stale service even if the previous binary is missing.
+launchctl bootout "system/$LABEL" >/dev/null 2>&1 || true
+launchctl bootout "system/$TRANSPARENT_LABEL" >/dev/null 2>&1 || true
+rm -f "$LAUNCH_DIR/$LABEL.plist" "$LAUNCH_DIR/$TRANSPARENT_LABEL.plist"
+
+agenticguard_restore_upgrade_databases "$STATE_DIR" "$UPGRADE_DB_BACKUP"
+logger -t AgenticGuard "Restored guard SQLite databases after upgrade preflight"
+
+if [[ -f "$NODE_CA_STATE_BACKUP" ]]; then
+    mkdir -p "$STATE_DIR"
+    cp -p "$NODE_CA_STATE_BACKUP" "$STATE_DIR/node-extra-ca.env"
+    rm -f "$NODE_CA_STATE_BACKUP"
+fi
+if [[ -f "$NODE_CA_BUNDLE_BACKUP" ]]; then
+    mkdir -p "/usr/local/agenticguard/config/certs"
+    cp -p "$NODE_CA_BUNDLE_BACKUP" "/usr/local/agenticguard/config/certs/node-extra-ca.pem"
+    rm -f "$NODE_CA_BUNDLE_BACKUP"
+fi
+if [[ -f "$CA_BUNDLE_BACKUP" || -f "$MTLS_BUNDLE_BACKUP" ]]; then
+    mkdir -p "/usr/local/agenticguard/config/certs"
+    if [[ -f "$CA_BUNDLE_BACKUP" ]]; then
+        cp -p "$CA_BUNDLE_BACKUP" "/usr/local/agenticguard/config/certs/ca.pem"
+        rm -f "$CA_BUNDLE_BACKUP"
+    fi
+    if [[ -f "$MTLS_BUNDLE_BACKUP" ]]; then
+        cp -p "$MTLS_BUNDLE_BACKUP" "/usr/local/agenticguard/config/certs/mtls.pem"
+        rm -f "$MTLS_BUNDLE_BACKUP"
+    fi
+fi
+
+exit 0

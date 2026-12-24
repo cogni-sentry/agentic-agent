@@ -1,0 +1,243 @@
+package aimatchbridge
+
+import (
+	"fmt"
+	"strings"
+
+	"agentic-agent/internal/aimatch"
+	"agentic-agent/internal/securityaudit"
+	"agentic-agent/internal/streamparse"
+)
+
+// FromStream maps the shared protocol adapter output to the deterministic
+// matcher. Stream fragments are merged into logical messages before matching;
+// malformed, incomplete and control events never become content units.
+func FromStream(
+	captureID string,
+	direction aimatch.Direction,
+	parsed streamparse.Result,
+	sourceComplete bool,
+	incompleteReason string,
+) aimatch.Result {
+	return fromStreamMessages(
+		captureID, direction, parsed.StreamType, parsed.Messages,
+		sourceComplete, incompleteReason,
+	)
+}
+
+// FromAuditPayload runs the terminal matcher on the exact request/response
+// representation that is submitted to the management platform. The platform
+// parses the reported payload with streamparse and evaluates only messages in
+// the report's direction; this helper follows the same path and therefore does
+// not depend on display previews, secret redaction or provider-specific
+// terminal projections.
+func FromAuditPayload(
+	captureID string,
+	direction aimatch.Direction,
+	protocolName string,
+	requestBody, responseBody []byte,
+	requestHeaders, responseHeaders map[string][]string,
+	statusCode int,
+	sourceComplete bool,
+	incompleteReason string,
+) aimatch.Result {
+	parsed := streamparse.Analyze(
+		requestBody, responseBody, requestHeaders, responseHeaders, statusCode,
+	)
+	if direction == aimatch.DirectionResponse {
+		switch parsed.StreamType {
+		case "SSE":
+			if !parsed.Complete {
+				sourceComplete = false
+				incompleteReason = "stream_completion_not_observed"
+			}
+		case "WebSocket":
+			sourceComplete = false
+			incompleteReason = "websocket_logical_response_incomplete"
+		}
+	}
+	if strings.TrimSpace(protocolName) == "" {
+		protocolName = parsed.StreamType
+	}
+	return fromStreamMessages(
+		captureID, direction, protocolName, parsed.Messages,
+		sourceComplete, incompleteReason,
+	)
+}
+
+func fromStreamMessages(
+	captureID string,
+	direction aimatch.Direction,
+	protocolName string,
+	messages []streamparse.Message,
+	sourceComplete bool,
+	incompleteReason string,
+) aimatch.Result {
+	capture := aimatch.Capture{
+		ID: captureID, Direction: direction, Protocol: protocolName,
+		Complete: sourceComplete, CaptureReason: incompleteReason,
+	}
+	for _, message := range canonicalStreamMessages(messages, string(direction)) {
+		capture.Units = append(capture.Units, aimatch.Unit{
+			ID:   fmt.Sprintf("%s:unit-%d", captureID, len(capture.Units)+1),
+			Kind: auditUnitKind(message.Event),
+			Role: strings.ToLower(strings.TrimSpace(message.Role)),
+			Text: message.Text, Complete: true,
+		})
+	}
+	if len(capture.Units) == 0 && sourceComplete {
+		capture.Complete = false
+		capture.CaptureReason = "no_complete_content_units"
+	}
+	return aimatch.Analyze(capture)
+}
+
+// auditUnitKind mirrors the platform's mapping from normalized stream events
+// to aimatch units. Do not broaden it independently: rule definitions in the
+// downloaded bundle are scoped by these unit kinds.
+func auditUnitKind(event string) aimatch.UnitKind {
+	event = strings.ToLower(strings.TrimSpace(event))
+	switch {
+	case event == "tool_result" || event == "function_result" ||
+		event == "tool_output" || event == "function_output":
+		return aimatch.UnitToolResult
+	case event == "tool_use" || event == "function_call" ||
+		event == "tool_call" || event == "tool_calls":
+		return aimatch.UnitToolArguments
+	case event == "reasoning" || strings.Contains(event, "reasoning"):
+		return aimatch.UnitReasoning
+	default:
+		return aimatch.UnitText
+	}
+}
+
+// canonicalStreamMessages mirrors the management platform's normalization
+// before AI regex evaluation. Keeping this logic identical prevents the
+// offline terminal from merging, deduplicating or discarding messages
+// differently from the platform that consumes the same reported payload.
+func canonicalStreamMessages(
+	messages []streamparse.Message,
+	direction string,
+) []streamparse.Message {
+	result := make([]streamparse.Message, 0, len(messages))
+	for _, message := range messages {
+		if message.Direction != direction ||
+			strings.TrimSpace(message.Role) == "" {
+			continue
+		}
+		pairEvent := normalizeStreamPairEvent(strings.ToLower(strings.TrimSpace(message.Event)))
+		if message.Text == "" && pairEvent != "call" &&
+			!(pairEvent == "result" && strings.TrimSpace(message.ToolUseID) != "") {
+			continue
+		}
+		if securityaudit.SanitizeNormalizedText(message.Text) == "" &&
+			pairEvent == "" {
+			continue
+		}
+		event := strings.ToLower(strings.TrimSpace(message.Event))
+		if incompleteStreamEvent(event) {
+			continue
+		}
+		candidate := message
+		if direction == string(aimatch.DirectionResponse) &&
+			strings.EqualFold(candidate.Role, "assistant") &&
+			textualStreamEvent(event) && len(result) > 0 {
+			previous := &result[len(result)-1]
+			if strings.EqualFold(previous.Role, "assistant") &&
+				previous.ToolName == "" && previous.ToolUseID == "" &&
+				textualStreamEvent(strings.ToLower(previous.Event)) {
+				previous.Text = mergeStreamContent(
+					previous.Text, candidate.Text,
+					sseSnapshotEvent(event),
+				)
+				previous.Event = "message"
+				continue
+			}
+		}
+		if direction == string(aimatch.DirectionResponse) &&
+			textualStreamEvent(event) {
+			candidate.Event = "message"
+		}
+		if len(result) > 0 {
+			previous := result[len(result)-1]
+			if previous.Role == candidate.Role &&
+				previous.Event == candidate.Event &&
+				previous.ToolName == candidate.ToolName &&
+				previous.ToolUseID == candidate.ToolUseID &&
+				previous.Text == candidate.Text {
+				continue
+			}
+		}
+		result = append(result, candidate)
+	}
+	return result
+}
+
+func normalizeStreamPairEvent(event string) string {
+	switch event {
+	case "tool_use", "tool_call", "tool_calls", "function_call":
+		return "call"
+	case "tool_result", "tool_use_result", "function_result", "tool_output",
+		"function_output", "tool_response", "function_response",
+		"function_call_output", "function_response_snake":
+		return "result"
+	default:
+		return ""
+	}
+}
+
+func textualStreamEvent(event string) bool {
+	switch event {
+	case "", "message", "text", "content", "content_block", "prompt", "query",
+		"question", "content_block_delta", "response.output_text.delta",
+		"response.output_text.done", "response.refusal.done",
+		"response.completed", "response.done":
+		return true
+	default:
+		return strings.Contains(event, "delta") || strings.HasSuffix(event, ".text")
+	}
+}
+
+func sseSnapshotEvent(event string) bool {
+	switch event {
+	case "response.completed", "response.done",
+		"response.output_text.done", "response.refusal.done":
+		return true
+	default:
+		return false
+	}
+}
+
+func mergeStreamContent(current, fragment string, snapshot bool) string {
+	if snapshot {
+		return fragment
+	}
+	if current == "" || fragment == "" {
+		return current + fragment
+	}
+	switch {
+	case strings.HasPrefix(fragment, current):
+		return fragment
+	case strings.HasPrefix(current, fragment):
+		return current
+	case strings.HasSuffix(current, fragment):
+		return current
+	case strings.HasSuffix(fragment, current):
+		return fragment
+	default:
+		return current + fragment
+	}
+}
+
+func incompleteStreamEvent(event string) bool {
+	switch event {
+	case "message_start", "message_stop", "response.in_progress", "response.created",
+		"response.output_item.added", "response.output_item.done", "heartbeat",
+		"title":
+		return true
+	default:
+		return strings.Contains(event, "in_progress") ||
+			strings.HasSuffix(event, "started") ||
+			strings.HasSuffix(event, "added")
+	}
+}

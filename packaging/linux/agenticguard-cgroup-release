@@ -1,0 +1,32 @@
+#!/bin/sh
+set -u
+
+RELEASE_CGROUP="/sys/fs/cgroup/agenticguard-unmanaged.slice"
+
+mkdir -p "$RELEASE_CGROUP" 2>/dev/null || exit 0
+
+collector_procs="/sys/fs/cgroup/agenticguard-runtime.slice/adr/cgroup.procs"
+if [ -r "$collector_procs" ]; then
+    collector_pids="$(cat "$collector_procs" 2>/dev/null || true)"
+    for pid in $collector_pids; do
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+    sleep 1
+    for pid in $collector_pids; do
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        kill -KILL "$pid" 2>/dev/null || true
+    done
+fi
+
+for source in \
+    /sys/fs/cgroup/agenticguard.slice/processes \
+    /sys/fs/cgroup/agenticguard.slice/adr
+do
+    procs="$source/cgroup.procs"
+    [ -r "$procs" ] || continue
+    while IFS= read -r pid; do
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        printf '%s\n' "$pid" >"$RELEASE_CGROUP/cgroup.procs" 2>/dev/null || true
+    done <"$procs"
+done

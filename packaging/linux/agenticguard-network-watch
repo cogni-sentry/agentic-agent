@@ -1,0 +1,130 @@
+#!/bin/sh
+set -u
+
+HEALTH_URL="${AGENTICGUARD_WATCH_HEALTH_URL:-http://127.0.0.1:18080/healthz}"
+CURL="${AGENTICGUARD_WATCH_CURL:-curl}"
+KILL="${AGENTICGUARD_WATCH_KILL:-kill}"
+SYSTEMCTL="${AGENTICGUARD_WATCH_SYSTEMCTL:-systemctl}"
+NFT="${AGENTICGUARD_WATCH_NFT:-nft}"
+SERVICE="${AGENTICGUARD_WATCH_SERVICE:-agenticguard-guard.service}"
+PID_FILE="${AGENTICGUARD_WATCH_PID_FILE:-}"
+FAILURES="${AGENTICGUARD_WATCH_FAILURES:-5}"
+INTERVAL="${AGENTICGUARD_WATCH_INTERVAL:-2}"
+GRACE_SECONDS="${AGENTICGUARD_WATCH_GRACE_SECONDS:-3}"
+STARTUP_GRACE_SECONDS="${AGENTICGUARD_WATCH_STARTUP_GRACE_SECONDS:-180}"
+CPU_ACTIVE_GRACE_SECONDS="${AGENTICGUARD_WATCH_CPU_ACTIVE_GRACE_SECONDS:-300}"
+HEALTH_CONNECT_TIMEOUT="${AGENTICGUARD_WATCH_CONNECT_TIMEOUT:-2}"
+HEALTH_TIMEOUT="${AGENTICGUARD_WATCH_HEALTH_TIMEOUT:-5}"
+
+healthy() {
+    "$CURL" --noproxy '*' --silent --fail \
+        --connect-timeout "$HEALTH_CONNECT_TIMEOUT" --max-time "$HEALTH_TIMEOUT" \
+        "$HEALTH_URL" >/dev/null 2>&1
+}
+
+service_pid() {
+    if [ -n "$PID_FILE" ]; then
+        [ -r "$PID_FILE" ] || return 0
+        value="$(tr -d '[:space:]' <"$PID_FILE")"
+        case "$value" in ''|*[!0-9]*) return 0 ;; esac
+        printf '%s\n' "$value"
+        return 0
+    fi
+    "$SYSTEMCTL" show "$SERVICE" -p MainPID --value 2>/dev/null || true
+}
+
+cleanup_native_rules() {
+    "$NFT" delete table inet agenticguard_guard >/dev/null 2>&1 || true
+}
+
+terminate_exact_guard_pid() {
+    pid="$1"
+    case "$pid" in ''|*[!0-9]*) return 0 ;; esac
+    # A stopped process cannot handle SIGTERM until it receives SIGCONT. Sending
+    # both resumes only the exact old PID and lets Guard close eBPF/cgroup links
+    # cleanly instead of asking systemd to restart an unresponsive generation.
+    "$KILL" -CONT "$pid" 2>/dev/null || true
+    "$KILL" -TERM "$pid" 2>/dev/null || true
+    waited=0
+    while "$KILL" -0 "$pid" 2>/dev/null && [ "$waited" -lt "$GRACE_SECONDS" ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if "$KILL" -0 "$pid" 2>/dev/null; then
+        "$KILL" -KILL "$pid" 2>/dev/null || true
+    fi
+}
+
+process_cpu_ticks() {
+    pid="$1"
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -r "/proc/$pid/stat" ] || return 1
+    sed 's/^.*) //' "/proc/$pid/stat" |
+        awk '{print $12 + $13}' 2>/dev/null
+}
+
+process_state() {
+    pid="$1"
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -r "/proc/$pid/stat" ] || return 1
+    sed 's/^.*) //' "/proc/$pid/stat" |
+        awk '{print $1}' 2>/dev/null
+}
+
+failures=0
+current_pid=""
+startup_grace_until=0
+cpu_active_since=0
+last_cpu_ticks=""
+while :; do
+    pid="$(service_pid)"
+    case "$pid" in
+        ''|*[!0-9]*) pid="" ;;
+    esac
+    if [ -n "$pid" ] && [ "$pid" != "$current_pid" ]; then
+        current_pid="$pid"
+        now="$(date +%s)"
+        startup_grace_until=$((now + STARTUP_GRACE_SECONDS))
+        cpu_active_since=0
+        last_cpu_ticks="$(process_cpu_ticks "$pid" 2>/dev/null || true)"
+        failures=0
+    elif [ -z "$pid" ] && [ -n "$current_pid" ]; then
+        current_pid=""
+        startup_grace_until=0
+        cpu_active_since=0
+        last_cpu_ticks=""
+        failures=0
+    fi
+    if healthy; then
+        failures=0
+        cpu_active_since=0
+        last_cpu_ticks="$(process_cpu_ticks "$pid" 2>/dev/null || true)"
+    elif [ "$(date +%s)" -lt "$startup_grace_until" ]; then
+        :
+    else
+        now="$(date +%s)"
+        cpu_ticks="$(process_cpu_ticks "$pid" 2>/dev/null || true)"
+        state="$(process_state "$pid" 2>/dev/null || true)"
+        if { [ -n "$cpu_ticks" ] && [ -n "$last_cpu_ticks" ] &&
+            [ "$cpu_ticks" -gt "$last_cpu_ticks" ]; } ||
+            [ "$state" = "R" ] || [ "$state" = "D" ]; then
+            [ "$cpu_active_since" -gt 0 ] || cpu_active_since="$now"
+            [ -n "$cpu_ticks" ] && last_cpu_ticks="$cpu_ticks"
+            if [ $((now - cpu_active_since)) -lt "$CPU_ACTIVE_GRACE_SECONDS" ]; then
+                failures=0
+                sleep "$INTERVAL"
+                continue
+            fi
+        fi
+        failures=$((failures + 1))
+        if [ "$failures" -ge "$FAILURES" ]; then
+            printf '%s agenticguard-network-watch: Guard health failed %s times; circuit-breaking pid=%s\n' \
+                "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$failures" "${pid:-none}"
+            cleanup_native_rules
+            terminate_exact_guard_pid "$pid"
+            cleanup_native_rules
+            failures=0
+        fi
+    fi
+    sleep "$INTERVAL"
+done

@@ -1,0 +1,1947 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+BIN="${AGENTICGUARD_BIN:-/usr/local/agenticguard/bin/guard}"
+ENV_FILE="${AGENTICGUARD_ENV_FILE:-/usr/local/agenticguard/config/install.env}"
+RUNTIME_DIR="${AGENTICGUARD_RUNTIME_DIR:-/Library/Application Support/AgenticGuard/runtime}"
+GUARD_PID_FILE="$RUNTIME_DIR/guard.pid"
+GUARD_TMP_DIR="${AGENTICGUARD_GUARD_TMP_DIR:-/Library/Application Support/AgenticGuard/tmp}"
+LEGACY_TRANSPARENT_PID_FILE="$RUNTIME_DIR/transparent.pid"
+DESKTOP_WATCHDOG_PID_FILE="$RUNTIME_DIR/desktop-watchdog.pid"
+DESIRED_RUNNING_FILE="$RUNTIME_DIR/desired-running"
+NETWORK_RECOVERY_FAILURE_FILE="$RUNTIME_DIR/network-recovery-failures"
+GUARD_HEALTH_FAILURE_FILE="$RUNTIME_DIR/guard-health-failures"
+GUARD_HEALTH_FAILURE_THRESHOLD="${AGENTICGUARD_GUARD_HEALTH_FAILURE_THRESHOLD:-3}"
+NETWORK_PATH_PROBE_FILE="$RUNTIME_DIR/network-path-probe-success"
+NETWORK_PATH_PROBE_INTERVAL_SECONDS="${AGENTICGUARD_NETWORK_PATH_PROBE_INTERVAL_SECONDS:-15}"
+GUARD_RESTART_STABILITY_SECONDS="${AGENTICGUARD_RESTART_STABILITY_SECONDS:-60}"
+NETWORK_RECOVERY_FAILURE_THRESHOLD="${AGENTICGUARD_NETWORK_RECOVERY_FAILURE_THRESHOLD:-3}"
+PF_ANCHOR_MISSING_FILE="$RUNTIME_DIR/pf-anchor-missing"
+PF_REPAIR_THRESHOLD="${AGENTICGUARD_PF_REPAIR_THRESHOLD:-3}"
+NETWORK_PROMOTION_BACKOFF_FILE="$RUNTIME_DIR/network-promotion-backoff"
+NETWORK_PROMOTION_BLOCKED_FILE="$RUNTIME_DIR/network-promotion-blocked"
+NETWORK_PROMOTION_FAILURE_FILE="$RUNTIME_DIR/network-promotion-failures"
+NETWORK_PROMOTION_BACKOFF_SECONDS="${AGENTICGUARD_PROMOTION_BACKOFF_SECONDS:-60}"
+NETWORK_PROMOTION_MAX_BACKOFF_SECONDS="${AGENTICGUARD_PROMOTION_MAX_BACKOFF_SECONDS:-1800}"
+LAST_GUARD_START_FILE="$RUNTIME_DIR/last-guard-start"
+CONTROL_LOCK_DIR="$RUNTIME_DIR/control.lock"
+GUARD_STARTUP_MARKER="$RUNTIME_DIR/guard-startup"
+STARTUP_MARKER_OWNED=false
+UPSTREAM_ROLLBACK_FILE="$RUNTIME_DIR/install.env.rollback"
+PF_ANCHOR_FILE="${AGENTICGUARD_PF_ANCHOR_FILE:-$RUNTIME_DIR/pf-anchor}"
+SYSTEM_PROXY_STATE_FILE="${AGENTICGUARD_SYSTEM_PROXY_STATE_FILE:-$RUNTIME_DIR/managed-system-proxy.tsv}"
+NETWORK_SAFETY_LABEL="com.agenticguard.network-safety"
+NETWORK_SAFETY_PLIST="${AGENTICGUARD_NETWORK_SAFETY_PLIST:-/Library/LaunchDaemons/$NETWORK_SAFETY_LABEL.plist}"
+NETWORK_FENCE_LABEL="com.agenticguard.network-fence"
+NETWORK_FENCE_PLIST="${AGENTICGUARD_NETWORK_FENCE_PLIST:-/Library/LaunchDaemons/$NETWORK_FENCE_LABEL.plist}"
+LOG_DIR="${AGENTICGUARD_LOG_DIR:-/Library/Logs/AgenticGuard}"
+GUARD_ERR_LOG="$LOG_DIR/guard.stderr.log"
+HEALTH_URL="${AGENTICGUARD_HEALTH_URL:-http://127.0.0.1:18080/healthz}"
+READY_URL="${AGENTICGUARD_READY_URL:-http://127.0.0.1:18080/readyz}"
+ACCESS_PENDING_FILE="${AGENTICGUARD_ACCESS_PENDING_FILE:-/Library/Application Support/AgenticGuard/tcc-onboarding-pending}"
+ACCESS_ACK_FILE="${AGENTICGUARD_ACCESS_ACK_FILE:-/Library/Application Support/AgenticGuard/tcc-onboarding-complete}"
+ACCESS_PROBE_HOME="${AGENTICGUARD_ACCESS_PROBE_HOME:-}"
+ACCESS_FDA_PROBE_FILE="${AGENTICGUARD_ACCESS_FDA_PROBE_FILE:-/Library/Application Support/com.apple.TCC/TCC.db}"
+ACCESS_ONBOARDING_VERSION="macos-full-disk-access-v3"
+
+# These command overrides are for isolated packaging tests. The sudoers rule
+# invokes this script without preserving the caller's environment.
+CURL="${AGENTICGUARD_CURL:-/usr/bin/curl}"
+PS="${AGENTICGUARD_PS:-/bin/ps}"
+KILL="${AGENTICGUARD_KILL:-/bin/kill}"
+PGREP="${AGENTICGUARD_PGREP:-/usr/bin/pgrep}"
+NETWORKSETUP="${AGENTICGUARD_NETWORKSETUP:-/usr/sbin/networksetup}"
+SCUTIL="${AGENTICGUARD_SCUTIL:-/usr/sbin/scutil}"
+AWK="${AGENTICGUARD_AWK:-/usr/bin/awk}"
+OPENSSL="${AGENTICGUARD_OPENSSL:-/usr/bin/openssl}"
+PFCTL="${AGENTICGUARD_PFCTL:-/sbin/pfctl}"
+IFCONFIG="${AGENTICGUARD_IFCONFIG:-/sbin/ifconfig}"
+LSOF="${AGENTICGUARD_LSOF:-/usr/sbin/lsof}"
+NC="${AGENTICGUARD_NC:-/usr/bin/nc}"
+LAUNCHCTL="${AGENTICGUARD_LAUNCHCTL:-/bin/launchctl}"
+TEST_ALLOW_NONROOT="${AGENTICGUARD_CONTROL_ALLOW_NONROOT:-false}"
+IMPORT_CREDENTIALS="/usr/local/agenticguard/bin/import-credentials.sh"
+
+degrade_network_on_controller_error() {
+    local status="$?"
+    printf 'AgenticGuard controller error (exit %d); clearing managed PF rules to preserve connectivity\n' \
+        "$status" >&2
+    restore_system_proxies || true
+    [[ -x "$PFCTL" ]] && agenticguard_clear_pf_rules >/dev/null 2>&1 || true
+    exit "$status"
+}
+trap degrade_network_on_controller_error ERR
+
+usage() {
+    echo "usage: agenticguard-control start|quit|status|recover-network|clear-network|import-credentials|complete-access-onboarding|configure --gateway HOST:PORT [--server-name NAME]" >&2
+    exit 64
+}
+
+guard_healthy() {
+    # A live Guard can briefly exceed one second while Go finishes a GC or a
+    # bounded regex scan. Treating that as dead tears down PF and interrupts
+    # all terminal traffic. Retry within the same recovery pass so one slow
+    # response cannot tear down a healthy data plane under VPN/proxy load.
+    local attempt
+    for attempt in 1 2 3; do
+        if "$CURL" --noproxy '*' --silent --fail --max-time 1 \
+            "$HEALTH_URL" >/dev/null 2>&1; then
+            return 0
+        fi
+        ((attempt < 3)) && /bin/sleep 0.1
+    done
+    return 1
+}
+
+guard_ready() {
+    "$CURL" --noproxy '*' --silent --fail --max-time 1 "$READY_URL" >/dev/null 2>&1
+}
+
+guard_data_path_probe_urls() {
+    local configured="${GUARD_DATA_PATH_PROBE_URL:-}"
+    if [[ -z "$configured" || "$configured" == "https://www.apple.com" ]]; then
+        # Apple intentionally throttles repeated automated requests. Use a
+        # second independent public HTTPS target so target-side throttling
+        # cannot masquerade as a broken Guard data path.
+        printf '%s\n' "https://www.baidu.com" "https://www.apple.com"
+        return 0
+    fi
+    printf '%s\n' "$configured"
+}
+
+upgrade_restart_pending() {
+    local state_file="${GUARD_UPGRADE_STATE_FILE:-${GUARD_STATE_FILE}.upgrade.json}"
+    [[ -r "$state_file" ]] || return 1
+    /usr/bin/grep -Eq \
+        '"status"[[:space:]]*:[[:space:]]*"(applying|restarting|rollback_running)"' \
+        "$state_file" 2>/dev/null
+}
+
+guard_proxy_path_probe() {
+    local max_time="${1:-10}"
+    local probe_url
+    while IFS= read -r probe_url; do
+        if "$CURL" --noproxy '' --proxy "http://$GUARD_LISTEN" \
+            --silent --fail \
+            --connect-timeout 4 --max-time "$max_time" "$probe_url" >/dev/null 2>&1; then
+            return 0
+        fi
+    done < <(guard_data_path_probe_urls)
+    return 1
+}
+
+guard_direct_baseline_probe() {
+    local connect_timeout="${1:-3}"
+    local max_time="${2:-5}"
+    local probe_url
+    # Use Guard's reserved direct source-port range so this baseline bypasses
+    # transparent capture without reopening a blanket UID 0 exemption.
+    while IFS= read -r probe_url; do
+        if AGENTICGUARD_DIRECT_BASELINE_PROBE=1 "$CURL" --noproxy '*' --silent --fail \
+            --local-port "${GUARD_DIRECT_SOURCE_PORT_MIN:-35048}-${GUARD_DIRECT_SOURCE_PORT_MAX:-37095}" \
+            --connect-timeout "$connect_timeout" --max-time "$max_time" \
+            "$probe_url" >/dev/null 2>&1; then
+            return 0
+        fi
+    done < <(guard_data_path_probe_urls)
+    return 1
+}
+
+guard_transparent_path_probe() {
+    local connect_timeout="${1:-4}"
+    local max_time="${2:-12}"
+    local console_user=""
+    local -a probe=()
+    # Exercise the transparent path as the signed-in console user so the
+    # controller matches an ordinary business application rather than Guard's
+    # own infrastructure sockets.
+    if [[ "$(/usr/bin/id -u)" -eq 0 ]]; then
+        console_user="$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || true)"
+        if [[ "$console_user" =~ ^[A-Za-z0-9._-]+$ && "$console_user" != "root" ]]; then
+            probe=(/usr/bin/sudo -H -u "$console_user" --)
+        fi
+    fi
+    local probe_url
+    while IFS= read -r probe_url; do
+        if ${probe[@]+"${probe[@]}"} "$CURL" --noproxy '*' --silent --fail \
+            --connect-timeout "$connect_timeout" --max-time "$max_time" \
+            "$probe_url" >/dev/null 2>&1; then
+            return 0
+        fi
+    done < <(guard_data_path_probe_urls)
+    return 1
+}
+
+guard_transparent_path_usable() {
+    if guard_transparent_path_probe 3 6; then
+        return 0
+    fi
+    if ! guard_direct_baseline_probe 3 6; then
+        echo "External probe target is unreachable without interception; keeping PF unchanged" >&2
+        return 0
+    fi
+    return 1
+}
+
+guard_system_proxy_endpoint() {
+    "$SCUTIL" --proxy 2>/dev/null | "$AWK" '
+        /HTTPEnable :/ { http_enabled = ($3 == "1") }
+        /HTTPProxy :/ { http_host = $3 }
+        /HTTPPort :/ { http_port = $3 }
+        /HTTPSEnable :/ { https_enabled = ($3 == "1") }
+        /HTTPSProxy :/ { https_host = $3 }
+        /HTTPSPort :/ { https_port = $3 }
+        END {
+            if (http_enabled && http_host != "" && http_port != "") {
+                print "http://" http_host ":" http_port
+            } else if (https_enabled && https_host != "" && https_port != "") {
+                print "http://" https_host ":" https_port
+            }
+        }
+    '
+}
+
+guard_system_proxy_path_probe() {
+    local connect_timeout="${1:-4}"
+    local max_time="${2:-10}"
+    local proxy
+    proxy="$(guard_system_proxy_endpoint)"
+    # No system proxy means the transparent direct probe already covers the
+    # user data path.
+    [[ -n "$proxy" ]] || return 0
+    [[ "$proxy" != "http://127.0.0.1:${GUARD_UI_LISTEN##*:}" ]] || return 1
+    # This canary must use normal certificate validation. -k or an explicit
+    # --cacert would hide a local MITM root that ordinary applications reject.
+    # The guarded system proxy may have a cold VPN/upstream path. Fetching the
+    # entire page can exceed the canary deadline even when headers and TLS are
+    # healthy, producing a false recovery failure and PF restart loop.
+    local probe_url
+    while IFS= read -r probe_url; do
+        if "$CURL" --head --noproxy '' --proxy "$proxy" --silent --fail \
+            --connect-timeout "$connect_timeout" --max-time "$max_time" \
+            "$probe_url" >/dev/null 2>&1; then
+            return 0
+        fi
+    done < <(guard_data_path_probe_urls)
+    return 1
+}
+
+guard_system_proxy_path_usable() {
+    if guard_system_proxy_path_probe 3 6; then
+        return 0
+    fi
+    if ! guard_direct_baseline_probe 3 6; then
+        echo "External probe target is unreachable without interception; keeping PF unchanged" >&2
+        return 0
+    fi
+    return 1
+}
+
+# A single failed external request is not enough evidence that transparent
+# routing is broken. Require three bounded attempts before recovery removes PF;
+# this prevents an internet request's transient TLS or DNS failure from tearing
+# down a healthy data path and putting the terminal into a promotion loop.
+guard_recovery_transparent_path_probe() {
+    local attempt
+    for attempt in 1 2 3; do
+        if guard_transparent_path_probe 3 6; then
+            return 0
+        fi
+        ((attempt < 3)) && sleep 0.5
+    done
+    # Guard must fail consistently while the direct baseline must succeed
+    # consistently. A single successful baseline during an unstable external
+    # network is not proof that Guard's data path is broken.
+    for attempt in 1 2 3; do
+        if ! guard_direct_baseline_probe 3 6; then
+            echo "External probe target is unreachable directly; keeping PF unchanged" >&2
+            return 0
+        fi
+        ((attempt < 3)) && sleep 0.5
+    done
+    return 1
+}
+
+guard_recovery_system_proxy_path_probe() {
+    local proxy
+    proxy="$(guard_system_proxy_endpoint)"
+    [[ -n "$proxy" ]] || return 0
+    # Only a loop back into Guard itself is proof that Guard's interception
+    # state is unsafe. Reachability through an independently managed local or
+    # upstream proxy belongs to that proxy, not to Guard's PF data path.
+    case "$proxy" in
+        "http://127.0.0.1:${GUARD_LISTEN##*:}"|\
+        "http://127.0.0.1:${GUARD_UI_LISTEN##*:}"|\
+        "http://127.0.0.1:18082")
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+network_safety_daemon_healthy() {
+    "$LAUNCHCTL" print "system/$NETWORK_SAFETY_LABEL" >/dev/null 2>&1
+}
+
+ensure_network_safety_daemon() {
+    network_safety_daemon_healthy && return 0
+    [[ -f "$NETWORK_SAFETY_PLIST" ]] || return 1
+    "$LAUNCHCTL" bootstrap system "$NETWORK_SAFETY_PLIST" >/dev/null 2>&1 || true
+    "$LAUNCHCTL" kickstart -k "system/$NETWORK_SAFETY_LABEL" >/dev/null 2>&1 || true
+    network_safety_daemon_healthy
+}
+
+network_fence_daemon_healthy() {
+    "$LAUNCHCTL" print "system/$NETWORK_FENCE_LABEL" >/dev/null 2>&1
+}
+
+ensure_network_fence_daemon() {
+    network_fence_daemon_healthy && return 0
+    [[ -f "$NETWORK_FENCE_PLIST" ]] || return 1
+    "$LAUNCHCTL" bootstrap system "$NETWORK_FENCE_PLIST" >/dev/null 2>&1 || true
+    "$LAUNCHCTL" kickstart -k "system/$NETWORK_FENCE_LABEL" >/dev/null 2>&1 || true
+    network_fence_daemon_healthy
+}
+
+guard_network_intercept_configured() {
+    local snapshot
+    snapshot="$("$CURL" --noproxy '*' --silent --fail --max-time 2 \
+        http://127.0.0.1:18081/api/snapshot 2>/dev/null || true)"
+    [[ "$snapshot" =~ \"network_intercept\":\{[^}]*\"configured\":true ]]
+}
+
+agenticguard_clear_pf_rules() {
+    [[ -x "$PFCTL" ]] || return 0
+    local anchor
+    anchor="$(agenticguard_managed_anchor 2>/dev/null || true)"
+    # A missing or malformed lease means this controller cannot prove which
+    # terminal owns the rules. Never fall back to a fixed anchor or clean a
+    # reusable address without that ownership proof.
+    [[ -n "$anchor" ]] || return 0
+    "$PFCTL" -a "$anchor" -F all >/dev/null 2>&1 || true
+    "$PFCTL" -k 0.0.0.0/0 -k 127.0.0.2 >/dev/null 2>&1 || true
+    "$PFCTL" -k 127.0.0.2 >/dev/null 2>&1 || true
+    "$PFCTL" -k ::/0 -k ::1 >/dev/null 2>&1 || true
+}
+
+agenticguard_managed_anchor() {
+    [[ -r "$PF_ANCHOR_FILE" ]] || return 1
+    local anchor
+    anchor="$(tr -d '[:space:]' <"$PF_ANCHOR_FILE" 2>/dev/null || true)"
+    [[ "$anchor" =~ ^com\.apple/agenticguard-[0-9a-f]{16}$ ]] || return 1
+    printf '%s\n' "$anchor"
+}
+
+agenticguard_pf_anchor_active() {
+    [[ -x "$PFCTL" ]] || return 1
+    local anchor output table
+    anchor="$(agenticguard_managed_anchor 2>/dev/null || true)"
+    [[ -n "$anchor" ]] || return 1
+    for table in -sr -sn; do
+        output="$("$PFCTL" -a "$anchor" "$table" 2>/dev/null || true)"
+        output="$(printf '%s\n' "$output" | "$AWK" '
+            /^No ALTQ support in kernel$/ { next }
+            /^ALTQ related functions disabled$/ { next }
+            length($0) { print; exit }
+        ')"
+        [[ -n "$output" ]] || return 1
+    done
+}
+
+agenticguard_remove_loopback_alias() {
+    if [[ -x "$IFCONFIG" ]]; then
+        "$IFCONFIG" lo0 -alias 127.0.0.2 >/dev/null 2>&1 || true
+    fi
+}
+
+record_network_recovery_failure() {
+    local failures=0
+    if [[ -r "$NETWORK_RECOVERY_FAILURE_FILE" ]]; then
+        local recorded
+        recorded="$(/usr/bin/tr -d '[:space:]' <"$NETWORK_RECOVERY_FAILURE_FILE" 2>/dev/null || true)"
+        if [[ "$recorded" =~ ^[0-9]+$ ]]; then
+            failures="$recorded"
+        fi
+    fi
+    failures=$((failures + 1))
+    printf '%s\n' "$failures" >"$NETWORK_RECOVERY_FAILURE_FILE"
+}
+
+clear_network_recovery_failures() {
+    rm -f "$NETWORK_RECOVERY_FAILURE_FILE"
+}
+
+network_path_probe_due() {
+    local last now
+    [[ "$NETWORK_PATH_PROBE_INTERVAL_SECONDS" =~ ^[0-9]+$ ]] || return 0
+    ((NETWORK_PATH_PROBE_INTERVAL_SECONDS == 0)) && return 0
+    [[ -r "$NETWORK_PATH_PROBE_FILE" ]] || return 0
+    last="$(/usr/bin/tr -d '[:space:]' <"$NETWORK_PATH_PROBE_FILE" 2>/dev/null || true)"
+    [[ "$last" =~ ^[0-9]+$ ]] || return 0
+    now="$(/bin/date +%s)"
+    ((now - last >= NETWORK_PATH_PROBE_INTERVAL_SECONDS))
+}
+
+record_network_path_probe_success() {
+    /bin/date +%s >"$NETWORK_PATH_PROBE_FILE"
+}
+
+promotion_backoff_active() {
+    local last now failures exponent delay
+    # A failed PF canary must never create a short restart loop. Keep direct
+    # routing and retry through the watchdog with exponential backoff so a
+    # transient proxy/VPN or startup race can recover without a manual start.
+    [[ -r "$NETWORK_PROMOTION_BACKOFF_FILE" ]] || return 1
+    last="$(/usr/bin/tr -d '[:space:]' <"$NETWORK_PROMOTION_BACKOFF_FILE" 2>/dev/null || true)"
+    [[ "$last" =~ ^[0-9]+$ ]] || return 1
+    failures=1
+    if [[ -r "$NETWORK_PROMOTION_FAILURE_FILE" ]]; then
+        failures="$(/usr/bin/tr -d '[:space:]' <"$NETWORK_PROMOTION_FAILURE_FILE" 2>/dev/null || true)"
+        [[ "$failures" =~ ^[1-9][0-9]*$ ]] || failures=1
+    fi
+    exponent=$((failures - 1))
+    ((exponent > 5)) && exponent=5
+    delay=$((NETWORK_PROMOTION_BACKOFF_SECONDS * (1 << exponent)))
+    ((delay > NETWORK_PROMOTION_MAX_BACKOFF_SECONDS)) && delay=$NETWORK_PROMOTION_MAX_BACKOFF_SECONDS
+    now="$(/bin/date +%s)"
+    ((now - last < delay))
+}
+
+record_promotion_failure() {
+    local failures=0
+    if [[ -r "$NETWORK_PROMOTION_FAILURE_FILE" ]]; then
+        failures="$(/usr/bin/tr -d '[:space:]' <"$NETWORK_PROMOTION_FAILURE_FILE" 2>/dev/null || true)"
+        [[ "$failures" =~ ^[0-9]+$ ]] || failures=0
+    fi
+    printf '%s\n' "$((failures + 1))" >"$NETWORK_PROMOTION_FAILURE_FILE"
+    /bin/date +%s >"$NETWORK_PROMOTION_BACKOFF_FILE"
+}
+
+clear_promotion_failure() {
+    rm -f "$NETWORK_PROMOTION_BACKOFF_FILE" "$NETWORK_PROMOTION_BLOCKED_FILE" \
+        "$NETWORK_PROMOTION_FAILURE_FILE"
+}
+
+record_guard_start_attempt() {
+    /bin/date +%s >"$LAST_GUARD_START_FILE"
+}
+
+guard_recently_restarted() {
+    local last now
+    [[ -r "$LAST_GUARD_START_FILE" ]] || return 1
+    last="$(/usr/bin/tr -d '[:space:]' <"$LAST_GUARD_START_FILE" 2>/dev/null || true)"
+    [[ "$last" =~ ^[0-9]+$ ]] || return 1
+    now="$(/bin/date +%s)"
+    # Startup includes PF state installation, transparent-path verification,
+    # proxy discovery and the first heartbeat. Running the external canary
+    # before that settles clears healthy rules and immediately races Guard's
+    # own drift repair, producing a clear/restore loop visible as outages.
+    ((now - last < GUARD_RESTART_STABILITY_SECONDS))
+}
+
+guard_desired_running() {
+    [[ -r "$DESIRED_RUNNING_FILE" ]]
+}
+
+control_operation_active() {
+    local owner
+    [[ -r "$CONTROL_LOCK_DIR/owner" ]] || return 1
+    owner="$(/usr/bin/tr -d '[:space:]' <"$CONTROL_LOCK_DIR/owner")"
+    [[ "$owner" =~ ^[0-9]+$ ]] && "$KILL" -0 "$owner" 2>/dev/null
+}
+
+guard_startup_in_progress() {
+    local owner started now age
+    [[ -r "$GUARD_STARTUP_MARKER" ]] || return 1
+    read -r owner started <"$GUARD_STARTUP_MARKER" 2>/dev/null || return 1
+    [[ "$owner" =~ ^[0-9]+$ && "$started" =~ ^[0-9]+$ ]] || return 1
+    "$KILL" -0 "$owner" 2>/dev/null || return 1
+    now="$(/bin/date +%s)"
+    age=$((now - started))
+    ((age >= 0 && age <= 45))
+}
+
+desktop_app_running() {
+    if [[ -n "${AGENTICGUARD_DESKTOP_APP_RUNNING:-}" ]]; then
+        [[ "$AGENTICGUARD_DESKTOP_APP_RUNNING" == "true" ]]
+        return
+    fi
+    "$PGREP" -x agenticguard-desktop >/dev/null 2>&1
+}
+
+release_control_lock() {
+    local owner
+    owner=""
+    if [[ -r "$CONTROL_LOCK_DIR/owner" ]]; then
+        owner="$(/usr/bin/tr -d '[:space:]' <"$CONTROL_LOCK_DIR/owner")"
+    fi
+    if [[ "$STARTUP_MARKER_OWNED" == "true" ]]; then
+        local startup_owner=""
+        read -r startup_owner _ <"$GUARD_STARTUP_MARKER" 2>/dev/null || true
+        if [[ "$startup_owner" == "$$" ]]; then
+            /bin/rm -f "$GUARD_STARTUP_MARKER"
+        fi
+    fi
+    [[ "$owner" == "$$" ]] || return 0
+    /usr/bin/find "$CONTROL_LOCK_DIR" -depth -delete 2>/dev/null || true
+}
+
+acquire_control_lock() {
+    local owner attempt
+    # Upgrade helpers and the independent Desktop/network guard can overlap a
+    # restore/start transition. Keep the lock exclusive, but allow a legitimate
+    # in-flight lifecycle operation to finish instead of failing the upgrade
+    # after one second with exit 75.
+    for attempt in {1..300}; do
+        if /bin/mkdir "$CONTROL_LOCK_DIR" 2>/dev/null; then
+            printf '%s\n' "$$" >"$CONTROL_LOCK_DIR/owner"
+            trap release_control_lock EXIT
+            return 0
+        fi
+        owner="$(/usr/bin/tr -d '[:space:]' <"$CONTROL_LOCK_DIR/owner" 2>/dev/null || true)"
+        if [[ "$owner" =~ ^[0-9]+$ ]] && "$KILL" -0 "$owner" 2>/dev/null; then
+            # The desktop watchdog can release its lock a fraction of a second
+            # after Guard exits. Retry briefly so a legitimate follow-up start
+            # does not race the previous controller's EXIT trap.
+            sleep 0.1
+            continue
+        fi
+        /usr/bin/find "$CONTROL_LOCK_DIR" -depth -delete 2>/dev/null || true
+    done
+    return 1
+}
+
+guard_ca_trusted() {
+    [[ -z "${GUARD_MITM_CA:-}" ]] && return 0
+    [[ -r "$GUARD_MITM_CA" ]] || return 1
+    # The per-terminal CA is installed as a system trust root by the package.
+    # Verify that authoritative trust store directly; the certificate file is
+    # intentionally below a root-only 0700 directory and need not be readable
+    # by desktop users.
+    local console_uid current_uid probe_file status
+    console_uid="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)"
+    current_uid="$(/usr/bin/id -u)"
+    if [[ "$current_uid" != "0" ||
+        ! "$console_uid" =~ ^[0-9]+$ ||
+        "$console_uid" == "0" ]]; then
+        /usr/bin/security verify-cert \
+            -c "$GUARD_MITM_CA" -p ssl -L >/dev/null 2>&1
+        return
+    fi
+
+    # macOS evaluates administrator TrustSettings in the logged-in user's
+    # context. Running security(1) directly as the root lifecycle controller
+    # returns CSSMERR_TP_NOT_TRUSTED for a root that verify-cert accepts for
+    # the console user, permanently demoting every clean install to direct
+    # routing. Publish only the public CA to a short-lived readable file and
+    # run the same verification in the console user's launchd context.
+    probe_file="$(/usr/bin/mktemp /var/tmp/agenticguard-ca-verify.XXXXXX)" || return 1
+    status=0
+    /bin/cp "$GUARD_MITM_CA" "$probe_file" || status=$?
+    if [[ "$status" == "0" ]]; then
+        /bin/chmod 0644 "$probe_file" || status=$?
+    fi
+    if [[ "$status" == "0" ]]; then
+        /bin/launchctl asuser "$console_uid" /usr/bin/security verify-cert \
+            -c "$probe_file" -p ssl -L >/dev/null 2>&1 || status=$?
+    fi
+    if [[ "$status" != "0" ]]; then
+        # A retried install can replace a same-named per-terminal CA after an
+        # earlier transaction already wrote a different certificate. Repair
+        # trust for this exact public key, then verify in the user's context.
+        # This is root-only and never promotes a certificate from an untrusted
+        # source: GUARD_MITM_CA comes from root-owned install.env.
+        /usr/bin/security add-trusted-cert -r trustRoot -p ssl -d \
+            -k /Library/Keychains/System.keychain "$probe_file" \
+            >/dev/null 2>&1 || status=$?
+    fi
+    if [[ "$status" == "0" ]]; then
+        /bin/launchctl asuser "$console_uid" /usr/bin/security verify-cert \
+            -c "$probe_file" -p ssl -L >/dev/null 2>&1 || status=$?
+    fi
+    /bin/rm -f "$probe_file"
+    return "$status"
+}
+
+proxy_endpoint_accepts_connect() {
+    local host="$1"
+    local port="$2"
+    local gateway_host gateway_port gateway_server target response
+    gateway_host="${GUARD_GATEWAY%:*}"
+    gateway_port="${GUARD_GATEWAY##*:}"
+    gateway_server="${GUARD_GATEWAY_SERVER_NAME:-$gateway_host}"
+    # Probe both an ordinary public CONNECT target and the management gateway.
+    # A VPN proxy may be configured to bypass one of them, but a real HTTP
+    # CONNECT listener will answer at least one probe with a successful status.
+    for target in "www.apple.com:443" "$gateway_server:$gateway_port"; do
+        response="$(
+            {
+                printf 'CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n' "$target" "$target"
+                sleep 0.1
+            } | "$NC" -G 2 -w 2 "$host" "$port" 2>/dev/null | /usr/bin/head -n 1
+        )" || true
+        [[ "$response" == HTTP/*" 200 "* ]] && return 0
+    done
+    return 1
+}
+
+proxy_accepts_connect() {
+    proxy_endpoint_accepts_connect 127.0.0.1 "$1"
+}
+
+detect_origin_relay_proxy() {
+    local system_proxy system_host system_port known_ports all_ports port command seen
+    system_proxy="$("$SCUTIL" --proxy 2>/dev/null | "$AWK" '
+        /HTTPEnable :/ { http_enabled = ($3 == "1") }
+        /HTTPProxy :/ { http_host = $3 }
+        /HTTPPort :/ { http_port = $3 }
+        /HTTPSEnable :/ { https_enabled = ($3 == "1") }
+        /HTTPSProxy :/ { https_host = $3 }
+        /HTTPSPort :/ { https_port = $3 }
+        END {
+            if (http_enabled && http_host != "" && http_port != "") {
+                print "http://" http_host ":" http_port
+            } else if (https_enabled && https_host != "" && https_port != "") {
+                print "http://" https_host ":" https_port
+            }
+        }
+    ')"
+    if [[ -n "$system_proxy" ]] &&
+        [[ "$system_proxy" != "http://127.0.0.1:${GUARD_LISTEN##*:}" ]] &&
+        [[ "$system_proxy" != "http://127.0.0.1:${GUARD_UI_LISTEN##*:}" ]]; then
+        system_host="${system_proxy#*://}"
+        system_port="${system_host##*:}"
+        system_host="${system_host%:*}"
+        if proxy_endpoint_accepts_connect "$system_host" "$system_port"; then
+            printf '%s\n' "$system_proxy"
+            return 0
+        fi
+    fi
+
+    known_ports=""
+    all_ports=""
+    while read -r command _pid _user _fd _type _device _size _node endpoint _state; do
+        [[ "$endpoint" =~ ^127\.0\.0\.1:([0-9]+)$ ]] || continue
+        port="${BASH_REMATCH[1]}"
+        case "$port" in
+            "${GUARD_LISTEN##*:}"|"${GUARD_UI_LISTEN##*:}"|18082) continue ;;
+        esac
+        all_ports="${all_ports}${port}"$'\n'
+        case "$command" in
+            *[Cc]lash*|*[Mm]ihomo*|*[Ss]urge*|*[Ss]ing-box*|*[Vv]2ray*|*[Xx]ray*|*[Pp]roxy*|*[Vv]erge*)
+                known_ports="${known_ports}${port}"$'\n'
+                ;;
+        esac
+    done < <("$LSOF" -nP -iTCP -sTCP:LISTEN 2>/dev/null || true)
+
+    seen=$'\n'
+    for port in ${known_ports}${all_ports}; do
+        [[ "$seen" == *$'\n'"$port"$'\n'* ]] && continue
+        seen="${seen}${port}"$'\n'
+        if proxy_accepts_connect "$port"; then
+            printf 'http://127.0.0.1:%s\n' "$port"
+            return 0
+        fi
+    done
+    return 0
+}
+
+read_pid() {
+    local pid_file="$1"
+    [[ -r "$pid_file" ]] || return 1
+    local pid
+    pid="$(/usr/bin/tr -d '[:space:]' <"$pid_file")"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$pid"
+}
+
+managed_process_matches() {
+    local pid="$1"
+    local command
+    command="$("$PS" -p "$pid" -o command= 2>/dev/null || true)"
+    [[ "$command" == "$BIN run "* ]]
+}
+
+legacy_transparent_process_matches() {
+    local pid="$1"
+    local command
+    command="$("$PS" -p "$pid" -o command= 2>/dev/null || true)"
+    [[ "$command" == "$BIN transparent "* ]]
+}
+
+managed_process() {
+    local pid_file="$1"
+    local pid
+    pid="$(read_pid "$pid_file" 2>/dev/null || true)"
+    [[ -n "$pid" ]] && managed_process_matches "$pid"
+}
+
+wait_for() {
+    local attempts="$1"
+    shift
+    for ((attempt = 0; attempt < attempts; attempt++)); do
+        if "$@"; then
+            return 0
+        fi
+        sleep 0.25
+    done
+    return 1
+}
+
+wait_for_exit() {
+    local pid="$1"
+    for ((attempt = 0; attempt < 80; attempt++)); do
+        "$KILL" -0 "$pid" 2>/dev/null || return 0
+        sleep 0.25
+    done
+    return 1
+}
+
+chown_root_owned() {
+    local target="$1"
+    if [[ "$(/usr/bin/id -u)" -eq 0 ]]; then
+        if [[ -x /usr/sbin/chown ]]; then
+            /usr/sbin/chown -- 0:0 "$target"
+        else
+            chown -- 0:0 "$target"
+        fi
+    fi
+}
+
+resolve_guard_terminal_id() {
+    local subject="" common_name=""
+    if [[ -n "${GUARD_TERMINAL_ID:-}" ]]; then
+        printf '%s\n' "$GUARD_TERMINAL_ID"
+        return
+    fi
+    if [[ -n "${GUARD_CLIENT_CERT:-}" && -r "$GUARD_CLIENT_CERT" ]]; then
+        subject="$("$OPENSSL" x509 -in "$GUARD_CLIENT_CERT" -noout -subject 2>/dev/null || true)"
+        if [[ "$subject" == *"CN="* ]]; then
+            common_name="${subject#*CN=}"
+            common_name="${common_name%%,*}"
+            common_name="${common_name# }"
+            common_name="${common_name% }"
+        fi
+    fi
+    if [[ -n "$common_name" && "$common_name" != *$'\n'* && "$common_name" != *$'\r'* ]]; then
+        printf '%s\n' "$common_name"
+        return
+    fi
+    printf '%s:%s\n' "$(/bin/hostname)" "${GUARD_APP_ID:-}"
+}
+
+load_guard_arguments() {
+    local quiet="${1:-false}"
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+    # AGENTICGUARD_NETWORK_INTERCEPT is the build/runtime override used by
+    # automation. Honor it after loading install.env so an explicit safe-mode
+    # switch cannot be overwritten by the persisted package default.
+    GUARD_NETWORK_INTERCEPT="${AGENTICGUARD_NETWORK_INTERCEPT:-$GUARD_NETWORK_INTERCEPT}"
+    GUARD_NETWORK_INTERCEPT_PORTS="${AGENTICGUARD_NETWORK_INTERCEPT_PORTS:-${GUARD_NETWORK_INTERCEPT_PORTS:-1:65535}}"
+    GUARD_MANAGE_SYSTEM_PROXY="${AGENTICGUARD_MANAGE_SYSTEM_PROXY:-${GUARD_MANAGE_SYSTEM_PROXY:-true}}"
+    NETWORK_PROMOTION_BACKOFF_SECONDS="${AGENTICGUARD_PROMOTION_BACKOFF_SECONDS:-$NETWORK_PROMOTION_BACKOFF_SECONDS}"
+    # Keep the daemon identity identical to its mTLS credential and to the
+    # terminal-scoped PF lease. Relying on the daemon's hostname-derived
+    # default can diverge from an explicitly enrolled terminal identity.
+    GUARD_TERMINAL_ID="$(resolve_guard_terminal_id)"
+    if [[ ! -r "$GUARD_TRANSPORT_CA" || ! -r "$GUARD_CLIENT_CERT" || ! -r "$GUARD_CLIENT_KEY" ]]; then
+        if [[ "$quiet" != "true" ]]; then
+            echo "Management credentials are not configured; continuing in local-only terminal mode" >&2
+        fi
+    fi
+}
+
+import_credentials() {
+    local ca_file="${1:-}"
+    local mtls_file="${2:-}"
+    [[ -x "$IMPORT_CREDENTIALS" ]] ||
+        { echo "credential importer is unavailable: $IMPORT_CREDENTIALS" >&2; return 1; }
+    stop_services false || return 1
+    "$IMPORT_CREDENTIALS" --ca "$ca_file" --mtls "$mtls_file" || return 1
+    load_guard_arguments || return 1
+    start_guard || return 1
+    start_desktop_watchdog
+}
+
+start_guard() {
+    local phase="${1:-auto}"
+    local startup_attempt="${2:-0}"
+    local force_upgrade_restart=false
+    if upgrade_restart_pending; then
+        force_upgrade_restart=true
+    fi
+    # Guard may be started by the GUI, a headless bootstrap, or credential
+    # import. In every case independently start both root safety daemons first;
+    # a missing fence still restricts Guard to direct routing below.
+    ensure_network_safety_daemon || true
+    ensure_network_fence_daemon || true
+    if [[ "$phase" == "auto" && "$force_upgrade_restart" != "true" ]] &&
+        guard_healthy && managed_process "$GUARD_PID_FILE"; then
+        if [[ "${GUARD_NETWORK_INTERCEPT:-true}" == "true" ]] &&
+            ! guard_network_intercept_configured &&
+            guard_ca_trusted; then
+            # Management-plane availability must not block local protection.
+            # Staying direct here made autonomous promotion impossible whenever
+            # the gateway was offline, even though local interception and audit
+            # fail-open paths were fully available.
+            echo "Validating local data path before enabling network interception" >&2
+            stop_managed_guards || return 1
+            agenticguard_clear_pf_rules
+        else
+            return 0
+        fi
+    fi
+
+    if [[ "$phase" == "auto" && "$force_upgrade_restart" != "true" ]] &&
+        guard_healthy; then
+        echo "Guard is healthy but was not started by this controller" >&2
+        return 1
+    fi
+
+    # A prior crash may leave a persisted handoff while Guard is down. Restore
+    # the user's original upstream before probing it and restarting, otherwise
+    # auto-detection would only see the dead/restarting Guard endpoint.
+    if ! restore_system_proxies; then
+        echo "Original system proxy could not be restored; refusing to replace it" >&2
+        return 1
+    fi
+    if [[ "$force_upgrade_restart" == "true" ]]; then
+        # The upgraded binary and lifecycle controller are activated before
+        # this start. An older process may still answer on the same loopback
+        # address, making an ordinary health check look successful. Retire
+        # every instance of this installation before starting the candidate.
+        stop_managed_guards || return 1
+        agenticguard_clear_pf_rules
+    fi
+
+    local selected_relay_egress_proxy=""
+    local network_intercept network_intercept_capture=true network_intercept_probe=false
+    local system_proxy_handoff=false
+    case "$phase" in
+        probe)
+            network_intercept=true
+            network_intercept_capture=false
+            network_intercept_probe=true
+            ;;
+        direct)
+            network_intercept=false
+            ;;
+        intercept)
+            network_intercept=true
+            ;;
+        auto)
+            network_intercept="${GUARD_NETWORK_INTERCEPT:-true}"
+            ;;
+        *)
+            echo "Unknown Guard start phase: $phase" >&2
+            return 64
+            ;;
+    esac
+    if [[ "$force_upgrade_restart" == "true" &&
+        "$phase" == "auto" && "$network_intercept" == "true" ]]; then
+        # A validated upgrade is already restarting a previously managed
+        # Guard. Avoid the normal probe-then-restart double cycle so the
+        # detached helper receives control back inside its health timeout.
+        phase="intercept"
+    fi
+    if ! guard_ca_trusted; then
+        echo "MITM root CA is not trusted by the console user; starting with direct network routing" >&2
+        network_intercept=false
+    elif [[ "$network_intercept" == "true" ]] &&
+        { ! ensure_network_safety_daemon || ! ensure_network_fence_daemon; }; then
+        # PF capture is only safe when an independent root watchdog is alive to
+        # remove it if Guard wedges or the data path starts looping. A failed or
+        # interrupted installer must degrade to direct routing, never leave the
+        # terminal without connectivity.
+        echo "Network safety watchdog is unavailable; starting with direct network routing" >&2
+        network_intercept=false
+    elif [[ "$phase" == "auto" && "$network_intercept" == "true" ]]; then
+        # Management-plane reachability is not a prerequisite for local
+        # interception. A reachable management plane gets an explicit probe
+        # first; an outage starts autonomous local interception immediately.
+        if ! validate_upstream_configuration "$GUARD_GATEWAY" "$GUARD_GATEWAY_SERVER_NAME" ||
+            ! probe_upstream 5; then
+            echo "Gateway is unavailable; starting autonomous terminal interception" >&2
+        fi
+        # Platform availability and local data-path readiness are independent.
+        # Always validate the explicit proxy path without PF before switching
+        # interception, including autonomous/local-only operation. Skipping
+        # this probe during a platform outage installs PF before the local
+        # origin path is proven and causes a startup outage.
+        start_guard probe
+        return $?
+    fi
+    local args=(
+        run
+        --listen "$GUARD_LISTEN"
+        --ui-listen "$GUARD_UI_LISTEN"
+        --gateway "$GUARD_GATEWAY"
+        --gateway-ca "$GUARD_TRANSPORT_CA"
+        --client-cert "$GUARD_CLIENT_CERT"
+        --client-key "$GUARD_CLIENT_KEY"
+        --local-mitm-dir "${GUARD_LOCAL_MITM_DIR:-}"
+        --app-id "$GUARD_APP_ID"
+        --terminal-id "$GUARD_TERMINAL_ID"
+        --state-file "$GUARD_STATE_FILE"
+        --state-db "$GUARD_STATE_DB"
+        --db-max-bytes "${GUARD_DB_MAX_BYTES:-1073741824}"
+        --db-retention "${GUARD_DB_RETENTION:-168h}"
+        --db-retain-sessions "${GUARD_DB_RETAIN_SESSIONS:-0}"
+        --bridge-socket "$GUARD_BRIDGE_SOCKET"
+        --heartbeat-interval "$GUARD_HEARTBEAT_INTERVAL"
+        --heartbeat-timeout "$GUARD_HEARTBEAT_TIMEOUT"
+        --heartbeat-failures "$GUARD_HEARTBEAT_FAILURES"
+        --gateway-connect-retries "$GUARD_GATEWAY_CONNECT_RETRIES"
+        --pass-through-tcp-ports "${GUARD_PASS_THROUGH_TCP_PORTS:-22,3389}"
+        --runtime-capture="${GUARD_RUNTIME_CAPTURE:-false}"
+        --asset-discovery="$GUARD_ASSET_DISCOVERY"
+        # Filesystem discovery belongs to the signed-in Desktop helper, where
+        # macOS can apply AgenticGuard's Full Disk Access grant. Root Guard must
+        # never walk the user's home or it will trigger per-folder TCC prompts.
+        --asset-full-scan=false
+        --asset-interval "$GUARD_ASSET_INTERVAL"
+        --asset-full-interval "$GUARD_ASSET_FULL_INTERVAL"
+        --asset-timeout "$GUARD_ASSET_TIMEOUT"
+        --asset-cpu-budget "${GUARD_ASSET_CPU_BUDGET:-5}"
+        --network-intercept-ports "$GUARD_NETWORK_INTERCEPT_PORTS"
+        --network-intercept-capture="$network_intercept_capture"
+        --network-intercept-probe="$network_intercept_probe"
+        --network-intercept-mode pf
+    )
+    if [[ -n "${GUARD_GATEWAY_SERVER_NAME:-}" ]]; then
+        args+=(--gateway-server-name "$GUARD_GATEWAY_SERVER_NAME")
+    fi
+    if [[ -n "${GUARD_TEAM_ID:-}" ]]; then
+        args+=(--team-id "$GUARD_TEAM_ID")
+    fi
+    if [[ -n "${GUARD_PROCESS_PATH:-}" ]]; then
+        args+=(--process-path "$GUARD_PROCESS_PATH")
+    fi
+    if [[ -n "${GUARD_NETWORK_INTERCEPT_BYPASS_PROCESSES:-}" ]]; then
+        IFS=',' read -r -a bypass_processes <<<"${GUARD_NETWORK_INTERCEPT_BYPASS_PROCESSES}"
+        for process_name in ${bypass_processes[@]+"${bypass_processes[@]}"}; do
+            process_name="${process_name#"${process_name%%[![:space:]]*}"}"
+            process_name="${process_name%"${process_name##*[![:space:]]}"}"
+            if [[ -n "$process_name" ]]; then
+                args+=(--network-intercept-bypass-process "$process_name")
+            fi
+        done
+    fi
+    if [[ "${GUARD_ORIGIN_RELAY_ENABLED:-false}" == "true" ]]; then
+        args+=(--origin-relay)
+        relay_egress_proxy="${GUARD_ORIGIN_RELAY_EGRESS_PROXY:-}"
+        if [[ "$relay_egress_proxy" == "auto" ]]; then
+            relay_egress_proxy=""
+        fi
+        if [[ -z "$relay_egress_proxy" &&
+            "${GUARD_ORIGIN_RELAY_PROXY_AUTO:-true}" == "true" ]]; then
+            relay_egress_proxy="$(
+                set +e
+                trap - ERR
+                detect_origin_relay_proxy
+            )"
+        fi
+        if [[ -n "$relay_egress_proxy" ]]; then
+            selected_relay_egress_proxy="$relay_egress_proxy"
+            args+=(--origin-relay-egress-proxy "$relay_egress_proxy")
+        fi
+        if [[ "${GUARD_ORIGIN_RELAY_ALL_PORTS:-false}" == "true" ]]; then
+            args+=(--origin-relay-all-ports)
+        fi
+        relay_domains=()
+        IFS=',' read -r -a relay_domains <<<"${GUARD_ORIGIN_RELAY_DOMAINS:-}" || true
+        for domain in ${relay_domains[@]+"${relay_domains[@]}"}; do
+            domain="${domain#"${domain%%[![:space:]]*}"}"
+            domain="${domain%"${domain##*[![:space:]]}"}"
+            if [[ -n "$domain" ]]; then
+                args+=(--origin-relay-domain "$domain")
+            fi
+        done
+        relay_ports=()
+        IFS=',' read -r -a relay_ports <<<"${GUARD_ORIGIN_RELAY_PORTS:-}" || true
+        for port in ${relay_ports[@]+"${relay_ports[@]}"}; do
+            port="${port#"${port%%[![:space:]]*}"}"
+            port="${port%"${port##*[![:space:]]}"}"
+            if [[ -n "$port" ]]; then
+                args+=(--origin-relay-port "$port")
+            fi
+        done
+        relay_cidrs=()
+        IFS=',' read -r -a relay_cidrs <<<"${GUARD_ORIGIN_RELAY_CIDRS:-}" || true
+        for cidr in ${relay_cidrs[@]+"${relay_cidrs[@]}"}; do
+            cidr="${cidr#"${cidr%%[![:space:]]*}"}"
+            cidr="${cidr%"${cidr##*[![:space:]]}"}"
+            if [[ -n "$cidr" ]]; then
+                args+=(--origin-relay-cidr "$cidr")
+            fi
+        done
+    fi
+
+    # Package postinstall scripts run in a PKInstallSandbox that is deleted as
+    # soon as installation finishes. Guard remains running, so inheriting that
+    # TMPDIR breaks every later os.CreateTemp call, including Skill archives.
+    if ! /usr/bin/install -d -m 0700 "$GUARD_TMP_DIR"; then
+        echo "Cannot create Guard temporary directory: $GUARD_TMP_DIR" >&2
+        return 1
+    fi
+
+    # Changing the system proxy makes macOS rebuild its network state and can
+    # flush PF anchors. Hand off before launching the intercepting Guard so
+    # its first rule load is not discarded immediately afterwards.
+    if [[ "$network_intercept" == "true" && "$phase" != "probe" ]]; then
+        printf '%s %s\n' "$$" "$(/bin/date +%s)" >"$GUARD_STARTUP_MARKER" || return 1
+        chmod 0600 "$GUARD_STARTUP_MARKER"
+        STARTUP_MARKER_OWNED=true
+    fi
+    if [[ "${GUARD_MANAGE_SYSTEM_PROXY:-true}" == "true" &&
+        "$network_intercept" == "true" && "$phase" != "probe" &&
+        -n "$selected_relay_egress_proxy" ]]; then
+        if ! configure_managed_system_proxy "$selected_relay_egress_proxy"; then
+            echo "System proxy handoff to Guard failed; restoring direct routing" >&2
+            restore_system_proxies || true
+            return 1
+        fi
+        system_proxy_handoff=true
+        # networksetup commits asynchronously. Let macOS finish rebuilding
+        # its network state before the new Guard installs a child anchor.
+        sleep 2
+    fi
+
+    rm -f "$GUARD_PID_FILE"
+    # The controller can be invoked by install scripts whose process group is
+    # torn down as soon as the transaction returns. Keep SIGHUP ignored so a
+    # successful postinstall start does not disappear after the installer exits.
+    # Keep SIGHUP ignored without invoking nohup(1). macOS nohup fails with
+    # ENOTTY when PackageKit runs postinstall without a controlling terminal,
+    # which prevented Guard from starting and made otherwise valid installs
+    # roll back. An ignored disposition survives exec in a non-interactive
+    # subshell, and $! remains the final Guard PID.
+    (
+        trap '' HUP
+        exec /usr/bin/env TMPDIR="$GUARD_TMP_DIR" "$BIN" "${args[@]}"
+    ) </dev/null >>"$GUARD_ERR_LOG" 2>&1 &
+    printf '%s\n' "$!" >"$GUARD_PID_FILE"
+    if ! wait_for 80 guard_healthy; then
+        echo "Guard did not become healthy at $HEALTH_URL; see $GUARD_ERR_LOG" >&2
+        stop_managed_guards || true
+        agenticguard_clear_pf_rules
+        if [[ "$network_intercept" == "true" ]]; then
+            echo "Retrying Guard in direct-routing mode" >&2
+            start_guard direct
+            return $?
+        fi
+        return 1
+    fi
+    if [[ "$network_intercept" == "true" && "$phase" != "probe" ]]; then
+        if { [[ "$system_proxy_handoff" == "true" ]] &&
+                ! wait_for 16 guard_system_proxy_path_probe; } ||
+            ! wait_for 40 agenticguard_pf_anchor_active ||
+            ! guard_recovery_transparent_path_probe ||
+            ! wait_for 12 guard_system_proxy_path_usable; then
+            echo "PF transparent-path verification failed; restoring direct routing" >&2
+            stop_managed_guards || true
+            agenticguard_clear_pf_rules
+            restore_system_proxies || true
+            record_promotion_failure
+            if [[ "${GUARD_MANAGE_SYSTEM_PROXY:-true}" == "true" ]]; then
+                # Some macOS network updates discard child anchors when
+                # networksetup rewrites system proxy settings. Keep the user's
+                # original proxy and let PF capture its outbound connections
+                # rather than dropping interception altogether.
+                local previous_manage_system_proxy="$GUARD_MANAGE_SYSTEM_PROXY"
+                GUARD_MANAGE_SYSTEM_PROXY=false
+                if start_guard intercept; then
+                    GUARD_MANAGE_SYSTEM_PROXY="$previous_manage_system_proxy"
+                    return 0
+                fi
+                GUARD_MANAGE_SYSTEM_PROXY="$previous_manage_system_proxy"
+            fi
+            if [[ "$phase" == "auto" ]]; then
+                start_guard direct
+                return $?
+            fi
+            return 1
+        fi
+        # Upgrade and probe handoffs can leave failures from the previous
+        # process generation. Once this Guard is healthy and its PF anchor is
+        # active, start recovery accounting from zero. Otherwise the first
+        # transient probe after the stability window would consume an already
+        # stale threshold and recreate the direct/intercept restart loop.
+        clear_network_recovery_failures
+    fi
+    if [[ "$phase" == "probe" ]]; then
+        if ! wait_for 16 guard_proxy_path_probe; then
+            echo "Guard data-path preflight failed; keeping direct network routing" >&2
+            record_promotion_failure
+            return 0
+        fi
+        echo "Guard data path is verified; enabling network-wide interception" >&2
+        stop_managed_guards || return 1
+        agenticguard_clear_pf_rules
+        if ! start_guard intercept; then
+            record_promotion_failure
+            start_guard direct || true
+            return 0
+        fi
+        if ! wait_for 40 guard_network_intercept_configured ||
+            ! wait_for 40 agenticguard_pf_anchor_active ||
+            ! guard_recovery_transparent_path_probe ||
+            ! wait_for 12 guard_system_proxy_path_usable; then
+            echo "PF transparent-path canary failed; restoring direct routing" >&2
+            stop_managed_guards || true
+            agenticguard_clear_pf_rules
+            if [[ "$startup_attempt" == "0" ]]; then
+                # A clean install can establish TrustSettings immediately
+                # before the first transparent canary. trustd may still have
+                # the previous negative result cached, so the first capture
+                # verifies locally and then fails its public HTTPS probe.
+                # Retry the complete preflight once after restoring direct
+                # routing; a persistent failure records exponential backoff
+                # below so the watchdog can recover after the proxy/VPN path stabilizes.
+                local retry_delay="${AGENTICGUARD_STARTUP_CANARY_RETRY_SECONDS:-2}"
+                [[ "$retry_delay" =~ ^[0-9]+$ ]] || retry_delay=2
+                echo "Retrying transparent-path verification once after ${retry_delay}s" >&2
+                sleep "$retry_delay"
+                start_guard probe 1
+                return $?
+            fi
+            record_promotion_failure
+            start_guard direct || true
+            return 0
+        fi
+        clear_promotion_failure
+    fi
+}
+
+restart_guard() {
+    stop_managed_guards || return 1
+    load_guard_arguments
+    start_guard
+}
+
+verify_home_folder_access() {
+    local console_user home relative
+    if [[ -z "$ACCESS_FDA_PROBE_FILE" ||
+        ! -f "$ACCESS_FDA_PROBE_FILE" ||
+        ! -r "$ACCESS_FDA_PROBE_FILE" ]] ||
+        ! /bin/dd if="$ACCESS_FDA_PROBE_FILE" of=/dev/null bs=1 count=1 >/dev/null 2>&1; then
+        echo "Full Disk Access is not enabled for AgenticGuard.app; use the Full Disk Access setting instead of per-folder approval" >&2
+        return 1
+    fi
+
+    home="$ACCESS_PROBE_HOME"
+    if [[ -z "$home" ]]; then
+        console_user="$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || true)"
+        if [[ -z "$console_user" || "$console_user" == "root" ||
+            ! "$console_user" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Cannot resolve the console user for macOS privacy verification" >&2
+            return 1
+        fi
+        home="$(
+            /usr/bin/dscl . -read "/Users/$console_user" NFSHomeDirectory 2>/dev/null |
+                /usr/bin/awk 'NR == 1 { print $2 }'
+        )"
+    fi
+    if [[ -z "$home" || ! -d "$home" ]]; then
+        echo "Cannot resolve the current user's home directory for macOS privacy verification" >&2
+        return 1
+    fi
+
+    for relative in Desktop Documents Downloads; do
+        [[ -d "$home/$relative" ]] || continue
+        if ! /bin/ls -A "$home/$relative" >/dev/null 2>&1; then
+            echo "AgenticGuard still cannot read the protected $relative folder; enable Full Disk Access for AgenticGuard.app" >&2
+            return 1
+        fi
+    done
+}
+
+complete_access_onboarding() {
+    local desktop_verified="${1:-false}"
+    if [[ ! -e "$ACCESS_PENDING_FILE" &&
+        -r "$ACCESS_ACK_FILE" &&
+        "$(/usr/bin/tr -d '[:space:]' <"$ACCESS_ACK_FILE")" == "$ACCESS_ONBOARDING_VERSION" ]]; then
+        stop_desktop_watchdog || return 1
+        echo "macOS Full Disk Access onboarding is already complete"
+        return 0
+    fi
+
+    if [[ "$desktop_verified" != "--desktop-verified" ]]; then
+        verify_home_folder_access || return 1
+    fi
+
+    mkdir -p "$(dirname "$ACCESS_ACK_FILE")" || return 1
+    printf '%s\n' "$ACCESS_ONBOARDING_VERSION" >"$ACCESS_ACK_FILE" || return 1
+    chmod 0644 "$ACCESS_ACK_FILE" || return 1
+    chown_root_owned "$ACCESS_ACK_FILE" || return 1
+    rm -f "$ACCESS_PENDING_FILE" || return 1
+    # Desktop is about to restart itself after this confirmation. Retire the
+    # old process's watchdog first; its two-second process-name check must not
+    # race the relaunch and send quit --desktop-exited to the new Guard.
+    stop_desktop_watchdog || return 1
+
+    echo "macOS Full Disk Access onboarding complete; user-session inventory enabled"
+}
+
+stop_process() {
+    local pid_file="$1"
+    local label="$2"
+    local matcher="$3"
+    local pid
+    pid="$(read_pid "$pid_file" 2>/dev/null || true)"
+    if [[ -z "$pid" ]] || ! "$matcher" "$pid"; then
+        rm -f "$pid_file"
+        return 0
+    fi
+
+    "$KILL" -TERM "$pid" 2>/dev/null || true
+    if ! wait_for_exit "$pid"; then
+        "$KILL" -KILL "$pid" 2>/dev/null || true
+        if ! wait_for_exit "$pid"; then
+            echo "$label process $pid did not exit" >&2
+            return 1
+        fi
+    fi
+    rm -f "$pid_file"
+}
+
+networksetup_proxy_field() {
+    local output="$1"
+    local field="$2"
+    printf '%s\n' "$output" | "$AWK" -F': *' -v field="$field" '
+        $1 == field {
+            sub(/^[^:]*:[[:space:]]*/, "")
+            print
+            exit
+        }
+    '
+}
+
+normalize_loopback_proxy_host() {
+    local host
+    host="$(printf '%s' "$1" | /usr/bin/tr '[:upper:]' '[:lower:]')"
+    case "$host" in
+        localhost|127.0.0.1) printf '127.0.0.1\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+parse_loopback_http_proxy() {
+    local value="${1:-}"
+    local authority host port
+    case "$value" in
+        http://*) authority="${value#http://}" ;;
+        *) return 1 ;;
+    esac
+    authority="${authority%%/*}"
+    host="${authority%:*}"
+    port="${authority##*:}"
+    [[ "$authority" == *:* && "$port" =~ ^[0-9]+$ ]] || return 1
+    ((port > 0 && port <= 65535)) || return 1
+    host="$(normalize_loopback_proxy_host "$host")" || return 1
+    printf '%s\t%s\n' "$host" "$port"
+}
+
+configure_managed_system_proxy() {
+    local upstream="${1:-}"
+    local guard_host guard_port upstream_host upstream_port
+    local normalized_upstream
+    local services service kind proxy enabled authenticated server port normalized_host
+    local temporary rows=0
+    [[ "${GUARD_MANAGE_SYSTEM_PROXY:-true}" == "true" ]] || return 0
+    if [[ -f "$SYSTEM_PROXY_STATE_FILE" ]]; then
+        restore_system_proxies || return 1
+    fi
+    if ! normalized_upstream="$(parse_loopback_http_proxy "$upstream")"; then
+        echo "A valid loopback upstream proxy is unavailable; leaving system proxy configuration unchanged" >&2
+        return 0
+    fi
+    IFS=$'\t' read -r upstream_host upstream_port <<<"$normalized_upstream"
+    guard_host="${GUARD_LISTEN%:*}"
+    guard_port="${GUARD_LISTEN##*:}"
+    guard_host="$(normalize_loopback_proxy_host "$guard_host")" || {
+        echo "Guard listen address is not IPv4 loopback; leaving system proxy configuration unchanged" >&2
+        return 0
+    }
+    [[ "$guard_port" =~ ^[0-9]+$ ]] && ((guard_port > 0 && guard_port <= 65535)) || return 1
+    [[ "$upstream_port" != "$guard_port" ]] || return 0
+
+    temporary="$(/usr/bin/mktemp "${SYSTEM_PROXY_STATE_FILE}.XXXXXX")" || return 1
+    chmod 0600 "$temporary" || { rm -f "$temporary"; return 1; }
+    chown_root_owned "$temporary" || { rm -f "$temporary"; return 1; }
+    services="$("$NETWORKSETUP" -listallnetworkservices 2>/dev/null | /usr/bin/tail -n +2 || true)"
+    while IFS= read -r service; do
+        [[ -z "$service" || "$service" == \** ]] && continue
+        case "$service" in *$'\t'*|*$'\r'*) continue ;; esac
+        proxy="$("$NETWORKSETUP" -getautoproxyurl "$service" 2>/dev/null || true)"
+        if [[ "$proxy" == *"Enabled: Yes"* ]]; then
+            # A PAC can supersede manual proxies. Preserve the entire service
+            # rather than partially changing an unrelated proxy strategy.
+            continue
+        fi
+        for kind in webproxy securewebproxy; do
+            proxy="$("$NETWORKSETUP" -get"$kind" "$service" 2>/dev/null || true)"
+            enabled="$(networksetup_proxy_field "$proxy" Enabled)"
+            authenticated="$(networksetup_proxy_field "$proxy" "Authenticated Proxy Enabled")"
+            server="$(networksetup_proxy_field "$proxy" Server)"
+            port="$(networksetup_proxy_field "$proxy" Port)"
+            [[ "$enabled" == "Yes" && "$port" =~ ^[0-9]+$ ]] || continue
+            [[ "$authenticated" == "0" || "$authenticated" == "No" ]] || continue
+            ((port > 0 && port <= 65535)) || continue
+            normalized_host="$(normalize_loopback_proxy_host "$server" 2>/dev/null || true)"
+            [[ "$normalized_host" == "$upstream_host" && "$port" == "$upstream_port" ]] || continue
+            printf '%s\t%s\t%s\t%s\n' "$service" "$kind" "$server" "$port" >>"$temporary"
+            rows=$((rows + 1))
+        done
+    done <<<"$services"
+    if [[ "$rows" -eq 0 ]]; then
+        rm -f "$temporary"
+        return 0
+    fi
+    mv -f "$temporary" "$SYSTEM_PROXY_STATE_FILE" || {
+        rm -f "$temporary"
+        return 1
+    }
+
+    while IFS=$'\t' read -r service kind server port; do
+        case "$kind" in webproxy|securewebproxy) ;; *) restore_system_proxies || true; return 1 ;; esac
+        if ! "$NETWORKSETUP" -set"$kind" "$service" 127.0.0.1 "$guard_port" ||
+            ! "$NETWORKSETUP" -set"$kind"state "$service" on; then
+            echo "Could not point $service $kind at Guard; restoring original system proxy" >&2
+            restore_system_proxies || true
+            return 1
+        fi
+    done <"$SYSTEM_PROXY_STATE_FILE"
+    return 0
+}
+
+restore_system_proxies() {
+    local state_file="${1:-$SYSTEM_PROXY_STATE_FILE}"
+    if [[ -e "$state_file" ]]; then
+        local service kind server port failed=false
+        if [[ ! -r "$state_file" ]]; then
+            echo "Managed system proxy state is unreadable: $state_file" >&2
+            return 1
+        fi
+        while IFS=$'\t' read -r service kind server port; do
+            [[ -n "$service" && -n "$server" && "$port" =~ ^[0-9]+$ ]] || {
+                failed=true
+                continue
+            }
+            ((port > 0 && port <= 65535)) || {
+                failed=true
+                continue
+            }
+            case "$kind" in
+                webproxy|securewebproxy) ;;
+                *)
+                    failed=true
+                    continue
+                    ;;
+            esac
+            if ! "$NETWORKSETUP" -set"$kind" "$service" "$server" "$port" ||
+                ! "$NETWORKSETUP" -set"$kind"state "$service" on; then
+                failed=true
+            fi
+        done <"$state_file"
+        if [[ "$failed" == "false" ]]; then
+            rm -f "$state_file"
+            return 0
+        fi
+        echo "Could not fully restore the original system proxy; keeping $state_file for retry" >&2
+        return 1
+    fi
+
+    # Compatibility cleanup for installations that historically pointed a
+    # system proxy at Guard directly without a persisted original value.
+    local services service proxy
+    services="$("$NETWORKSETUP" -listallnetworkservices 2>/dev/null | /usr/bin/tail -n +2 || true)"
+    while IFS= read -r service; do
+        [[ -z "$service" || "$service" == \** ]] && continue
+        for kind in webproxy securewebproxy socksfirewallproxy; do
+            proxy="$("$NETWORKSETUP" -get"$kind" "$service" 2>/dev/null || true)"
+            if [[ "$proxy" == *"Enabled: Yes"* &&
+                "$proxy" == *"Server: 127.0.0.1"* &&
+                "$proxy" == *"Port: 18080"* ]]; then
+                "$NETWORKSETUP" -set"$kind"state "$service" off || true
+            fi
+        done
+        proxy="$("$NETWORKSETUP" -getautoproxyurl "$service" 2>/dev/null || true)"
+        if [[ "$proxy" == *"agenticguard-codex.pac"* ]]; then
+            "$NETWORKSETUP" -setautoproxystate "$service" off || true
+        fi
+    done <<<"$services"
+}
+
+desktop_pid_is_valid() {
+    local pid="$1"
+    [[ "$pid" =~ ^[0-9]+$ ]] && "$KILL" -0 "$pid" 2>/dev/null
+}
+
+stop_desktop_watchdog() {
+    local pid
+    pid="$(read_pid "$DESKTOP_WATCHDOG_PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && "$KILL" -0 "$pid" 2>/dev/null; then
+        "$KILL" -TERM "$pid" 2>/dev/null || true
+    fi
+    rm -f "$DESKTOP_WATCHDOG_PID_FILE"
+}
+
+start_desktop_watchdog() {
+    local desktop_pid="${AGENTICGUARD_DESKTOP_PID:-}"
+    stop_desktop_watchdog
+    if ! desktop_pid_is_valid "$desktop_pid"; then
+        return 0
+    fi
+    /usr/bin/nohup /bin/bash -c '
+        desktop_pid="$1"
+        control="$2"
+        pgrep="$3"
+        while /bin/kill -0 "$desktop_pid" 2>/dev/null; do
+            /bin/sleep 2
+        done
+        # Package upgrade can replace the app and launch a new Desktop process
+        # quickly. The old process has exited, but the user still has the app
+        # open and Guard must remain desired-running.
+        if "$pgrep" -x agenticguard-desktop >/dev/null 2>&1; then
+            exit 0
+        fi
+        AGENTICGUARD_DESKTOP_PID= "$control" quit --desktop-exited
+    ' agenticguard-watchdog "$desktop_pid" "$0" "$PGREP" >>"$GUARD_ERR_LOG" 2>&1 &
+    printf '%s\n' "$!" >"$DESKTOP_WATCHDOG_PID_FILE"
+}
+
+stop_services() {
+    local desktop_exited="${1:-false}"
+    local failed=false
+    if [[ "$desktop_exited" == "true" ]] && desktop_app_running; then
+        # Upgrade relaunches Desktop before the previous process's shutdown
+        # watchdog fires. The old watchdog must not stop the Guard that the
+        # replacement app has already started.
+        return 0
+    fi
+    if [[ "$desktop_exited" != "true" ]]; then
+        stop_desktop_watchdog || failed=true
+    else
+        rm -f "$DESKTOP_WATCHDOG_PID_FILE"
+    fi
+    # Stop a process left by an old PF-based release. Current releases never
+    # create this pid file or start a transparent data path.
+    stop_process "$LEGACY_TRANSPARENT_PID_FILE" "legacy transparent" legacy_transparent_process_matches || failed=true
+    stop_managed_guards || failed=true
+    agenticguard_clear_pf_rules || failed=true
+    agenticguard_remove_loopback_alias
+    restore_system_proxies || failed=true
+    rm -f "$DESIRED_RUNNING_FILE"
+    rm -f "$LAST_GUARD_START_FILE"
+    rm -f "$GUARD_HEALTH_FAILURE_FILE"
+    clear_promotion_failure
+    if ! ensure_guards_stopped; then
+        echo "Guard is still healthy after stopping managed processes" >&2
+        failed=true
+    fi
+    [[ "$failed" == "false" ]]
+}
+
+ensure_guards_stopped() {
+    local attempt
+    for attempt in {1..40}; do
+        if ! guard_healthy; then
+            return 0
+        fi
+        stop_managed_guards || true
+        sleep 0.25
+    done
+    return 1
+}
+
+stop_managed_guards() {
+    local pid command executable service console_uid
+    local pids=()
+    local pid_from_file
+    # Return applications to their original VPN/system proxy before Guard
+    # becomes unavailable. If restoration fails, preserve the state file for
+    # the independent fence to retry while PF is still removed below.
+    restore_system_proxies || true
+    pid_from_file="$(read_pid "$GUARD_PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$pid_from_file" ]] && managed_process_matches "$pid_from_file"; then
+        pids+=("$pid_from_file")
+    fi
+    # Legacy builds could be supervised by launchd while current packages are
+    # supervisor-free and controlled by this script. Boot those jobs out first
+    # so launchd cannot immediately resurrect an old binary while an upgrade is
+    # activating the replacement.
+    for service in \
+        "system/com.agenticguard.guard" \
+        "system/com.agenticguard.transparent"; do
+        "$LAUNCHCTL" bootout "$service" >/dev/null 2>&1 || true
+    done
+    console_uid="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)"
+    if [[ "$console_uid" =~ ^[0-9]+$ ]]; then
+        for service in \
+            "gui/$console_uid/com.agenticguard.guard" \
+            "gui/$console_uid/com.agenticguard.transparent"; do
+            "$LAUNCHCTL" bootout "$service" >/dev/null 2>&1 || true
+        done
+    fi
+    while IFS= read -r pid; do
+        [[ -n "$pid" ]] || continue
+        command="$("$PS" -ww -p "$pid" -o command= 2>/dev/null || true)"
+        if [[ "$command" != "$BIN run "* ]]; then
+            # Older/cross-packaged instances may live under a different path
+            # and may predate --terminal-id. Inspect the actual executable name
+            # and subcommand so a legacy Guard daemon cannot survive beside the
+            # upgraded installation and keep overwriting terminal heartbeats.
+            executable="$("$PS" -p "$pid" -o comm= 2>/dev/null || true)"
+            executable="${executable##*/}"
+            [[ "$executable" == "guard" ||
+                "$executable" == "agenticguard" ]] || continue
+            [[ "$command" == *" run "* ]] || continue
+        fi
+        [[ " ${pids[*]-} " == *" $pid "* ]] || pids+=("$pid")
+    done < <("$PGREP" -f "guard run" 2>/dev/null || true)
+
+    for pid in ${pids[@]+"${pids[@]}"}; do
+        "$KILL" -TERM "$pid" 2>/dev/null || true
+    done
+    for _ in {1..80}; do
+        local remaining=false
+        for pid in ${pids[@]+"${pids[@]}"}; do
+            if "$KILL" -0 "$pid" 2>/dev/null; then
+                remaining=true
+                break
+            fi
+        done
+        [[ "$remaining" == "false" ]] && break
+        sleep 0.25
+    done
+    for pid in ${pids[@]+"${pids[@]}"}; do
+        "$KILL" -KILL "$pid" 2>/dev/null || true
+    done
+    rm -f "$GUARD_PID_FILE"
+}
+
+validate_upstream_configuration() {
+    local gateway="${1//[[:space:]]/}"
+    local server_name="${2//[[:space:]]/}"
+    local host port
+    if [[ "$gateway" =~ ^\[([0-9A-Fa-f:.]+)\]:([0-9]+)$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+    elif [[ "$gateway" =~ ^([A-Za-z0-9][A-Za-z0-9._-]*):([0-9]+)$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+    else
+        echo "Gateway must be HOST:PORT or [IPv6]:PORT" >&2
+        return 1
+    fi
+    if [[ "$port" -lt 1 || "$port" -gt 65535 ]]; then
+        echo "Gateway port must be between 1 and 65535" >&2
+        return 1
+    fi
+    if [[ -n "$server_name" ]]; then
+        if [[ "${#server_name}" -gt 253 ||
+            ! "$server_name" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]; then
+            echo "TLS ServerName is invalid" >&2
+            return 1
+        fi
+    fi
+    UPSTREAM_HOST="$host"
+    UPSTREAM_PORT="$port"
+    UPSTREAM_SERVER_NAME="$server_name"
+}
+
+probe_upstream() {
+    local max_time="${1:-12}"
+    local server_name="${UPSTREAM_SERVER_NAME:-$UPSTREAM_HOST}"
+    local connect_host="$UPSTREAM_HOST"
+    if [[ "$connect_host" == *:* ]]; then
+        connect_host="[$connect_host]"
+    fi
+    if ! "$CURL" --noproxy '*' --silent --show-error --fail \
+        --connect-timeout 5 --max-time "$max_time" \
+        --cacert "$GUARD_TRANSPORT_CA" \
+        --cert "$GUARD_CLIENT_CERT" \
+        --key "$GUARD_CLIENT_KEY" \
+        --connect-to "$server_name:$UPSTREAM_PORT:$connect_host:$UPSTREAM_PORT" \
+        "https://$server_name:$UPSTREAM_PORT/healthz" >/dev/null; then
+        echo "Gateway endpoint failed mTLS health verification" >&2
+        return 1
+    fi
+}
+
+write_upstream_environment() {
+    local temporary
+    temporary="$(/usr/bin/mktemp "${ENV_FILE}.XXXXXX")" || return 1
+    if ! /usr/bin/awk \
+        -v gateway="$1" \
+        -v server_name="$2" '
+        BEGIN { quote = "\047"; seen_gateway = 0; seen_server = 0 }
+        /^GUARD_GATEWAY=/ {
+            print "GUARD_GATEWAY=" quote gateway quote
+            seen_gateway = 1
+            next
+        }
+        /^GUARD_GATEWAY_SERVER_NAME=/ {
+            print "GUARD_GATEWAY_SERVER_NAME=" quote server_name quote
+            seen_server = 1
+            next
+        }
+        { print }
+        END {
+            if (!seen_gateway) {
+                print "GUARD_GATEWAY=" quote gateway quote
+            }
+            if (!seen_server) {
+                print "GUARD_GATEWAY_SERVER_NAME=" quote server_name quote
+            }
+        }
+    ' "$ENV_FILE" >"$temporary"; then
+        rm -f "$temporary"
+        return 1
+    fi
+    if ! chmod 0600 "$temporary" || ! chown_root_owned "$temporary"; then
+        rm -f "$temporary"
+        return 1
+    fi
+    if ! /bin/bash -n "$temporary"; then
+        rm -f "$temporary"
+        echo "Generated Guard configuration is not valid shell syntax" >&2
+        return 1
+    fi
+    if ! cp -p "$ENV_FILE" "$UPSTREAM_ROLLBACK_FILE" || ! mv -f "$temporary" "$ENV_FILE"; then
+        rm -f "$temporary"
+        return 1
+    fi
+}
+
+restore_upstream_environment() {
+    if [[ -f "$UPSTREAM_ROLLBACK_FILE" ]]; then
+        cp -p "$UPSTREAM_ROLLBACK_FILE" "$ENV_FILE"
+        rm -f "$UPSTREAM_ROLLBACK_FILE"
+    fi
+}
+
+configure_upstream() {
+    local gateway="${1:-}"
+    local server_name="${2:-}"
+    gateway="${gateway//[[:space:]]/}"
+    server_name="${server_name//[[:space:]]/}"
+    if [[ -z "$gateway" ]]; then
+        echo "configure requires --gateway" >&2
+        return 64
+    fi
+    if [[ ! -r "$GUARD_TRANSPORT_CA" || ! -r "$GUARD_CLIENT_CERT" || ! -r "$GUARD_CLIENT_KEY" ]]; then
+        echo "CA/mTLS credentials are pending; import them before changing Gateway settings" >&2
+        return 2
+    fi
+    validate_upstream_configuration "$gateway" "$server_name" || return 1
+    probe_upstream || return 1
+    write_upstream_environment "$gateway" "$server_name" || return 1
+
+    stop_managed_guards || {
+        restore_upstream_environment
+        return 1
+    }
+    load_guard_arguments
+    if ! start_guard; then
+        restore_upstream_environment
+        stop_managed_guards || true
+        load_guard_arguments
+        start_guard direct || true
+        echo "Upstream configuration rolled back" >&2
+        return 1
+    fi
+    rm -f "$UPSTREAM_ROLLBACK_FILE"
+    echo "upstream configured: gateway=$gateway server_name=${server_name:-<derived>}"
+}
+
+if [[ "$(/usr/bin/id -u)" -ne 0 && "$TEST_ALLOW_NONROOT" != "true" ]]; then
+    echo "agenticguard-control must run as root" >&2
+    exit 77
+fi
+if [[ ! -x "$BIN" || ! -r "$ENV_FILE" ]]; then
+    echo "AgenticGuard installation is incomplete" >&2
+    exit 1
+fi
+
+mkdir -p "$RUNTIME_DIR" "$LOG_DIR"
+chmod 0700 "$RUNTIME_DIR"
+if [[ "${1:-}" == "recover-network" ]] &&
+    { control_operation_active || guard_startup_in_progress; }; then
+    # Recovery runs independently from launchd and must yield to an in-flight
+    # start/stop handoff before it attempts to acquire the same lifecycle lock.
+    exit 0
+fi
+case "${1:-}" in
+    start|quit|stop|recover-network|configure|import-credentials)
+        if ! acquire_control_lock; then
+            echo "another AgenticGuard lifecycle operation is active" >&2
+            exit 75
+        fi
+        ;;
+esac
+case "${1:-}" in
+    import-credentials|quit|stop|status|recover-network|clear-network|complete-access-onboarding)
+        load_guard_arguments true || true
+        ;;
+    *)
+        load_guard_arguments || exit 2
+        ;;
+esac
+
+case "${1:-}" in
+    start)
+        if ! guard_healthy; then
+            agenticguard_clear_pf_rules
+        fi
+        start_guard || exit 1
+        printf '1\n' >"$DESIRED_RUNNING_FILE"
+        record_guard_start_attempt
+        start_desktop_watchdog
+        ;;
+    quit|stop)
+        if [[ "${2:-}" == "--desktop-exited" ]]; then
+            stop_services true
+        else
+            stop_services false
+        fi
+        ;;
+    status)
+        guard_healthy && managed_process "$GUARD_PID_FILE"
+        ;;
+    clear-network)
+        agenticguard_clear_pf_rules
+        ;;
+    recover-network)
+        # A direct-routing Guard must remain alive to keep retrying the control
+        # plane while the platform or upstream network is unavailable.
+        if [[ "${GUARD_NETWORK_INTERCEPT:-true}" != "true" ]]; then
+            agenticguard_clear_pf_rules
+            clear_network_recovery_failures
+            exit 0
+        fi
+        # /healthz is the local MITM data-plane readiness signal. Platform
+        # reachability (/readyz) must not control PF: an unreachable management
+        # platform is an expected autonomous mode in which local MITM must keep
+        # classifying plaintext traffic and AI requests fall back directly.
+        guard_is_healthy=false
+        if guard_healthy; then
+            guard_is_healthy=true
+            rm -f "$GUARD_HEALTH_FAILURE_FILE"
+        else
+            health_failures=""
+            if [[ -r "$GUARD_HEALTH_FAILURE_FILE" ]]; then
+                health_failures="$(/usr/bin/tr -d '[:space:]' <"$GUARD_HEALTH_FAILURE_FILE" 2>/dev/null || true)"
+            fi
+            if [[ "$health_failures" =~ ^[0-9]+$ ]]; then
+                health_failures=$((health_failures + 1))
+            else
+                health_failures=1
+            fi
+            printf '%s\n' "$health_failures" >"$GUARD_HEALTH_FAILURE_FILE"
+            if [[ "$GUARD_HEALTH_FAILURE_THRESHOLD" =~ ^[1-9][0-9]*$ ]] &&
+                ((health_failures < GUARD_HEALTH_FAILURE_THRESHOLD)); then
+                exit 0
+            fi
+            rm -f "$GUARD_HEALTH_FAILURE_FILE"
+        fi
+        if [[ "$guard_is_healthy" != "true" ]]; then
+            # Restore native networking before doing anything that could race a
+            # dead or wedged Guard. Keep retrying a managed Guard, but do not
+            # create a restart loop after repeated quick failures.
+            agenticguard_clear_pf_rules
+            restore_system_proxies
+            if agenticguard_pf_anchor_active; then
+                record_network_recovery_failure
+                recovery_failures="$(
+                    /usr/bin/tr -d '[:space:]' <"$NETWORK_RECOVERY_FAILURE_FILE" 2>/dev/null || true
+                )"
+                if [[ "$recovery_failures" =~ ^[0-9]+$ ]] && [[ "$recovery_failures" -ge 5 ]]; then
+                    # Repeated failed checks can mean Guard is alive but wedged
+                    # in a kernel socket call. Stop it and retry PF cleanup from
+                    # an independent process before falling back to direct mode.
+                    echo "Guard local data path is unhealthy and PF cleanup failed repeatedly; stopping Guard" >&2
+                    record_promotion_failure
+                    stop_managed_guards || true
+                    agenticguard_clear_pf_rules
+                fi
+                exit 0
+            fi
+            clear_network_recovery_failures
+            if promotion_backoff_active; then
+                exit 0
+            fi
+            if guard_recently_restarted; then
+                record_promotion_failure
+                exit 0
+            fi
+            # The persisted desired-running lease is used by both GUI and
+            # headless hosts. An explicit quit/stop deletes it before removing
+            # Guard, so recovery can safely restart Guard through this full
+            # controller path without requiring a Desktop process.
+            if guard_desired_running; then
+                echo "Guard local data path is unavailable; restarting managed Guard" >&2
+                load_guard_arguments true || exit 2
+                if ! start_guard; then
+                    record_promotion_failure
+                    exit 1
+                fi
+                printf '1\n' >"$DESIRED_RUNNING_FILE"
+                record_guard_start_attempt
+            fi
+            exit 0
+        fi
+        if [[ "$guard_is_healthy" == "true" ]] &&
+            ! guard_network_intercept_configured; then
+            if ! guard_ca_trusted; then
+                agenticguard_clear_pf_rules
+                restore_system_proxies
+                clear_network_recovery_failures
+                exit 0
+            fi
+            if promotion_backoff_active; then
+                exit 0
+            fi
+            # A management outage is not a reason to stay in direct-only mode.
+            # start_guard auto performs a platform probe when reachable and
+            # otherwise starts autonomous local interception immediately.
+            echo "Starting managed local interception" >&2
+            stop_managed_guards || exit 1
+            agenticguard_clear_pf_rules
+            start_guard || exit 1
+            printf '1\n' >"$DESIRED_RUNNING_FILE"
+            record_guard_start_attempt
+            exit 0
+        fi
+        if ! guard_ca_trusted; then
+            agenticguard_clear_pf_rules
+            restore_system_proxies
+            clear_network_recovery_failures
+            echo "MITM CA trust is unavailable; disabling managed interception" >&2
+            exit 0
+        fi
+        if guard_network_intercept_configured; then
+            if ! agenticguard_pf_anchor_active; then
+                # VPN/system-network changes can briefly flush a child anchor.
+                # Guard already reconciles PF drift itself, so do not destroy
+                # a healthy process on the first missed observation. Escalate
+                # only after consecutive recovery checks still find it absent.
+                missing=""
+                if [[ -r "$PF_ANCHOR_MISSING_FILE" ]]; then
+                    missing="$(/usr/bin/tr -d '[:space:]' <"$PF_ANCHOR_MISSING_FILE")"
+                fi
+                if [[ "$missing" =~ ^[0-9]+$ ]]; then
+                    missing=$((missing + 1))
+                else
+                    missing=1
+                fi
+                printf '%s\n' "$missing" >"$PF_ANCHOR_MISSING_FILE"
+                if ((missing < PF_REPAIR_THRESHOLD)); then
+                    exit 0
+                fi
+                rm -f "$PF_ANCHOR_MISSING_FILE"
+                echo "Managed PF anchor is inactive; restarting Guard interception" >&2
+                stop_managed_guards || exit 1
+                agenticguard_clear_pf_rules
+                if ! start_guard; then
+                    record_promotion_failure
+                    exit 1
+                fi
+                printf '1\n' >"$DESIRED_RUNNING_FILE"
+                record_guard_start_attempt
+                clear_network_recovery_failures
+                exit 0
+            fi
+            rm -f "$PF_ANCHOR_MISSING_FILE"
+            if network_path_probe_due && ! guard_recently_restarted; then
+                if ! guard_recovery_transparent_path_probe ||
+                    ! guard_recovery_system_proxy_path_probe; then
+                    # External probe availability is not authoritative: a slow
+                    # public or user-managed proxy target must never tear down
+                    # a healthy local Guard/PF path. Throttle the next probe,
+                    # keep the current listener, and let HTTP health plus the
+                    # independent network fence handle real local failures.
+                    printf '%s\n' "$(/bin/date +%s)" >"$NETWORK_PATH_PROBE_FILE"
+                    echo "External data-path probe failed; keeping Guard/PF active" >&2
+                    exit 0
+                fi
+                clear_network_recovery_failures
+                record_network_path_probe_success
+            fi
+            exit 0
+        fi
+
+        # Local Guard readiness was true, but capture is not configured. Clear
+        # stale PF state and retry safely when rules cannot be removed.
+        agenticguard_clear_pf_rules
+        if agenticguard_pf_anchor_active; then
+            record_network_recovery_failure
+            recovery_failures="$(
+                /usr/bin/tr -d '[:space:]' <"$NETWORK_RECOVERY_FAILURE_FILE" 2>/dev/null || true
+            )"
+            if [[ "$recovery_failures" =~ ^[0-9]+$ ]] && [[ "$recovery_failures" -ge 5 ]]; then
+                # Repeated failed checks can mean Guard is alive but wedged in
+                # a kernel socket call. Stop managed Guard processes so
+                # user-space sockets are released, then clear PF again from a
+                # clean process boundary. Healthy/ready checks reset the count.
+                record_promotion_failure
+                stop_managed_guards || true
+                agenticguard_clear_pf_rules
+            fi
+        else
+            clear_network_recovery_failures
+        fi
+        ;;
+    complete-access-onboarding)
+        complete_access_onboarding "${2:-}"
+        ;;
+    configure)
+        shift
+        gateway=""
+        server_name=""
+        while [[ "$#" -gt 0 ]]; do
+            case "$1" in
+                --gateway)
+                    [[ "$#" -ge 2 ]] || usage
+                    gateway="$2"
+                    shift 2
+                    ;;
+                --server-name)
+                    [[ "$#" -ge 2 ]] || usage
+                    server_name="$2"
+                    shift 2
+                    ;;
+                *)
+                    usage
+                    ;;
+            esac
+        done
+        configure_upstream "$gateway" "$server_name"
+        ;;
+    import-credentials)
+        shift
+        ca_file=""
+        mtls_file=""
+        while [[ "$#" -gt 0 ]]; do
+            case "$1" in
+                --ca)
+                    [[ "$#" -ge 2 ]] || usage
+                    ca_file="$2"
+                    shift 2
+                    ;;
+                --mtls)
+                    [[ "$#" -ge 2 ]] || usage
+                    mtls_file="$2"
+                    shift 2
+                    ;;
+                *) usage ;;
+            esac
+        done
+        import_credentials "$ca_file" "$mtls_file"
+        ;;
+    *)
+        usage
+        ;;
+esac

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><style>
+:root{color-scheme:light dark;--text:#1d1d1f;--selection:#1769d2}@media (prefers-color-scheme:dark){:root{--text:#f4f5f7;--selection:#4b93ef}}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.62;color:var(--text);background:transparent;margin:22px 26px;font-synthesis:none}::selection{background:var(--selection);color:#fff}
+h3{font-size:16px;margin:18px 0 8px}code{font-family:ui-monospace,Menlo,monospace}
+</style></head>
+<body>
+<h3>将清理</h3>
+<ul>
+<li>launchd 系统服务及 plist；</li>
+<li>仅当本机 <code>runtime/pf-anchor</code> 租约有效时，清理租约指定的当前终端
+<code>com.apple/agenticguard-&lt;16 位终端哈希&gt;</code> PF 锚点；不按固定共享名称
+或通配方式清理其他 PF 策略；</li>
+<li>guard 程序、mTLS 配置和证书副本；</li>
+<li>guard 状态、日志和安装清单；</li>
+<li>Desktop 导入的 CA bundle、所有名称为 <code>AgenticGuard MITM Root CA</code> 的系统根 CA，以及导入时登记的 Transport Root CA；</li>
+<li>pkgutil 安装回执。</li>
+</ul>
+<h3>不会清理</h3>
+<p>gateway 服务器的 PKI 私钥、远端审计日志以及其他软件的根证书不会被删除。</p>
+</body></html>
