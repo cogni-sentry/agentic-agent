@@ -276,6 +276,7 @@ async fn import_credentials(package_bytes: Vec<u8>, password: String) -> Result<
 }
 
 #[tauri::command]
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 async fn run_user_asset_scan(mode: Option<String>) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
