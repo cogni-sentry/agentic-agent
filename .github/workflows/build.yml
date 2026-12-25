@@ -24,19 +24,15 @@ jobs:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    # GitHub's hosted macOS pool may cancel queued jobs before runner
-    # assignment. Keep macOS test signal visible without blocking pushes.
-    continue-on-error: ${{ matrix.advisory }}
+    # GitHub-hosted macOS capacity can cancel queued jobs before runner
+    # assignment. Keep push CI deterministic; release.yml still requires a
+    # macOS test and installer build before publishing.
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            advisory: false
-          - os: macos-26
-            advisory: true
-          - os: windows-latest
-            advisory: false
+        os:
+          - ubuntu-24.04
+          - windows-latest
 
     steps:
       - name: Checkout
@@ -83,7 +79,6 @@ jobs:
     needs: test
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    continue-on-error: ${{ matrix.advisory }}
     strategy:
       fail-fast: false
       matrix:
@@ -91,15 +86,9 @@ jobs:
           - platform: linux
             os: ubuntu-24.04
             guard_output: bin/guard-linux
-            advisory: false
-          - platform: macos
-            os: macos-26
-            guard_output: bin/guard-macos
-            advisory: true
           - platform: windows
             os: windows-latest
             guard_output: bin/guard-windows.exe
-            advisory: false
 
     steps:
       - name: Checkout
