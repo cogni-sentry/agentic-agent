@@ -4,16 +4,28 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing version tag to package (for example, v0.0.2)"
+        required: true
+        type: string
+      macos_runner:
+        description: "GitHub-hosted macOS runner label"
+        required: false
+        default: macos-15-intel
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.release_tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
   CI: "true"
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
 
 jobs:
   validate:
@@ -27,6 +39,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v5
@@ -49,7 +63,7 @@ jobs:
           WINDOWS_SIGNING_CERTIFICATE_PFX: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PFX }}
           WINDOWS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PASSWORD }}
         run: |
-          release_tag="${GITHUB_REF_NAME:-}"
+          release_tag="${RELEASE_TAG:-}"
           if [[ ! "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::Release tag '${release_tag:-<unknown>}' must be a Semantic Version prefixed with v (for example, v0.0.1)"
             exit 1
@@ -90,7 +104,7 @@ jobs:
         env:
           RELEASE_SIGNING_ENABLED: ${{ vars.RELEASE_SIGNING_ENABLED }}
         run: |
-          echo "version=${GITHUB_REF_NAME#v}" >> "${GITHUB_OUTPUT}"
+          echo "version=${RELEASE_TAG#v}" >> "${GITHUB_OUTPUT}"
           if [[ "${RELEASE_SIGNING_ENABLED:-false}" == "true" ]]; then
             echo "signed=true" >> "${GITHUB_OUTPUT}"
           else
@@ -105,14 +119,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-24.04
-          - macos-26
-          - windows-latest
+        include:
+          - os: ubuntu-24.04
+          - os: ${{ inputs.macos_runner || 'macos-15-intel' }}
+          - os: windows-latest
 
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Set up Go
         uses: actions/setup-go@v6
@@ -156,6 +172,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Set up Go
         uses: actions/setup-go@v6
@@ -209,12 +227,14 @@ jobs:
     needs:
       - validate
       - test
-    runs-on: macos-26
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     timeout-minutes: 60
 
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Set up Go
         uses: actions/setup-go@v6
@@ -344,6 +364,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Set up Go
         uses: actions/setup-go@v6
@@ -507,16 +529,16 @@ jobs:
             title="${title} (Unsigned Preview)"
           fi
 
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
             if [[ "${SIGNED}" != "true" ]]; then
-              gh release edit "${GITHUB_REF_NAME}" \
+              gh release edit "${RELEASE_TAG}" \
                 --title "${title}" \
                 --prerelease
             fi
           else
             release_args=(
-              "${GITHUB_REF_NAME}"
+              "${RELEASE_TAG}"
               release-assets/*
               --verify-tag
               --title "${title}"
