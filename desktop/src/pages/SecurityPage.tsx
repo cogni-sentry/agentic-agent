@@ -1,6 +1,8 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type MouseEvent } from "react";
+import { SecurityFindingDetailPage } from "./SecurityFindingDetailPage";
 import { Pagination } from "../components/Primitives";
 import { relativeTime } from "../lib";
+import type { AlertDisposition } from "../alertDispositions";
 import {
   filterSecurityFindings,
   securityCenter,
@@ -21,47 +23,66 @@ const securityTabLabels: Record<SecurityTab, string> = {
   platform: "综合分析",
 };
 
-function FindingCard({ finding }: { finding: SecurityFinding }) {
+function FindingCard({
+  finding,
+  onOpen,
+}: {
+  finding: SecurityFinding;
+  onOpen: () => void;
+}) {
+  const open = (event: MouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault();
+    onOpen();
+  };
   return (
     <article className={`security-finding security-finding-${finding.level}`} data-testid={`security-finding-${finding.source}`}>
-      <header>
-        <div className="security-finding-labels">
-          <span className={`security-source-badge source-${finding.source}`}>{securityTabLabels[finding.source]}</span>
-          <span className={`security-level-badge level-${finding.level}`}>{securityLevelLabel(finding.level)}</span>
+      <a
+        className="security-finding-link"
+        href={`/security?alert=${encodeURIComponent(finding.id)}`}
+        onClick={open}
+        aria-label={`查看告警详细说明：${finding.title}`}
+        data-testid="security-finding-open"
+      >
+        <header>
+          <div className="security-finding-labels">
+            <span className={`security-source-badge source-${finding.source}`}>{securityTabLabels[finding.source]}</span>
+            <span className={`security-level-badge level-${finding.level}`}>{securityLevelLabel(finding.level)}</span>
+          </div>
+          {finding.timestamp ? <time dateTime={finding.timestamp}>{relativeTime(finding.timestamp)}</time> : null}
+        </header>
+        <h3>{finding.title}</h3>
+        <p className="security-finding-subject">{finding.subject}</p>
+        {finding.matchedText ? (
+          <div className="security-finding-match">
+            <span>
+              {finding.source === "platform" ? "综合分析引用的内容" : "本机保存的原始内容"}
+              （未脱敏）
+            </span>
+            <pre>{finding.matchedText}</pre>
+          </div>
+        ) : null}
+        <div className="security-finding-story">
+          <div>
+            <span>发现什么</span>
+            <p>{finding.summary}</p>
+          </div>
+          <div>
+            <span>这意味着什么</span>
+            <p>{finding.impact}</p>
+          </div>
+          <div className="security-finding-action">
+            <span>建议</span>
+            <p>{finding.recommendation}</p>
+          </div>
         </div>
-        {finding.timestamp ? <time dateTime={finding.timestamp}>{relativeTime(finding.timestamp)}</time> : null}
-      </header>
-      <h3>{finding.title}</h3>
-      <p className="security-finding-subject">{finding.subject}</p>
-      {finding.matchedText ? (
-        <div className="security-finding-match">
+        <div className="security-finding-open-row">
           <span>
-            {finding.source === "platform" ? "综合分析引用的内容" : "本机保存的原始内容"}
-            （未脱敏）
+            查看完整说明与核验依据
+            <i>{finding.evidence.length} 项依据</i>
           </span>
-          <pre>{finding.matchedText}</pre>
+          <strong>查看详情 <b aria-hidden="true">→</b></strong>
         </div>
-      ) : null}
-      <div className="security-finding-story">
-        <div>
-          <span>发现什么</span>
-          <p>{finding.summary}</p>
-        </div>
-        <div>
-          <span>这意味着什么</span>
-          <p>{finding.impact}</p>
-        </div>
-        <div className="security-finding-action">
-          <span>建议</span>
-          <p>{finding.recommendation}</p>
-        </div>
-      </div>
-      <div className="security-finding-evidence">
-        <strong>
-          查看依据 · {finding.source === "platform" ? "综合分析结果与原始证据" : "本机保存的证据"}
-        </strong>
-        <ul>{finding.evidence.map(item => <li key={item}>{item}</li>)}</ul>
-      </div>
+      </a>
     </article>
   );
 }
@@ -112,12 +133,31 @@ function SourceCard({
 
 export function SecurityPage({
   snapshot,
+  visibleSnapshot,
   onOpenApps,
+  selectedAlertId,
+  onOpenAlert,
+  onCloseAlert,
+  onDisposeAlert,
 }: {
   snapshot: Snapshot;
+  visibleSnapshot?: Snapshot;
   onOpenApps: () => void;
+  selectedAlertId?: string;
+  onOpenAlert: (finding: SecurityFinding) => void;
+  onCloseAlert: () => void;
+  onDisposeAlert: (finding: SecurityFinding, status: AlertDisposition) => void;
 }) {
-  const center = useMemo(() => securityCenter(snapshot), [snapshot]);
+  const center = useMemo(
+    () => securityCenter(visibleSnapshot || snapshot),
+    [snapshot, visibleSnapshot],
+  );
+  const selectedFinding = useMemo(
+    () => selectedAlertId
+      ? securityCenter(snapshot).findings.find(finding => finding.id === selectedAlertId)
+      : undefined,
+    [selectedAlertId, snapshot],
+  );
   const [tab, setTab] = useState<SecurityTab>("overview");
   const [query, setQuery] = useState("");
   const [level, setLevel] = useState<SecurityLevelFilter>("all");
@@ -176,6 +216,16 @@ export function SecurityPage({
     setLevel("all");
     setPage(1);
   };
+
+  if (selectedAlertId) {
+    return (
+      <SecurityFindingDetailPage
+        finding={selectedFinding}
+        onBack={onCloseAlert}
+        onDispose={onDisposeAlert}
+      />
+    );
+  }
 
   return (
     <div className="consumer-page activity-page security-page" data-testid="page-security">
@@ -293,7 +343,13 @@ export function SecurityPage({
       {visible.length ? (
         <>
           <div className="security-findings">
-            {visible.map(finding => <FindingCard finding={finding} key={finding.id} />)}
+            {visible.map(finding => (
+              <FindingCard
+                finding={finding}
+                onOpen={() => onOpenAlert(finding)}
+                key={finding.id}
+              />
+            ))}
           </div>
           <div className="security-pagination">
             <Pagination

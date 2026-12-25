@@ -11,6 +11,12 @@ export type SecurityLevel = "high" | "medium" | "attention" | "low";
 
 export type SecurityFinding = {
   id: string;
+  /**
+   * Stable identity for the underlying issue. Deleting an alert only hides its
+   * current id, while a false-positive decision suppresses later occurrences
+   * with the same key.
+   */
+  suppressionKey: string;
   source: SecuritySource;
   level: SecurityLevel;
   title: string;
@@ -238,6 +244,7 @@ function regexFinding(
     : undefined;
   return {
     id: `regex:${evidenceID}`,
+    suppressionKey: `regex:${evidenceID}`,
     source: "regex",
     level,
     title: `${app} 的${direction === "发送请求" ? "发送" : "接收"}内容命中“${category}”规则`,
@@ -281,6 +288,7 @@ function incompleteRegexFinding(
   const app = session.process.name || session.source || "AI 应用";
   return {
     id: `regex-incomplete:${session.id}:${direction}`,
+    suppressionKey: `regex-incomplete:${session.id}:${direction}`,
     source: "regex",
     level: "attention",
     title: `${app} 的一段${direction === "发送请求" ? "发送内容" : "返回内容"}没有完成规则检查`,
@@ -345,6 +353,7 @@ function skillFinding(
   if (status === "error" || status === "failed" || status === "too_large") {
     return {
       id: `skill-status:${item.skill_id}`,
+      suppressionKey: `skill:${item.skill_id}`,
       source: "skill",
       level: "attention",
       title: `“${name}”没有完成安全检查`,
@@ -359,6 +368,7 @@ function skillFinding(
   if (!["medium", "high", "critical"].includes(risk)) return undefined;
   return {
     id: `skill-risk:${item.skill_id}`,
+    suppressionKey: `skill:${item.skill_id}`,
     source: "skill",
     level: risk === "high" || risk === "critical" ? "high" : "medium",
     title: `“${name}”的 AI 技能检查需要确认`,
@@ -493,8 +503,15 @@ function platformFinding(item: PlatformAuditResult, session?: Session): Security
         ? `目标：${target} · 应用名称未保留`
         : "未保留应用与目标信息";
   const recommendation = platformRecommendation(issueText, categories, level);
+  const suppressionKey = `platform:${evidenceFingerprint([
+    level,
+    subject,
+    title,
+    [...categories].sort().join(","),
+  ].join("\0"))}`;
   return {
     id: `platform:${item.id}`,
+    suppressionKey,
     source: "platform",
     level,
     title,
@@ -617,8 +634,7 @@ function sourceUpdated(values: Array<string | undefined>): string | undefined {
 }
 
 export function securityCenter(snapshot: Snapshot): SecurityCenter {
-  const findings: SecurityFinding[] = [];
-  let regexHits = 0;
+  const rawFindings: SecurityFinding[] = [];
   let regexChecked = 0;
   let regexIncomplete = 0;
   let regexUpdated: string | undefined;
@@ -642,7 +658,7 @@ export function securityCenter(snapshot: Snapshot): SecurityCenter {
       if (result.status === "complete") regexChecked += 1;
       else {
         regexIncomplete += 1;
-        findings.push(incompleteRegexFinding(session, direction, result));
+        rawFindings.push(incompleteRegexFinding(session, direction, result));
       }
       for (const match of result.matches || []) {
         // Older rules over-matched technical integers, source-code mentions
@@ -692,8 +708,7 @@ export function securityCenter(snapshot: Snapshot): SecurityCenter {
     }
   }
   for (const [key, group] of regexGroups) {
-    regexHits += 1;
-    findings.push(regexFinding(
+    rawFindings.push(regexFinding(
       group.session,
       group.direction,
       group.match,
@@ -705,26 +720,15 @@ export function securityCenter(snapshot: Snapshot): SecurityCenter {
 
   const names = skillNames(snapshot);
   const skillItems = snapshot.skill_scan.items || [];
-  const skillAttention = skillItems.filter(item => {
-    const risk = normalizeRisk(item.risk_level);
-    const status = normalizeRisk(item.status);
-    if (["error", "failed", "too_large"].includes(status)) return false;
-    return ["high", "medium", "critical"].includes(risk);
-  }).length;
   let skillLastUpdated: string | undefined;
   for (const item of skillItems) {
     skillLastUpdated = sourceUpdated([skillLastUpdated, item.scanned_at || item.updated_at]);
     const finding = skillFinding(item, names.get(item.path));
-    if (finding) findings.push(finding);
+    if (finding) rawFindings.push(finding);
   }
 
   const sessionsByID = new Map(snapshot.sessions.map(session => [session.id, session]));
   const platformItems = snapshot.platform_audit?.items || [];
-  const platformIncomplete = platformItems.filter(item => platformLevel(item) === "attention").length;
-  const platformAttention = platformItems.filter(item => {
-    const level = platformLevel(item);
-    return level === "high" || level === "medium";
-  }).length;
   const groupedPlatform = new Map<string, { finding: SecurityFinding; count: number }>();
   for (const item of platformItems) {
     const session = item.flow_id ? sessionsByID.get(item.flow_id) : undefined;
@@ -756,20 +760,39 @@ export function securityCenter(snapshot: Snapshot): SecurityCenter {
         `出现次数：${group.count} 次（相同问题、应用目标和处理结果）`,
       ];
     }
-    findings.push(group.finding);
+    rawFindings.push(group.finding);
   }
 
+  const suppressedIDs = new Set(snapshot.suppressed_security_finding_ids || []);
+  const suppressedKeys = new Set(snapshot.suppressed_security_finding_keys || []);
+  const findings = rawFindings.filter(finding => (
+    !suppressedIDs.has(finding.id) && !suppressedKeys.has(finding.suppressionKey)
+  ));
   const levelRank: Record<SecurityLevel, number> = { high: 0, medium: 1, attention: 2, low: 3 };
   findings.sort((left, right) => (
     levelRank[left.level] - levelRank[right.level]
     || new Date(right.timestamp || 0).getTime() - new Date(left.timestamp || 0).getTime()
   ));
   const skillChecked = snapshot.skill_scan.scanned + (snapshot.skill_scan.partial || 0);
-  const skillIncomplete = (snapshot.skill_scan.errors || 0) + (snapshot.skill_scan.too_large || 0);
   const platformReviewed = platformItems.filter(item => platformLevel(item) !== "attention").length;
   const high = findings.filter(finding => finding.level === "high").length;
   const medium = findings.filter(finding => finding.level === "medium").length;
-  const incomplete = regexIncomplete + skillIncomplete + platformIncomplete;
+  const visibleRegexHits = findings.filter(finding => finding.source === "regex" && finding.level !== "attention").length;
+  const visibleSkillAttention = findings.filter(finding => (
+    finding.source === "skill" && (finding.level === "high" || finding.level === "medium")
+  )).length;
+  const visiblePlatformGroups = [...groupedPlatform.values()].filter(group => (
+    !suppressedIDs.has(group.finding.id) && !suppressedKeys.has(group.finding.suppressionKey)
+  ));
+  const visiblePlatformAttention = visiblePlatformGroups
+    .filter(group => group.finding.level === "high" || group.finding.level === "medium")
+    .reduce((total, group) => total + group.count, 0);
+  const visiblePlatformIncomplete = visiblePlatformGroups
+    .filter(group => group.finding.level === "attention")
+    .reduce((total, group) => total + group.count, 0);
+  const incomplete = findings.filter(finding => (
+    finding.level === "attention" && finding.source !== "platform"
+  )).length + visiblePlatformIncomplete;
 
   return {
     findings,
@@ -779,9 +802,9 @@ export function securityCenter(snapshot: Snapshot): SecurityCenter {
         label: sourceLabels.regex,
         total: regexChecked + regexIncomplete,
         checked: regexChecked,
-        needsAttention: regexHits,
-        incomplete: regexIncomplete,
-        findingCount: regexHits + regexIncomplete,
+        needsAttention: visibleRegexHits,
+        incomplete: findings.filter(finding => finding.source === "regex" && finding.level === "attention").length,
+        findingCount: findings.filter(finding => finding.source === "regex").length,
         lastUpdated: regexUpdated,
       },
       {
@@ -789,9 +812,9 @@ export function securityCenter(snapshot: Snapshot): SecurityCenter {
         label: sourceLabels.skill,
         total: snapshot.skill_scan.total,
         checked: skillChecked,
-        needsAttention: skillAttention,
-        incomplete: skillIncomplete,
-        findingCount: skillAttention + skillIncomplete,
+        needsAttention: visibleSkillAttention,
+        incomplete: findings.filter(finding => finding.source === "skill" && finding.level === "attention").length,
+        findingCount: findings.filter(finding => finding.source === "skill").length,
         lastUpdated: sourceUpdated([skillLastUpdated, snapshot.skill_scan.last_sync]),
       },
       {
@@ -799,9 +822,9 @@ export function securityCenter(snapshot: Snapshot): SecurityCenter {
         label: sourceLabels.platform,
         total: platformItems.length,
         checked: platformReviewed,
-        needsAttention: platformAttention,
-        incomplete: platformIncomplete,
-        findingCount: groupedPlatform.size,
+        needsAttention: visiblePlatformAttention,
+        incomplete: visiblePlatformIncomplete,
+        findingCount: findings.filter(finding => finding.source === "platform").length,
         lastUpdated: sourceUpdated([snapshot.platform_audit?.last_sync, ...platformItems.map(item => item.audited_at)]),
       },
     ],
@@ -809,7 +832,7 @@ export function securityCenter(snapshot: Snapshot): SecurityCenter {
       attention: findings.filter(finding => finding.level === "high" || finding.level === "medium" || finding.level === "attention").length,
       high,
       medium,
-      regexHits,
+      regexHits: visibleRegexHits,
       skillChecked,
       skillTotal: snapshot.skill_scan.total,
       platformReviewed,

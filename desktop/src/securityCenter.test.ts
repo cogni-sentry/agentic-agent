@@ -648,4 +648,52 @@ describe("security center", () => {
     const source = securityCenter(value).sources.find(item => item.source === "skill");
     expect(source).toMatchObject({ needsAttention: 0, incomplete: 1, findingCount: 1 });
   });
+
+  it("removes a deleted alert from findings, source counts and attention totals", () => {
+    const value = snapshot();
+    const before = securityCenter(value);
+    const target = before.findings.find(finding => finding.source === "regex");
+    if (!target) throw new Error("regex finding fixture is missing");
+
+    const after = securityCenter({
+      ...value,
+      suppressed_security_finding_ids: [target.id],
+    });
+
+    expect(after.findings.some(finding => finding.id === target.id)).toBe(false);
+    expect(after.stats.regexHits).toBe(before.stats.regexHits - 1);
+    expect(after.sources.find(source => source.source === "regex")?.findingCount).toBe(
+      (before.sources.find(source => source.source === "regex")?.findingCount || 0) - 1,
+    );
+  });
+
+  it("suppresses the same false-positive issue when a later platform result has a new id", () => {
+    const value = snapshot();
+    const before = securityCenter(value);
+    const target = before.findings.find(finding => finding.source === "platform");
+    const platformResult = value.platform_audit?.items?.[0];
+    if (!target || !platformResult) throw new Error("platform finding fixture is missing");
+
+    const laterOccurrence: Snapshot = {
+      ...value,
+      platform_audit: {
+        items: [{
+          ...platformResult,
+          id: "platform-new-delivery",
+          audited_at: "2026-12-19T08:00:00Z",
+        }],
+      },
+    };
+    const unsuppressed = securityCenter(laterOccurrence);
+    expect(unsuppressed.findings.find(finding => finding.source === "platform")?.suppressionKey).toBe(
+      target.suppressionKey,
+    );
+
+    const suppressed = securityCenter({
+      ...laterOccurrence,
+      suppressed_security_finding_keys: [target.suppressionKey],
+    });
+    expect(suppressed.findings.some(finding => finding.source === "platform")).toBe(false);
+    expect(suppressed.findings.find(finding => finding.source === "platform")).toBeUndefined();
+  });
 });

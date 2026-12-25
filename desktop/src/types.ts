@@ -499,6 +499,9 @@ export type PlatformAuditResult = {
 export type Snapshot = {
   program_scan_at?: string;
   generated_at: string;
+  /** Client-side overlay for alerts the user removed or marked as a false positive. */
+  suppressed_security_finding_ids?: string[];
+  suppressed_security_finding_keys?: string[];
   guard: {
     pid: number;
     ready: boolean;

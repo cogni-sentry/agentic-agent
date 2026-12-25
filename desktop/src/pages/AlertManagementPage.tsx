@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
+import { AlertDispositionActions } from "../components/AlertDispositionActions";
 import { Pagination } from "../components/Primitives";
 import { relativeTime } from "../lib";
+import type { AlertDisposition } from "../alertDispositions";
 import {
   filterSecurityFindings,
   securityCenter,
@@ -37,7 +39,13 @@ function alertStatusLabel(status: Exclude<AlertStatus, "all">): string {
   return status === "open" ? "待处理" : status === "incomplete" ? "待补检查" : "一般提示";
 }
 
-export function AlertManagementPage({ snapshot }: { snapshot: Snapshot }) {
+export function AlertManagementPage({
+  snapshot,
+  onDispose,
+}: {
+  snapshot: Snapshot;
+  onDispose: (finding: SecurityFinding, status: AlertDisposition) => void;
+}) {
   const center = useMemo(() => securityCenter(snapshot), [snapshot]);
   const [query, setQuery] = useState("");
   const [source, setSource] = useState<SecuritySource | "all">("all");
@@ -170,6 +178,16 @@ export function AlertManagementPage({ snapshot }: { snapshot: Snapshot }) {
                         <span>可核验证据</span>
                         {finding.matchedText ? <pre>{finding.matchedText}</pre> : null}
                         <ul>{finding.evidence.map(item => <li key={item}>{item}</li>)}</ul>
+                      </div>
+                      <div className="wide alert-management-disposition">
+                        <div>
+                          <span>处置告警</span>
+                          <p>标为误报后，同一问题以后不再提示；删除只移除当前告警，不删除会话或停止保护。</p>
+                        </div>
+                        <AlertDispositionActions
+                          compact
+                          onDispose={status => onDispose(finding, status)}
+                        />
                       </div>
                     </div>
                   ) : null}

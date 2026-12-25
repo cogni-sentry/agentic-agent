@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   completeMacOSAccessOnboarding,
   configureUpstream,
@@ -9,8 +9,16 @@ import {
   openFullDiskAccessSettings,
   runUserAssetScan,
 } from "./api";
+import {
+  applyAlertDispositions,
+  readAlertDispositions,
+  saveAlertDispositions,
+  setAlertDisposition,
+  type AlertDisposition,
+} from "./alertDispositions";
 import { consumerProtectionState, recommendedProtection } from "./consumer";
 import { securityNavigationCount } from "./securityOverview";
+import type { SecurityFinding } from "./securityCenter";
 import { relativeTime } from "./lib";
 import type { Asset, ReproxyResult, Snapshot } from "./types";
 import { useGuard } from "./useGuard";
@@ -74,6 +82,11 @@ function locationForPath(pathname: string): AppLocation {
   return { area: "consumer", consumerPage: "home" };
 }
 
+function alertIDForLocation(): string {
+  if (window.location.pathname !== "/security") return "";
+  return new URLSearchParams(window.location.search).get("alert") || "";
+}
+
 function pathForLocation(area: AppArea, consumerPage: ConsumerPage, advancedPage: AdvancedPage): string {
   if (area === "consumer") {
     if (consumerPage === "apps") return "/apps";
@@ -98,6 +111,8 @@ export default function App() {
   const [selectedAsset, setSelectedAsset] = useState("");
   const [runtimeView, setRuntimeView] = useState<RuntimeView>(initialLocation.advancedPage === "runtime" ? "sessions" : "agents");
   const [runtimeAsset, setRuntimeAsset] = useState("");
+  const [selectedAlertId, setSelectedAlertId] = useState(alertIDForLocation);
+  const [alertDispositions, setAlertDispositions] = useState(readAlertDispositions);
   const [theme, setTheme] = useState(() => localStorage.getItem("agenticguard-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
   const [locale, setLocaleState] = useState<AppLocale>(() => readLocale());
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -109,6 +124,10 @@ export default function App() {
   const [userScanRequest, setUserScanRequest] = useState(0);
   const userScanRunning = useRef(false);
   const contentRef = useRef<HTMLDivElement>(null);
+  const visibleSnapshot = useMemo(
+    () => snapshot ? applyAlertDispositions(snapshot, alertDispositions) : snapshot,
+    [alertDispositions, snapshot],
+  );
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -120,15 +139,30 @@ export default function App() {
   }, [locale]);
 
   useEffect(() => {
+    saveAlertDispositions(alertDispositions);
+  }, [alertDispositions]);
+
+  useEffect(() => {
+    const syncDispositions = () => setAlertDispositions(readAlertDispositions());
+    window.addEventListener("storage", syncDispositions);
+    return () => window.removeEventListener("storage", syncDispositions);
+  }, []);
+
+  useEffect(() => {
     contentRef.current?.scrollTo({ top: 0 });
-  }, [area, advancedPage, consumerPage]);
+  }, [area, advancedPage, consumerPage, selectedAlertId]);
 
   useEffect(() => {
     if (isTauri) return;
     const restoreLocation = () => {
       const restored = locationForPath(window.location.pathname);
       setArea(restored.area);
-      if (restored.area === "consumer") setConsumerPage(restored.consumerPage || "home");
+      if (restored.area === "consumer") {
+        setConsumerPage(restored.consumerPage || "home");
+        setSelectedAlertId(alertIDForLocation());
+      } else {
+        setSelectedAlertId("");
+      }
       if (restored.area === "advanced") {
         setAdvancedPage(restored.advancedPage || "policy");
         if (restored.advancedPage === "runtime") setRuntimeView("sessions");
@@ -280,15 +314,26 @@ export default function App() {
     window.setTimeout(() => setToasts(current => current.filter(item => item.id !== id)), 4500);
   };
 
-  const syncPath = (nextArea: AppArea, nextConsumer: ConsumerPage, nextAdvanced: AdvancedPage) => {
+  const syncPath = (
+    nextArea: AppArea,
+    nextConsumer: ConsumerPage,
+    nextAdvanced: AdvancedPage,
+    nextAlertId = "",
+  ) => {
     if (isTauri) return;
-    const nextPath = pathForLocation(nextArea, nextConsumer, nextAdvanced);
-    if (window.location.pathname !== nextPath) window.history.pushState({}, "", nextPath);
+    const basePath = pathForLocation(nextArea, nextConsumer, nextAdvanced);
+    const nextPath = nextAlertId
+      ? `${basePath}?alert=${encodeURIComponent(nextAlertId)}`
+      : basePath;
+    if (`${window.location.pathname}${window.location.search}` !== nextPath) {
+      window.history.pushState({}, "", nextPath);
+    }
   };
 
   const navigateConsumer = (next: ConsumerPage) => {
     setArea("consumer");
     setConsumerPage(next);
+    setSelectedAlertId("");
     syncPath("consumer", next, advancedPage);
   };
 
@@ -297,6 +342,36 @@ export default function App() {
     setAdvancedPage(next);
     if (next === "runtime") setRuntimeView("sessions");
     syncPath("advanced", consumerPage, next);
+  };
+
+  const openSecurityAlert = (finding: SecurityFinding) => {
+    setArea("consumer");
+    setConsumerPage("security");
+    setSelectedAlertId(finding.id);
+    syncPath("consumer", "security", advancedPage, finding.id);
+  };
+
+  const closeSecurityAlert = () => {
+    setSelectedAlertId("");
+    syncPath("consumer", "security", advancedPage);
+  };
+
+  const disposeSecurityAlert = (finding: SecurityFinding, status: AlertDisposition) => {
+    const next = setAlertDisposition(alertDispositions, finding, status);
+    setAlertDispositions(next);
+    saveAlertDispositions(next);
+    setSelectedAlertId("");
+    if (area === "consumer") {
+      syncPath("consumer", "security", advancedPage);
+    } else {
+      syncPath("advanced", consumerPage, advancedPage);
+    }
+    notify(
+      status === "false_positive"
+        ? "已标为误报，同一问题以后不再提示"
+        : "已删除这条告警，AI 会话和本机保护不受影响",
+      "success",
+    );
   };
 
   const runMutation = async (operation: () => Promise<unknown>, success: string) => {
@@ -414,8 +489,8 @@ export default function App() {
     syncPath("advanced", consumerPage, "runtime");
   };
 
-  const consumerState = snapshot ? consumerProtectionState(snapshot) : null;
-  const securityIssueCount = snapshot ? securityNavigationCount(snapshot) : 0;
+  const consumerState = visibleSnapshot ? consumerProtectionState(visibleSnapshot) : null;
+  const securityIssueCount = visibleSnapshot ? securityNavigationCount(visibleSnapshot) : 0;
   const currentTitle = pageTitle(area, consumerPage, advancedPage);
 
   return (
@@ -553,7 +628,7 @@ export default function App() {
           ) : null}
           {snapshot && area === "consumer" && consumerPage === "home" ? (
             <HomePage
-              snapshot={snapshot}
+              snapshot={visibleSnapshot!}
               busy={busy}
               accessPending={macOSAccess.pending}
               onProtectRecommended={applyRecommendedProtection}
@@ -567,7 +642,7 @@ export default function App() {
           ) : null}
           {snapshot && area === "consumer" && consumerPage === "apps" ? (
             <AppsPage
-              snapshot={snapshot}
+              snapshot={visibleSnapshot!}
               selectedId={selectedAsset}
               onSelect={setSelectedAsset}
               onToggleAsset={toggleAsset}
@@ -582,17 +657,25 @@ export default function App() {
           ) : null}
           {snapshot && area === "consumer" && consumerPage === "activity" ? (
             <ActivityPage
-              snapshot={snapshot}
+              snapshot={visibleSnapshot!}
               onOpenAdvanced={() => navigateAdvanced("runtime")}
               onOpenSecurity={() => navigateConsumer("security")}
             />
           ) : null}
           {snapshot && area === "consumer" && consumerPage === "security" ? (
-            <SecurityPage snapshot={snapshot} onOpenApps={() => navigateConsumer("apps")} />
+            <SecurityPage
+              snapshot={snapshot}
+              visibleSnapshot={visibleSnapshot!}
+              onOpenApps={() => navigateConsumer("apps")}
+              selectedAlertId={selectedAlertId}
+              onOpenAlert={openSecurityAlert}
+              onCloseAlert={closeSecurityAlert}
+              onDisposeAlert={disposeSecurityAlert}
+            />
           ) : null}
           {snapshot && area === "advanced" && advancedPage === "assets" ? (
             <AssetsPage
-              snapshot={snapshot}
+              snapshot={visibleSnapshot!}
               selectedId={selectedAsset}
               onSelect={setSelectedAsset}
               onToggleProxy={toggleAsset}
@@ -601,11 +684,14 @@ export default function App() {
             />
           ) : null}
           {snapshot && area === "advanced" && advancedPage === "alerts" ? (
-            <AlertManagementPage snapshot={snapshot} />
+            <AlertManagementPage
+              snapshot={visibleSnapshot!}
+              onDispose={disposeSecurityAlert}
+            />
           ) : null}
           {snapshot && area === "advanced" && advancedPage === "overview" ? (
             <OverviewPage
-              snapshot={snapshot}
+              snapshot={visibleSnapshot!}
               onOpenAsset={id => {
                 setSelectedAsset(id);
                 setArea("advanced");
@@ -625,7 +711,7 @@ export default function App() {
           ) : null}
           {snapshot && area === "advanced" && advancedPage === "runtime" ? (
             <RuntimePage
-              snapshot={snapshot}
+              snapshot={visibleSnapshot!}
               initialView={runtimeView}
               assetFilterId={runtimeAsset}
               notify={notify}
@@ -636,7 +722,7 @@ export default function App() {
           ) : null}
           {snapshot && area === "advanced" && advancedPage === "policy" ? (
             <PolicyPage
-              snapshot={snapshot}
+              snapshot={visibleSnapshot!}
               notify={notify}
               refresh={refresh}
               busy={busy}
@@ -647,7 +733,7 @@ export default function App() {
           ) : null}
           {snapshot && area === "advanced" && advancedPage === "diagnostics" ? (
             <DiagnosticsPage
-              snapshot={snapshot}
+              snapshot={visibleSnapshot!}
               lastUpdated={lastUpdated}
               busy={busy}
               onADRToggle={toggleADR}
