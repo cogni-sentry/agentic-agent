@@ -188,6 +188,13 @@ export function processLabel(process: ProcessIdentity): string {
 
 function applicationFamilyID(value: string): string {
   const appID = value.trim().toLowerCase();
+  // Network-wide interception uses this synthetic identity when the kernel
+  // only can associate traffic with the terminal, not an application family.
+  // Treating it as a family makes every captured process inherit evidence
+  // from every AI session on the machine.
+  if (appID === "agenticguard.network-all") {
+    return "";
+  }
   // Doubao uses separate reverse-DNS families for its shell and browser
   // helpers even though they represent one desktop application.
   if (

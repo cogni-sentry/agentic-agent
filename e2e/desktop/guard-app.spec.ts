@@ -588,7 +588,7 @@ test("security center explains regex, skill, and management platform results tog
   await expect(page.locator(".security-source-grid")).toContainText("综合分析");
   await expect(page.getByTestId("security-finding-regex")).toContainText("访问凭据");
   await expect(page.getByTestId("security-finding-regex")).toContainText("命中规则 credential.provider-token");
-  await expect(page.getByTestId("security-finding-regex")).toContainText("命中原文");
+  await expect(page.getByTestId("security-finding-regex")).toContainText("本机保存的原始内容（未脱敏）");
   await expect(page.getByTestId("security-finding-regex")).toContainText("sk-fixture-raw-7F2A");
   await expect(page.getByTestId("security-finding-skill")).toContainText("guard-review");
   await expect(page.getByTestId("security-finding-platform")).toContainText("Codex 发送到 api.openai.com");
@@ -658,8 +658,10 @@ test("security findings paginate, search, and filter without losing context", as
   await expect(page.getByTestId("security-result-count")).toContainText("筛选后 1 / 16 条");
   await expect(pagination).toContainText("第 1 / 1 页");
   await expect(page.locator(".security-finding")).toHaveCount(1);
-  await expect(page.locator(".security-finding")).toContainText("检查模型：分页模型 14");
   await expect(page.locator(".security-finding")).not.toContainText("分页线索 14");
+  await page.getByTestId("security-finding-open").click();
+  await expect(page.getByTestId("page-security-alert-detail")).toContainText("检查模型：分页模型 14");
+  await page.getByRole("button", { name: /返回安全检查/ }).click();
 
   await page.getByRole("button", { name: "清空搜索" }).click();
   await page.getByTestId("security-level-filter").selectOption("high");

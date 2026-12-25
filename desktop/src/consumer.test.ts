@@ -711,6 +711,44 @@ describe("consumer app projection", () => {
     expect(consumerApps(value)).toEqual([]);
   });
 
+  it("does not share AI evidence through the network-wide capture placeholder", () => {
+    const value = snapshot({
+      assets: [],
+      processes: [
+        {
+          name: "pwsh.exe",
+          app_id: "agenticguard.network-all",
+          policy_id: "policy-pwsh",
+          proxy_enabled: false,
+          running: true,
+          observed: true,
+        },
+        {
+          name: "verge-mihomo.exe",
+          app_id: "agenticguard.network-all",
+          policy_id: "policy-proxy",
+          proxy_enabled: false,
+          running: true,
+          observed: true,
+        },
+      ],
+      sessions: [{
+        id: "codex-ai",
+        route: "local_ai_fallback",
+        state: "closed",
+        traffic_class: "ai",
+        process: {
+          name: "codex",
+          app_id: "agenticguard.network-all",
+        },
+        host: "api.deepseek.com",
+        updated_at: "2026-12-25T08:00:00Z",
+      }],
+    });
+
+    expect(consumerApps(value)).toEqual([]);
+  });
+
   it("promotes a helper-backed Doubao process and links its MITM conversation", () => {
     const helperAppID = "com.bot.pc.doubao.browser.helper";
     const helperExecutable = "/Applications/Doubao.app/Contents/Helpers/Doubao Browser.app/Contents/Frameworks/Doubao Browser Framework.framework/Versions/147.0.7727.149/Helpers/Doubao Browser Helper.app/Contents/MacOS/Doubao Browser Helper";
