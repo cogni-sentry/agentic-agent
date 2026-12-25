@@ -1,10 +1,14 @@
 package transparent
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"agentic-agent/internal/protocol"
 	"agentic-agent/internal/telemetry"
 )
 
@@ -53,6 +57,74 @@ func TestCertificateRejectionCoalescesConcurrentSDKConnections(t *testing.T) {
 	}
 }
 
+func TestNetworkWideCaptureIdentityDoesNotShareCertificateBypass(t *testing.T) {
+	bypass := NewCertificateBypass(time.Hour)
+	doubao := telemetry.ProcessInfo{
+		Name:       "Doubao.exe",
+		Executable: `C:\Program Files\Doubao\Doubao.exe`,
+		AppID:      protocol.NetworkWideAppID,
+	}
+	chrome := telemetry.ProcessInfo{
+		Name:       "chrome.exe",
+		Executable: `C:\Program Files\Google\Chrome\Application\chrome.exe`,
+		AppID:      protocol.NetworkWideAppID,
+	}
+
+	bypass.Record(doubao, "www.doubao.com")
+	if !bypass.ShouldBypass(doubao, "www.doubao.com") {
+		t.Fatal("the rejecting application was not bypassed")
+	}
+	if bypass.ShouldBypass(chrome, "www.doubao.com") {
+		t.Fatal("certificate rejection leaked through the network-wide capture identity")
+	}
+}
+
+func TestKnownApplicationRejectionDoesNotCreateHostWideFallback(t *testing.T) {
+	bypass := NewCertificateBypass(time.Hour)
+	bypass.Record(telemetry.ProcessInfo{
+		Name:       "Doubao.exe",
+		Executable: `C:\Program Files\Doubao\Doubao.exe`,
+		AppID:      protocol.NetworkWideAppID,
+	}, "www.doubao.com")
+	if bypass.ShouldBypass(telemetry.ProcessInfo{}, "www.doubao.com") {
+		t.Fatal("an identified application rejection leaked to an unidentified process")
+	}
+}
+
+func TestLegacyNetworkWideBypassEntriesAreDroppedAndRewritten(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "certificate-bypass-state.json")
+	now := time.Now()
+	state := certificateBypassState{
+		AuthorityFingerprint: "authority",
+		Entries: map[string]time.Time{
+			protocol.NetworkWideAppID + "\x00www.doubao.com":        now.Add(time.Hour),
+			`c:\program files\chrome\chrome.exe` + "\x00github.com": now.Add(time.Hour),
+		},
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bypass := LoadCertificateBypassForAuthority(time.Hour, path, "authority")
+	if got := bypass.ShouldBypass(telemetry.ProcessInfo{}, "www.doubao.com"); got {
+		t.Fatal("legacy network-wide bypass survived reload")
+	}
+	reloaded, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(reloaded), protocol.NetworkWideAppID) {
+		t.Fatalf("legacy network-wide key was not removed from disk: %s", reloaded)
+	}
+	if !strings.Contains(string(reloaded), "github.com") {
+		t.Fatalf("scoped bypass entry was discarded: %s", reloaded)
+	}
+}
+
 func TestAcceptedMITMHandshakeReleasesConcurrentConnections(t *testing.T) {
 	bypass := NewCertificateBypass(time.Minute)
 	process := telemetry.ProcessInfo{AppID: "com.example.normal"}
@@ -79,15 +151,15 @@ func TestAcceptedMITMHandshakeReleasesConcurrentConnections(t *testing.T) {
 	}
 }
 
-func TestCertificateBypassHandlesUnknownIdentityAndPersistsEvidence(t *testing.T) {
+func TestCertificateBypassPersistsOnlyScopedEvidence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "certificate-bypass-state.json")
 	first := LoadCertificateBypass(time.Hour, path)
 	known := telemetry.ProcessInfo{
 		AppID: "com.example.meeting", TeamID: "TEAM1",
 	}
 	first.Record(known, "signal.example.com")
-	if !first.ShouldBypass(telemetry.ProcessInfo{}, "signal.example.com") {
-		t.Fatal("unknown process identity did not use host-level rejection evidence")
+	if first.ShouldBypass(telemetry.ProcessInfo{}, "signal.example.com") {
+		t.Fatal("known application rejection leaked to an unidentified process")
 	}
 	other := telemetry.ProcessInfo{AppID: "com.example.other", TeamID: "TEAM2"}
 	if first.ShouldBypass(other, "signal.example.com") {
@@ -130,5 +202,15 @@ func TestUnknownIdentityBypassUsesShortInMemoryFallback(t *testing.T) {
 	now = now.Add(unknownIdentityBypassTTL)
 	if bypass.ShouldBypass(telemetry.ProcessInfo{}, "chat.deepseek.com") {
 		t.Fatal("unknown identity fallback outlived its short reconnect window")
+	}
+	placeholder := telemetry.ProcessInfo{AppID: protocol.NetworkWideAppID}
+	now = now.Add(time.Minute)
+	bypass.Record(placeholder, "placeholder.example.com")
+	if !bypass.ShouldBypass(placeholder, "placeholder.example.com") {
+		t.Fatal("network-wide placeholder did not receive the short reconnect fallback")
+	}
+	now = now.Add(unknownIdentityBypassTTL)
+	if bypass.ShouldBypass(placeholder, "placeholder.example.com") {
+		t.Fatal("network-wide placeholder fallback outlived its short reconnect window")
 	}
 }

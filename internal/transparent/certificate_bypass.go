@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"agentic-agent/internal/protocol"
 	"agentic-agent/internal/telemetry"
 )
 
@@ -102,15 +104,26 @@ func loadCertificateBypass(
 		return bypass
 	}
 	now := bypass.now()
+	dirty := false
 	for key, expires := range state.Entries {
 		// Ignore unscoped legacy entries and entries written by older builds
 		// with a much longer lifetime than this cache is allowed to retain.
-		if strings.HasPrefix(key, unknownApplicationKey) {
+		// Network-wide capture used to replace every process AppID with its
+		// synthetic capture identity. Those old entries were therefore shared,
+		// although their keys looked application-scoped.
+		if strings.HasPrefix(key, unknownApplicationKey) ||
+			strings.HasPrefix(key, protocol.NetworkWideAppID+"\x00") {
+			dirty = true
 			continue
 		}
 		if expires.After(now) && !expires.After(now.Add(bypass.ttl)) {
 			bypass.entries[key] = expires
+		} else {
+			dirty = true
 		}
+	}
+	if dirty {
+		bypass.persist()
 	}
 	return bypass
 }
@@ -131,12 +144,10 @@ func (bypass *CertificateBypass) Record(process telemetry.ProcessInfo, host stri
 	expires := now.Add(bypass.ttl)
 	if key != "" {
 		bypass.entries[key] = expires
+		delete(bypass.hostEntries, host)
+	} else {
+		bypass.hostEntries[host] = now.Add(min(bypass.ttl, unknownIdentityBypassTTL))
 	}
-	fallbackExpires := expires
-	if !certificateBypassHasIdentity(process) {
-		fallbackExpires = now.Add(min(bypass.ttl, unknownIdentityBypassTTL))
-	}
-	bypass.hostEntries[host] = fallbackExpires
 	pending := bypass.pending[host]
 	delete(bypass.pending, host)
 	bypass.mu.Unlock()
@@ -286,20 +297,29 @@ func certificateBypassKey(process telemetry.ProcessInfo, host string) string {
 	if host == "" {
 		return ""
 	}
-	identity := strings.TrimSpace(process.AppID)
-	if identity != "" && strings.TrimSpace(process.TeamID) != "" {
-		identity += "\x00" + strings.TrimSpace(process.TeamID)
-	}
-	if identity == "" {
-		identity = strings.TrimSpace(process.Executable)
-	}
-	if identity == "" {
-		identity = strings.TrimSpace(process.Name)
-	}
+	identity := certificateBypassApplicationIdentity(process)
 	if identity == "" {
 		return ""
 	}
 	return identity + "\x00" + host
+}
+
+func certificateBypassApplicationIdentity(process telemetry.ProcessInfo) string {
+	appID := strings.TrimSpace(process.AppID)
+	if appID != "" && !strings.EqualFold(appID, protocol.NetworkWideAppID) {
+		if teamID := strings.TrimSpace(process.TeamID); teamID != "" {
+			return appID + "\x00" + teamID
+		}
+		return appID
+	}
+	if executable := strings.TrimSpace(process.Executable); executable != "" {
+		executable = filepath.Clean(executable)
+		if runtime.GOOS == "windows" {
+			executable = strings.ToLower(executable)
+		}
+		return executable
+	}
+	return strings.TrimSpace(process.Name)
 }
 
 func normalizeCertificateBypassHost(host string) string {
@@ -307,7 +327,8 @@ func normalizeCertificateBypassHost(host string) string {
 }
 
 func certificateBypassHasIdentity(process telemetry.ProcessInfo) bool {
-	return strings.TrimSpace(process.AppID) != "" ||
+	appID := strings.TrimSpace(process.AppID)
+	return (appID != "" && !strings.EqualFold(appID, protocol.NetworkWideAppID)) ||
 		strings.TrimSpace(process.Executable) != "" ||
 		strings.TrimSpace(process.Name) != ""
 }
