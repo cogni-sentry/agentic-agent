@@ -121,7 +121,6 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-          - os: ${{ inputs.macos_runner || 'macos-15-intel' }}
           - os: windows-latest
 
     steps:
@@ -149,10 +148,6 @@ jobs:
       - name: Run Go tests (Linux)
         if: runner.os == 'Linux'
         run: go test ./guard ./internal/appwatch ./internal/assets/... ./internal/linuxnet ./internal/explicit ./internal/skillscan ./internal/telemetry ./internal/ui
-
-      - name: Run Go tests (macOS)
-        if: runner.os == 'macOS'
-        run: go test ./guard ./guard/platform/macos/agent ./internal/appwatch ./internal/assets/... ./internal/macos ./internal/pfuid ./internal/skillscan ./internal/telemetry ./internal/ui
 
       - name: Run Go tests (Windows)
         if: runner.os == 'Windows'
@@ -224,9 +219,7 @@ jobs:
 
   build-macos:
     name: Build macOS installer
-    needs:
-      - validate
-      - test
+    needs: validate
     runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     timeout-minutes: 60
 
@@ -257,6 +250,12 @@ jobs:
 
       - name: Install Desktop dependencies
         run: npm --prefix desktop ci
+
+      - name: Run Go tests (macOS)
+        run: go test ./guard ./guard/platform/macos/agent ./internal/appwatch ./internal/assets/... ./internal/macos ./internal/pfuid ./internal/skillscan ./internal/telemetry ./internal/ui
+
+      - name: Run Desktop unit tests
+        run: npm --prefix desktop test
 
       - name: Import Apple signing certificate
         if: needs.validate.outputs.signed == 'true'
