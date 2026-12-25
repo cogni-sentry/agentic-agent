@@ -106,6 +106,7 @@ func TestRenderLinuxSystemdUnitQuotesArguments(t *testing.T) {
 		"WorkingDirectory=/var/lib/agenticguard",
 		"ExecStart=\"run\" \"--asset-home\" \"/home/a b\" \"--app-id\" \"100%%\"",
 		"Restart=on-failure",
+		"ExecStopPost=-/bin/sh -c 'command -v nft >/dev/null 2>&1 && nft list table inet agenticguard_guard >/dev/null 2>&1 && nft delete table inet agenticguard_guard'",
 		"ExecStopPost=-/usr/local/agenticguard/bin/agenticguard-cgroup-release",
 	} {
 		if !strings.Contains(unit, expected) {

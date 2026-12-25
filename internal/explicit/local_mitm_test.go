@@ -130,8 +130,11 @@ func TestOriginTLSVerificationFailureRecordsAdaptiveBypass(t *testing.T) {
 	if proxy.bypassLocalMITM("vpn.guanjia.tcent.cn:44401", process, true) != true {
 		t.Fatal("compatible retry was not moved to raw TLS passthrough")
 	}
-	if !bypass.ShouldBypass(telemetry.ProcessInfo{}, "vpn.guanjia.tcent.cn") {
-		t.Fatal("origin incompatibility evidence did not survive an unidentified retry")
+	if !bypass.ShouldBypass(process, "vpn.guanjia.tcent.cn") {
+		t.Fatal("origin incompatibility evidence did not survive a retry by the same application")
+	}
+	if bypass.ShouldBypass(telemetry.ProcessInfo{}, "vpn.guanjia.tcent.cn") {
+		t.Fatal("origin incompatibility evidence leaked to an unidentified retry")
 	}
 }
 

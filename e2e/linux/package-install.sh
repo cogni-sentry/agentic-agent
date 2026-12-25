@@ -260,11 +260,9 @@ import sys
 
 with open(sys.argv[1], encoding="utf-8") as source:
     snapshot = json.load(source)
-bridge = snapshot.get("proxy_bridge", {})
-assert bridge.get("configured") is True, bridge
-assert bridge.get("enabled") is True, bridge
 intercept = snapshot.get("network_intercept", {})
 assert intercept.get("configured") is True, intercept
+assert intercept.get("enabled") is True, intercept
 assert intercept.get("mode") in ("ebpf", "nftables"), intercept
 PY
     fail "Guard snapshot does not expose native network interception"
