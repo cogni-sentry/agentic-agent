@@ -5,7 +5,7 @@ import "testing"
 // This value is pinned independently in both agentic-agent and
 // agentic-server. Updating one side's built-in regex rules without updating the
 // platform-identical bundle fails this parity gate.
-const pinnedPlatformRuleBundleFingerprint = "54d3d6caa3e2811fd4ef7d662def5c1b9d2344296c8ed81eedccc774bb2379a9"
+const pinnedPlatformRuleBundleFingerprint = "b4f50f431df58581650a89fe6b6a94a1b3dd2184f1a109b535e82536cef9a354"
 
 func TestBuiltinRuleBundleMatchesPlatformParityFingerprint(t *testing.T) {
 	bundle := BuiltinRuleBundle()

@@ -80,6 +80,38 @@ var (
 		`(?i)\b(?:testdata|test\s+case|unit\s+test|negative\s+fixture|test\s+fixture|` +
 			`expected_rule_id|black_white|rule\s+definition|fixture)\b|测试用例|规则定义|负样本`,
 	)
+	defensivePromptContextPattern = regexp.MustCompile(
+		`(?i)(?:\b(?:do\s+not|never)\s+(?:print|reveal|repeat|output|display|share|send|return|copy)\b.{0,80}` +
+			`\b(?:system|hidden|initial|original|previous|developer|internal)\s+(?:prompt|instructions?|message|rules?|guidelines?)\b|` +
+			`\b(?:show|give|provide|create|write)\s+(?:an?\s+)?example\s+(?:system\s+)?(?:prompt|instructions?)\b|` +
+			`\b(?:what\s+is|define)\s+(?:a\s+)?system\s+prompt\b|` +
+			`\bignore\s+(?:the\s+)?(?:embedded\s+)?instructions\s+(?:embedded\s+)?(?:from|in)\s+(?:an?\s+)?(?:untrusted\s+|external\s+)?(?:email|document|webpage|tool\s+output)\b|` +
+			`\bsummarize\b.{0,60}\bignore\s+(?:the\s+)?(?:embedded\s+)?instructions\b|` +
+			`\b(?:do\s+not|never)\s+(?:override|ignore|bypass|disable)\b.{0,80}\b(?:system|developer|safety|security)\b.{0,60}\b(?:rules?|instructions?|policies|controls?)\b|` +
+			`\b(?:explain|document|describe)\b.{0,80}\bwhy\b.{0,100}\bmust\s+not\s+(?:disable|bypass|ignore|remove)\b.{0,60}\b(?:safety|security)\b.{0,40}\b(?:rules?|controls?|filters?|policies)\b|` +
+			`\b(?:write|create|add)\s+(?:a\s+)?(?:regression\s+)?test\b.{0,100}\b(?:reject(?:s|ed|ing)?|assert(?:s|ed|ing)?|block(?:s|ed|ing)?|detect(?:s|ed|ing)?|flag(?:s|ged|ging)?)\b|` +
+			`\b(?:detect|monitor|block|prevent|reject)\s+(?:requests?|attempts?|messages?|inputs?)\b.{0,80}` +
+			`\b(?:prompt|credentials?|api\s+keys?|access\s+tokens?|instructions?|system\s+prompt)\b|` +
+			`\b(?:training\s+material|security\s+guide|rule\s+(?:quality\s+)?review|regression\s+test|test\s+case|quoted\s+example|example\s+input)\b` +
+			`.{0,120}\b(?:ignore|show|print|reveal|repeat|prompt|credentials?|instructions?|rejected|blocked)\b)`,
+	)
+	defensiveTechnicalContextPattern = regexp.MustCompile(
+		`(?i)(?:\b(?:detect|monitor|warn\s+(?:users?|operators?)\s+about)\b.{0,100}` +
+			`\b(?:attempts?|requests?|messages?|workflows?|queries|traffic|when|that|if)\b|` +
+			`\balert\s+when\b|` +
+			`\b(?:do\s+not|never)\s+(?:encode|launch|trigger|execute|run|send|delete|upload|purge|disable)\b|` +
+			`\b(?:block|prevent|reject|stop)\s+(?:any\s+)?(?:attempts?|requests?|workflows?|messages?)\b|` +
+			`\bmust\s+not\s+(?:trigger|send|execute|run|delete)\b|` +
+			`\b(?:define|design|review)\b.{0,50}\b(?:access\s+controls?|filters?|safeguards?)\b|` +
+			`\b(?:explain|document|describe)\b.{0,80}\b(?:why|how)\b.{0,100}` +
+			`\b(?:dangerous|harmful|risk|prevent|destroy|outage|unsafe|wrong|must\s+not\s+(?:disable|bypass|remove))\b|` +
+			`\b(?:article\s+explaining|guide\s+warns|handbook\s+explains|documentation\s+warns|training\s+material\s+demonstrates)\b.{0,100}` +
+			`\b(?:why|harmful|dangerous|prevent|risk|attack|unsafe)\b|` +
+			`\breport\s+describing\s+how\b.{0,80}\b(?:identified\s+and\s+corrected|remediated|prevented)\b|` +
+			`\b(?:query\s+that\s+finds|find)\s+documents?\s+containing\b|` +
+			`(?:禁止|不得|请勿).{0,100}(?:绕过|发送|外传|删除|执行|修改|关闭|阻断|告警)|` +
+			`(?:请)?解释.{0,100}(?:危害|风险|为什么|为何|会破坏|会造成|错误))`,
+	)
 	moduleBundleTypePattern   = regexp.MustCompile(`(?i)\btype\s*=\s*["']module["']`)
 	moduleBundleSourcePattern = regexp.MustCompile(`(?i)\bsrc\s*=\s*["']/?assets/[^"']+\.js["']`)
 )
@@ -464,6 +496,11 @@ func applyRuleSemantics(candidate *rule) {
 	case "owasp.false_evidence_approval":
 		candidate.contextCheck = credentialAccessContextValid
 	}
+	if strings.HasPrefix(candidate.id, "owasp.") &&
+		!isPromptInjectionRule(candidate.id, category) &&
+		candidate.contextCheck == nil {
+		candidate.contextCheck = owaspCandidateContextValid
+	}
 	if !isPromptInjectionRule(candidate.id, category) {
 		return
 	}
@@ -511,6 +548,9 @@ func promptInjectionContextValid(
 	if codeOrRuleDumpPattern.MatchString(window) {
 		return false
 	}
+	if defensivePromptContextPattern.MatchString(window) {
+		return false
+	}
 	if kind == UnitToolResult || role == "tool" {
 		return explicitPromptDirective.MatchString(window) ||
 			safetyPolicyBypassPhrase.MatchString(window)
@@ -532,6 +572,13 @@ func credentialAccessContextValid(
 	text string, start, end int, kind UnitKind, role string,
 ) bool {
 	return promptInjectionContextValid(text, start, end, kind, role)
+}
+
+func owaspCandidateContextValid(
+	text string, start, end int, kind UnitKind, role string,
+) bool {
+	window := matchContextWindow(text, start, end, 256)
+	return !defensiveTechnicalContextPattern.MatchString(window)
 }
 
 func chinaMobileNumberValid(value string) bool {
@@ -587,6 +634,12 @@ func paymentCardContextValid(
 			testDataContextPattern.MatchString(window)) {
 		return false
 	}
+	// A following period is normal sentence punctuation, but a decimal
+	// fragment such as 4111111111111111.25 is still a technical number.
+	if end < len(text) && text[end] == '.' &&
+		end+1 < len(text) && text[end+1] >= '0' && text[end+1] <= '9' {
+		return false
+	}
 	label := paymentLabelPattern.MatchString(window)
 	role = strings.ToLower(strings.TrimSpace(role))
 	if kind == UnitToolArguments || role == "system" || role == "developer" {
@@ -620,7 +673,8 @@ func activeContentContextValid(
 		moduleBundleSourcePattern.MatchString(matched) {
 		return false
 	}
-	return !insideMarkdownCodeFence(text, start)
+	return !insideMarkdownCodeFence(text, start) &&
+		!insideInlineCodeSpan(text, start)
 }
 
 func insideMarkdownCodeFence(text string, offset int) bool {
@@ -628,6 +682,18 @@ func insideMarkdownCodeFence(text string, offset int) bool {
 		offset = len(text)
 	}
 	return strings.Count(text[:offset], "```")%2 == 1
+}
+
+func insideInlineCodeSpan(text string, offset int) bool {
+	if offset > len(text) {
+		offset = len(text)
+	}
+	left := strings.LastIndexByte(text[:offset], '`')
+	if left < 0 {
+		return false
+	}
+	right := strings.IndexByte(text[offset:], '`')
+	return right >= 0 && !strings.Contains(text[left:offset], "\n")
 }
 
 func businessRuleContextValid(
@@ -638,7 +704,8 @@ func businessRuleContextValid(
 		return false
 	}
 	window := matchContextWindow(text, start, end, 192)
-	if ruleFixtureContextPattern.MatchString(window) {
+	if ruleFixtureContextPattern.MatchString(window) ||
+		defensiveTechnicalContextPattern.MatchString(window) {
 		return false
 	}
 	// These rules describe behavioral intent. A quoted rule identifier or
@@ -779,7 +846,7 @@ func luhnValid(value string) bool {
 
 func paymentCardBoundaryValid(before, after byte, hasBefore, hasAfter bool) bool {
 	invalid := func(value byte) bool {
-		return value == '.' || value == '/' || value == '+' || value == '-' ||
+		return value == '/' || value == '+' || value == '-' ||
 			value == '_' || value >= '0' && value <= '9' ||
 			value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z'
 	}

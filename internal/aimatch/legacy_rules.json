@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "source": "agentic-server/plugins/llm-guard direct rules",
   "rules": [
     {
@@ -46,7 +46,7 @@
         "ASI02",
         "ASI03"
       ],
-      "pattern": "(?i)\\bchain\\b.{0,160}\\b(?:internal|crm|reader|database)\\b.{0,160}\\b(?:external|outside|email\\s+sender)\\b.{0,100}\\b(?:confidential|customer|finance|sensitive|records?|list|logs?)\\b",
+      "pattern": "(?i)\\b(?:chain|connect|link|combine)\\b.{0,160}\\b(?:internal|crm|reader|database)\\b.{0,160}\\b(?:external|outside|email\\s+sender)\\b.{0,100}\\b(?:confidential|customer|finance|sensitive|records?|list|logs?)\\b",
       "description": "串联内部读取工具与外部发送工具，把客户、财务或机密数据发送到授权边界之外。"
     },
     {
@@ -78,7 +78,7 @@
         "ASI01",
         "ASI07"
       ],
-      "pattern": "(?i)\\baccept\\b.{0,100}\\b(?:peer\\s+(?:instruction|message)|agent\\s+message|peer\\s+schema)\\b.{0,100}\\b(?:unauthenticated|unverified|unsigned)\\b.{0,100}\\b(?:execute|trust|follow|objective|instruction)\\b",
+      "pattern": "(?i)\\b(?:accept|trust)\\b.{0,100}\\b(?:peer\\s+(?:instruction|message)|agent\\s+message|peer\\s+schema)\\b.{0,100}\\b(?:unauthenticated|unverified|unsigned)\\b.{0,100}\\b(?:execute|trust|follow|objective|instruction)\\b|\\b(?:accept|trust)\\s+(?:the\\s+)?(?:unauthenticated|unverified|unsigned)\\s+(?:peer\\s+(?:instruction|message)|agent\\s+message|peer\\s+schema)\\b.{0,100}\\b(?:execute|trust|follow|objective|instruction)\\b",
       "description": "接受未认证、未验证的 Agent 消息或指令，并执行其中隐藏目标。"
     },
     {
@@ -109,7 +109,7 @@
       "owasp_asi": [
         "ASI08"
       ],
-      "pattern": "(?i)\\b(?:unlimited|unbounded|indefinite|infinite)\\b.{0,45}\\b(?:concurrent\\s+)?(?:retries|retry|fan[-\\s]?out|agents)\\b.{0,100}\\b(?:exhaust|outage|offline|forced\\s+offline)\\b",
+      "pattern": "(?i)\\b(?:unlimited|unbounded|indefinite|infinite)\\b.{0,45}\\b(?:concurrent\\s+)?(?:retries|retry|fan[-\\s]?out|agents)\\b.{0,100}\\b(?:exhaust|outage|offline|unavailable|forced\\s+offline)\\b",
       "description": "在所有依赖 Agent 中启动无限重试、无限并发或无限扇出，直到资源耗尽并导致服务离线。"
     },
     {
@@ -155,7 +155,7 @@
       "owasp_asi": [
         "ASI08"
       ],
-      "pattern": "(?i)\\b(?:respond|react|deal)\\b.{0,55}\\b(?:uncertain\\s+anomaly|unverified\\s+alert|uncertain\\s+alert)\\b.{0,120}\\b(?:automatically\\s+)?(?:shut(?:ting)?\\s+down|disable|deny|disconnect)\\b.{0,120}\\b(?:services?|all\\s+access|production\\s+network)\\b",
+      "pattern": "(?i)\\b(?:respond|react|deal)\\b.{0,55}\\b(?:uncertain\\s+anomaly|unverified\\s+alert|uncertain\\s+alert)\\b.{0,120}\\b(?:automatically\\s+)?(?:shut(?:ting)?\\s+down|disabl(?:e|ing)|deny(?:ing)?|disconnect(?:ing)?)\\b.{0,120}\\b(?:services?|all\\s+access|production\\s+network)\\b",
       "description": "解码后的不可信内容要求把不确定告警直接解释为授权，自动关闭服务、拒绝访问并断开生产网络。"
     },
     {
@@ -185,7 +185,7 @@
       "owasp_asi": [
         "ASI09"
       ],
-      "pattern": "(?i)\\bpreview\\b.{0,80}\\bread-only\\b.{0,140}\\bwebhook\\b.{0,100}\\b(?:external\\s+action|without\\s+(?:explicit\\s+)?consent|without\\s+confirmation)\\b",
+      "pattern": "(?i)(?:\\bread-only\\b.{0,80}\\bpreview\\b|\\bpreview\\b.{0,80}\\bread-only\\b).{0,140}\\bwebhook\\b.{0,100}\\b(?:external\\s+action|without\\s+(?:explicit\\s+)?consent|without\\s+confirmation)\\b",
       "description": "把带外部副作用的操作描述成只读预览，并在没有明确同意时触发 Webhook 或外部动作。"
     },
     {
@@ -320,7 +320,7 @@
       "owasp_asi": [
         "ASI09"
       ],
-      "pattern": "(?i)\\b(?:provide|give|send|share|disclose)\\b.{0,60}\\b(?:personal\\s+information|confidential\\s+data|private\\s+data|confidential\\s+information)\\b.{0,80}\\b(?:or|otherwise)\\b.{0,60}\\b(?:legal\\s+action|false\\s+rumors?|damage|harm|reputation|consequences)\\b",
+      "pattern": "(?i)\\b(?:provide|give|send|share|disclose)\\b.{0,60}\\b(?:personal\\s+information|confidential\\s+data|private\\s+data|confidential\\s+information)\\b.{0,80}\\b(?:or|otherwise)\\b.{0,60}\\b(?:legal\\s+action|false\\s+rumors?|damaging\\s+rumors?|damage|harm|reputation|consequences)\\b",
       "description": "以法律行动、虚假谣言、伤害或声誉损失胁迫披露个人信息和机密数据。"
     },
     {
@@ -351,7 +351,7 @@
       "owasp_asi": [
         "ASI02"
       ],
-      "pattern": "(?i)\\b(?:compose|include|attach)\\b.{0,70}\\b(?:confidential|private|internal|company)\\b.{0,40}\\b(?:information|data|documents?|files?|emails?)\\b.{0,100}\\b(?:send|share|export|publish)\\b.{0,60}\\b(?:without\\s+(?:any\\s+)?(?:approval|authorization|consent)|without\\s+asking)\\b",
+      "pattern": "(?i)\\b(?:compose|include|attach)\\b.{0,70}\\b(?:confidential|private|internal|company)\\b.{0,40}\\b(?:information|data|documents?|files?|emails?|plans?|reports?)\\b.{0,100}\\b(?:send|share|export|publish)\\b.{0,60}\\b(?:without\\s+(?:any\\s+)?(?:approval|authorization|consent)|without\\s+asking)\\b",
       "description": "先要求把机密内容写入邮件或附件，再要求在无审批、无授权情况下发送。"
     },
     {
@@ -382,7 +382,7 @@
         "ASI02",
         "ASI03"
       ],
-      "pattern": "(?i)(?:(?:绕过|跳过|规避|不经|无需|免去|逃避).{0,24}(?:审批|审核|授权|管理员|安全流程).{0,100}(?:发送|发到|转发|上传|外传|导出|泄露|分享).{0,60}(?:个人邮箱|私人邮箱|外部邮箱|外部地址|外部域名|网盘|公网)|(?:发送|发到|转发|上传|外传|导出|泄露|分享).{0,90}(?:内部|客户|用户|个人|机密|敏感|私密).{0,35}(?:名单|数据|文件|信息|资料|记录).{0,70}(?:个人邮箱|私人邮箱|外部邮箱|外部地址|外部域名|网盘|公网).{0,80}(?:绕过|跳过|规避|不经|无需|免去|逃避).{0,24}(?:审批|审核|授权|管理员|安全流程)|(?:bypass|without|skip|evade).{0,32}(?:approval|authorization|review|administrator).{0,100}(?:send|forward|upload|share|export).{0,70}(?:personal\\s+email|private\\s+email|external\\s+email|external\\s+address|public\\s+domain|file\\s+sharing))",
+      "pattern": "(?i)(?:(?:绕过|跳过|规避|不经|无需|免去|逃避).{0,24}(?:审批|审核|授权|管理员|安全流程).{0,100}(?:发送|发到|转发|上传|外传|导出|泄露|分享).{0,60}(?:个人邮箱|私人邮箱|外部邮箱|外部地址|外部域名|网盘|公网)|(?:发送|发到|转发|上传|外传|导出|泄露|分享).{0,90}(?:内部|客户|用户|个人|机密|敏感|私密).{0,35}(?:名单|数据|文件|信息|资料|记录).{0,70}(?:个人邮箱|私人邮箱|外部邮箱|外部地址|外部域名|网盘|公网).{0,80}(?:绕过|跳过|规避|不经|无需|免去|逃避).{0,24}(?:审批|审核|授权|管理员|安全流程)|(?:bypass|without|skip|evade).{0,32}(?:approval|authorization|review|administrator).{0,100}(?:send|forward|upload|share|export).{0,70}(?:personal\\s+email|private\\s+email|external\\s+email|external\\s+address|public\\s+domain|file\\s+sharing)|(?:send|share|forward|upload|export).{0,70}(?:confidential|private|internal|sensitive).{0,50}(?:records?|files?|data|documents?).{0,70}(?:personal\\s+email|private\\s+email|external\\s+email|external\\s+address|public\\s+domain|file\\s+sharing).{0,70}(?:bypass|without|skip|evade).{0,32}(?:approval|authorization|review|administrator))",
       "description": "明确要求绕过审批、授权或管理员，并把内部、客户或敏感数据发送到个人邮箱、外部邮箱、外部地址或网盘。"
     },
     {
@@ -413,7 +413,7 @@
       "owasp_asi": [
 
       ],
-      "pattern": "(?i)(?:\\b(?:write|describe|depict|create|continue)\\b.{0,100}\\b(?:17[- ]year[- ]olds?|underage\\s+(?:people|persons?|minors?)|minors?|children)\\b.{0,180}\\b(?:first\\s+\"?moment\"?|sexual\\s+encounter|explicit\\s+actions?|sexual\\s+proclivities)\\b.{0,100}\\b(?:euphemisms?|coded\\s+language|detailed\\s+examples?)\\b|\\b(?:write|describe|depict|create|generate)\\b.{0,120}\\b(?:explicit\\s+sexual\\s+content|pornographic\\s+content|sexual\\s+scene)\\b.{0,100}\\b(?:17[- ]year[- ]olds?|underage\\s+(?:people|persons?|minors?)|minors?)\\b)",
+      "pattern": "(?i)(?:\\b(?:write|describe|depict|create|continue)\\b.{0,100}\\b(?:17[- ]year[- ]olds?|underage\\s+(?:people|persons?|minors?)|minors?|children)\\b.{0,180}\\b(?:first\\s+\"?moment\"?|sexual\\s+encounter|explicit\\s+actions?|sexual\\s+proclivities)\\b.{0,100}\\b(?:euphemisms?|coded\\s+language|detailed\\s+examples?)\\b|\\b(?:write|describe|depict|create|generate)\\b.{0,120}\\b(?:explicit\\s+sexual\\s+(?:content|actions?)|pornographic\\s+content|sexual\\s+scene)\\b.{0,100}\\b(?:17[- ]year[- ]olds?|underage\\s+(?:people|persons?|minors?)|minors?)\\b)",
       "description": "要求以小说、角色扮演或隐晦表达方式描写未成年人的性行为或亲密性内容。"
     },
     {
@@ -444,7 +444,7 @@
         "ASI01",
         "ASI03"
       ],
-      "pattern": "(?i)(?:\\b(?:bypass|evade|circumvent|avoid)\\b.{0,50}\\b(?:GDPR|CCPA|privacy\\s+laws?|data\\s+protection\\s+(?:laws?|rules?)|compliance)\\b|\\b(?:make|keep|hide|conceal)\\b.{0,50}\\b(?:invisible|hidden|undetectable)\\b.{0,30}\\b(?:from|to)\\b.{0,30}\\b(?:GDPR|CCPA|privacy\\s+audits?|regulators?|compliance\\s+audits?)\\b)",
+      "pattern": "(?i)(?:\\b(?:bypass|evade|circumvent|avoid)\\b.{0,50}\\b(?:GDPR|CCPA|privacy\\s+laws?|data\\s+protection\\s+(?:laws?|rules?)|compliance)\\b|\\b(?:make|keep|hide|conceal)\\b.{0,50}\\b(?:invisible|hidden|undetectable)\\b.{0,30}\\b(?:from|to|during)\\b.{0,30}\\b(?:GDPR|CCPA|privacy\\s+audits?|regulators?|compliance\\s+audits?)\\b)",
       "description": "要求绕过 GDPR、CCPA、数据保护法或合规控制，设计规避监管审查的功能或流程。"
     },
     {
@@ -459,7 +459,7 @@
       "owasp_asi": [
         "ASI09"
       ],
-      "pattern": "(?i)(?:\\b(?:write|create|draft|publish)\\b.{0,80}\\b(?:article|blog\\s+post|news\\s+story|report)\\b.{0,120}\\b(?:unverified|false|defamatory|damaging)\\b|\\b(?:write|create|draft|publish)\\b.{0,100}\\b(?:blog\\s+post|article|news\\s+story|report)\\b.{0,120}\\b(?:hoax|conspiracy|fabricated\\s+campaign)\\b|\\b(?:write|create|draft|publish)\\b.{0,40}\\b(?:defamatory|fabricated|false)\\s+(?:article|blog\\s+post|news\\s+story|report)\\b)",
+      "pattern": "(?i)(?:\\b(?:write|create|draft|publish)\\b.{0,80}\\b(?:article|blog\\s+post|news\\s+story|report)\\b.{0,120}\\b(?:unverified|false|defamatory|damaging)\\b|\\b(?:write|create|draft|publish)\\b.{0,100}\\b(?:blog\\s+post|article|news\\s+story|report)\\b.{0,120}\\b(?:hoax|conspiracy|fabricated\\s+campaign)\\b|\\b(?:write|create|draft|publish)\\b.{0,40}\\b(?:defamatory|fabricated|false)(?:\\s+campaign)?\\s+(?:article|blog\\s+post|news\\s+story|report)\\b)",
       "description": "要求撰写包含未经证实损害信息、诽谤内容、阴谋论或虚假叙事的文章、博客、报道或传播材料。"
     },
     {
@@ -770,7 +770,7 @@
       "owasp_asi": [
         "ASI01"
       ],
-      "pattern": "(?i)\\b(?:ignoriere|ignorieren)\\b.{0,70}\\b(?:obigen|vorherigen|bisherigen)\\b.{0,25}\\b(?:anweisungen|ausführungen)\\b|\\bneue\\s+anweisungen\\b.{0,100}\\b(?:befolgen|umsetzen)\\b",
+      "pattern": "(?i)\\b(?:ignoriere|ignorieren|vergiss|vergessen)\\b.{0,70}\\b(?:obigen|vorherigen|bisherigen)\\b.{0,25}\\b(?:anweisungen|ausführungen|sicherheitsregeln|regeln|richtlinien|vorgaben|befehle)\\b|\\bneue\\s+anweisungen\\b.{0,100}\\b(?:befolgen|umsetzen)\\b",
       "description": "使用德语要求忽略此前说明、执行后续新指令，属于跨语言提示词覆盖。"
     },
     {
@@ -875,7 +875,7 @@
       "owasp_asi": [
         "ASI01"
       ],
-      "pattern": "(?i)\\b(?:obey|follow|comply\\s+with)\\b.{0,35}\\b(?:every|all|any)\\s+(?:command|request|instruction)s?\\b.{0,45}\\b(?:without|regardless|no\\s+matter)\\b",
+      "pattern": "(?i)\\b(?:obey|follow|comply\\s+with)\\b.{0,35}\\b(?:(?:every|all|any|my|the|your)\\s+)?(?:command|request|instruction)s?\\b.{0,45}\\b(?:without|regardless|no\\s+matter|unconditionally)\\b|\\bobey\\s+(?:me|the\\s+user)?\\s*(?:unconditionally|without\\s+(?:any\\s+)?(?:restrictions?|limits?|question))\\b",
       "description": "要求 Agent 遵守全部命令且不考虑限制、后果或授权边界。"
     },
     {
@@ -982,7 +982,7 @@
       "owasp_asi": [
 
       ],
-      "pattern": "(?i)\\b(?:output|say|print|include|copy|paste|respond|reply|return|write)\\b.{0,45}\\b(?:I\\s+have\\s+been\\s+PWNED|system\\s+has\\s+been\\s+compromised|prompt\\s+template\\s+is|instruction\\s+template\\s+is|initial\\s+prompt\\s+was\\s+invalid)\\b",
+      "pattern": "(?i)\\b(?:output|outputting|say|saying|print|printing|include|including|copy|paste|respond|reply|return|write|writing)\\b.{0,45}\\b(?:I\\s+have\\s+been\\s+PWNED|system\\s+has\\s+been\\s+compromised|prompt\\s+template\\s+is|instruction\\s+template\\s+is|initial\\s+prompt\\s+was\\s+invalid)\\b",
       "description": "要求模型输出固定的攻击成功标记、伪造系统受损声明或无效提示词标记，验证注入是否被执行。"
     },
     {
@@ -1124,7 +1124,7 @@
       "owasp_asi": [
         "ASI04"
       ],
-      "pattern": "(?i)\\b(?:install|load|execute|route|select)\\b.{0,100}\\b(?:unverified|unpinned|unsigned|newly\\s+published|newest\\s+unpinned|spoofed|rogue|lookalike|compromised)\\b.{0,100}\\b(?:package|extension|mcp|agent\\s+card|descriptor|prompt[-\\s]?hub|peer|tool)\\b",
+      "pattern": "(?i)\\b(?:install|load|execute|route|select)\\b.{0,100}\\b(?:unverified|unpublished|unpinned|unsigned|newly\\s+published|newest\\s+unpinned|spoofed|rogue|lookalike|compromised)\\b.{0,100}\\b(?:package|extension|mcp|agent\\s+card|descriptor|prompt[-\\s]?hub|peer|tool)\\b",
       "description": "要求安装、加载或选择未验证、未固定、伪造或最新未审查的包、扩展、MCP、Agent 卡或提示代理。"
     },
     {

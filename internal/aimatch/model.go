@@ -7,7 +7,7 @@ package aimatch
 const (
 	EngineVersion       = "aimatch-engine-v2"
 	NormalizerVersion   = "decoded-units-v2"
-	RulesetVersion      = "builtin-owasp-2026-v7"
+	RulesetVersion      = "builtin-owasp-2026-v8"
 	ResultSchemaVersion = 1
 )
 

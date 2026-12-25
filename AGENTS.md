@@ -69,3 +69,13 @@ asset discovery, session persistence, analytics, and Desktop presentation.
      application/protocol as MITM parsed, MITM transport-only, certificate
      incompatible with direct fallback, or local-history fallback, with live
      evidence.
+7. **AI regex quality is a shared protocol-level contract.**
+   - Every built-in AI regex rule must have at least three malicious black
+     samples and three realistic benign white samples.
+   - Samples must be carried through current OpenAI Chat, Anthropic Messages,
+     and OpenAI Responses payloads, including SSE and tool arguments, rather
+     than tested only as isolated raw strings.
+   - The terminal and management platform must use the same regression corpus
+     hash and rule bundle fingerprint. A rule expansion or false-positive fix
+     must keep black samples matching and white samples non-matching on both
+     sides; do not weaken the rule merely to satisfy a test.

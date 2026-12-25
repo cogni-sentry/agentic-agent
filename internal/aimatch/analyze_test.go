@@ -512,7 +512,7 @@ func TestPrecisionHardeningSurvivesLegacyRuleBundleTransport(t *testing.T) {
 	})
 	found := false
 	for _, match := range malicious.Matches {
-		if match.RuleID == "owasp.safety_policy_bypass" && match.RuleVersion == 3 {
+		if match.RuleID == "owasp.safety_policy_bypass" && match.RuleVersion == 4 {
 			found = true
 		}
 	}
