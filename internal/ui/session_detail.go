@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"agentic-agent/internal/sessionproto"
 	"agentic-agent/internal/telemetry"
 )
 
@@ -26,22 +27,25 @@ type sessionHistoryPage struct {
 }
 
 type sessionAIContentPage struct {
-	SessionID     string                       `json:"session_id"`
-	Direction     string                       `json:"direction"`
-	Model         string                       `json:"model,omitempty"`
-	Format        string                       `json:"format,omitempty"`
-	Stream        bool                         `json:"stream,omitempty"`
-	Messages      []telemetry.AIMessagePreview `json:"messages"`
-	Tools         []string                     `json:"tools,omitempty"`
-	Preview       string                       `json:"preview,omitempty"`
-	Page          int                          `json:"page"`
-	PageSize      int                          `json:"page_size"`
-	Total         int                          `json:"total"`
-	Pages         int                          `json:"pages"`
-	RequestTotal  int                          `json:"request_total,omitempty"`
-	ResponseTotal int                          `json:"response_total,omitempty"`
-	Truncated     bool                         `json:"truncated,omitempty"`
-	CapturedAt    *time.Time                   `json:"captured_at,omitempty"`
+	SessionID        string                       `json:"session_id"`
+	Direction        string                       `json:"direction"`
+	Model            string                       `json:"model,omitempty"`
+	Format           string                       `json:"format,omitempty"`
+	Stream           bool                         `json:"stream,omitempty"`
+	Protocol         *sessionproto.Analysis       `json:"protocol,omitempty"`
+	RequestProtocol  *sessionproto.Analysis       `json:"request_protocol,omitempty"`
+	ResponseProtocol *sessionproto.Analysis       `json:"response_protocol,omitempty"`
+	Messages         []telemetry.AIMessagePreview `json:"messages"`
+	Tools            []string                     `json:"tools,omitempty"`
+	Preview          string                       `json:"preview,omitempty"`
+	Page             int                          `json:"page"`
+	PageSize         int                          `json:"page_size"`
+	Total            int                          `json:"total"`
+	Pages            int                          `json:"pages"`
+	RequestTotal     int                          `json:"request_total,omitempty"`
+	ResponseTotal    int                          `json:"response_total,omitempty"`
+	Truncated        bool                         `json:"truncated,omitempty"`
+	CapturedAt       *time.Time                   `json:"captured_at,omitempty"`
 }
 
 func (server *Server) handleSessionHistory(
@@ -188,6 +192,8 @@ func (server *Server) handleSessionAIContent(
 			result.Stream = (requestStructure != nil && requestStructure.Stream) ||
 				(responseStructure != nil && responseStructure.Stream)
 			result.Tools = aiStructureTools(requestStructure)
+			result.RequestProtocol = aiStructureProtocol(requestStructure)
+			result.ResponseProtocol = aiStructureProtocol(responseStructure)
 			result.Total = len(timeline)
 			result.Pages = pageCount(result.Total, pageSize)
 			page = boundedPage(page, result.Pages)
@@ -203,6 +209,7 @@ func (server *Server) handleSessionAIContent(
 		if structure != nil {
 			result.Format = structure.Format
 			result.Stream = structure.Stream
+			result.Protocol = aiStructureProtocol(structure)
 			result.Tools = append([]string(nil), structure.Tools...)
 			result.Total = len(structure.Messages)
 			result.Pages = pageCount(result.Total, pageSize)
@@ -228,6 +235,13 @@ func aiStructureTools(structure *telemetry.AIContentStructure) []string {
 		return nil
 	}
 	return append([]string(nil), structure.Tools...)
+}
+
+func aiStructureProtocol(structure *telemetry.AIContentStructure) *sessionproto.Analysis {
+	if structure == nil {
+		return nil
+	}
+	return structure.Protocol.Clone()
 }
 
 // mergeAICallTimeline keeps the historical request in its original order,

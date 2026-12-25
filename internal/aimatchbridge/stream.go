@@ -19,8 +19,14 @@ func FromStream(
 	sourceComplete bool,
 	incompleteReason string,
 ) aimatch.Result {
+	protocolName := parsed.StreamType
+	if parsed.ProtocolAnalysis != nil &&
+		parsed.ProtocolAnalysis.API != "" &&
+		parsed.ProtocolAnalysis.API != "unknown" {
+		protocolName = string(parsed.ProtocolAnalysis.API)
+	}
 	return fromStreamMessages(
-		captureID, direction, parsed.StreamType, parsed.Messages,
+		captureID, direction, protocolName, parsed.Messages,
 		sourceComplete, incompleteReason,
 	)
 }
@@ -58,6 +64,11 @@ func FromAuditPayload(
 	}
 	if strings.TrimSpace(protocolName) == "" {
 		protocolName = parsed.StreamType
+		if parsed.ProtocolAnalysis != nil &&
+			parsed.ProtocolAnalysis.API != "" &&
+			parsed.ProtocolAnalysis.API != "unknown" {
+			protocolName = string(parsed.ProtocolAnalysis.API)
+		}
 	}
 	return fromStreamMessages(
 		captureID, direction, protocolName, parsed.Messages,

@@ -2,6 +2,7 @@ package transparent
 
 import (
 	"bufio"
+	"fmt"
 	"net"
 	"strings"
 	"time"
@@ -21,36 +22,45 @@ func peekRawEndpointProtocol(
 	reader *bufio.Reader,
 	timeout time.Duration,
 ) (*bufio.Reader, string, string) {
+	reader, protocolName, host, _ := probeRawEndpointProtocol(connection, reader, timeout)
+	return reader, protocolName, host
+}
+
+func probeRawEndpointProtocol(
+	connection net.Conn,
+	reader *bufio.Reader,
+	timeout time.Duration,
+) (*bufio.Reader, string, string, error) {
 	if reader == nil {
-		return reader, "", ""
+		return reader, "", "", fmt.Errorf("protocol probe has no buffered reader")
 	}
-	if err := connection.SetReadDeadline(time.Now().Add(timeout)); err != nil {
-		return reader, "", ""
+	if err := connection.SetReadDeadline(time.Now().Add(timeout)); err != nil && reader.Buffered() == 0 {
+		return reader, "", "", fmt.Errorf("set protocol probe deadline: %w", err)
 	}
 	header, err := reader.Peek(len("CONNECT "))
 	_ = connection.SetReadDeadline(time.Time{})
 	if err != nil {
-		return reader, "", ""
+		return reader, "", "", fmt.Errorf("read protocol prefix: %w", err)
 	}
 	if header[0] == 0x16 && header[1] == 0x03 {
 		name, nameErr := peekTLSServerName(connection, reader, timeout)
 		if nameErr != nil {
 			// This is still TLS, even when it has no usable SNI.
-			return reader, "tls", ""
+			return reader, "tls", "", nil
 		}
-		return reader, "tls", name
+		return reader, "tls", name, nil
 	}
 	if !looksLikeHTTPRequestStart(header[:5]) {
-		return reader, "", ""
+		return reader, "", "", nil
 	}
 	wrapped, host, hostErr := peekHTTPHost(connection, reader, timeout)
 	if hostErr != nil || strings.TrimSpace(host) == "" {
-		return wrapped, "", ""
+		return wrapped, "", "", hostErr
 	}
 	if strings.HasPrefix(string(header), "CONNECT ") {
-		return wrapped, "connect", host
+		return wrapped, "connect", host, nil
 	}
-	return wrapped, "http", host
+	return wrapped, "http", host, nil
 }
 
 func looksLikeHTTPRequestStart(header []byte) bool {

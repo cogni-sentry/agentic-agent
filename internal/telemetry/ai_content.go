@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"agentic-agent/internal/aimatch"
+	"agentic-agent/internal/sessionproto"
 )
 
 const (
@@ -63,10 +64,11 @@ type AIToolCallDetail struct {
 }
 
 type AIContentStructure struct {
-	Format   string             `json:"format,omitempty"`
-	Stream   bool               `json:"stream,omitempty"`
-	Messages []AIMessagePreview `json:"messages,omitempty"`
-	Tools    []string           `json:"tools,omitempty"`
+	Format   string                 `json:"format,omitempty"`
+	Stream   bool                   `json:"stream,omitempty"`
+	Messages []AIMessagePreview     `json:"messages,omitempty"`
+	Tools    []string               `json:"tools,omitempty"`
+	Protocol *sessionproto.Analysis `json:"protocol,omitempty"`
 }
 
 // RequestContentAnalysis is the shared result of one request-body decode. It
@@ -270,6 +272,7 @@ func rawRequestStructureFromDecoded(decoded map[string]any) *AIContentStructure 
 		Stream: boolValue(decoded["stream"]),
 		Tools:  collectToolNames(decoded["tools"], -1),
 	}
+	attachRequestProtocol(structure, decoded)
 	var messages []AIMessagePreview
 	switch {
 	case decoded["messages"] != nil:
@@ -298,6 +301,12 @@ func rawRequestStructureFromDecoded(decoded map[string]any) *AIContentStructure 
 		case decoded["messages"] != nil || decoded["input"] != nil || decoded["contents"] != nil:
 			return structure
 		default:
+			// Protocol-only surfaces such as MCP/A2A tools/call have no model
+			// transcript, but their normalized protocol metadata still belongs
+			// to AI session details.
+			if structure.Protocol != nil {
+				return structure
+			}
 			return nil
 		}
 	}
@@ -397,7 +406,11 @@ func BoundAIContentStructureForStorageWithStatus(
 		Format: structure.Format,
 		Stream: structure.Stream,
 	}
+	result.Protocol = structure.Protocol.Clone()
 	truncated := false
+	if result.Protocol != nil && result.Protocol.Truncated {
+		truncated = true
+	}
 	if len(structure.Tools) > 0 {
 		result.Tools = append([]string(nil), structure.Tools...)
 		if len(result.Tools) > maxStoredAIContentMessages {
@@ -522,36 +535,60 @@ func truncateAIStorageText(value string, limit int) (string, bool) {
 func ResponseStructure(body []byte, preview string) *AIContentStructure {
 	if messages := responseToolMessagesFromBody(body); len(messages) > 0 {
 		format, stream := responseWireFormat(body)
-		return &AIContentStructure{
+		return attachResponseProtocol(&AIContentStructure{
 			Format:   format,
 			Stream:   stream,
 			Messages: boundedMessages(messages),
-		}
+		}, body)
 	}
 	if messages, handled := doubaoResponseMessages(body); handled {
 		if len(messages) == 0 {
 			return nil
 		}
-		return &AIContentStructure{
+		return attachResponseProtocol(&AIContentStructure{
 			Format:   "sse",
 			Stream:   true,
 			Messages: boundedMessages(messages),
-		}
+		}, body)
 	}
 	content, format, stream := decodeResponseContent(body)
 	if strings.TrimSpace(content) == "" {
 		content = preview
 	}
 	if strings.TrimSpace(content) == "" {
-		return nil
+		return attachResponseProtocol(nil, body)
 	}
-	return &AIContentStructure{
+	return attachResponseProtocol(&AIContentStructure{
 		Format: format,
 		Stream: stream,
 		Messages: boundedMessages([]AIMessagePreview{{
 			Role: "assistant", Content: content,
 		}}),
+	}, body)
+}
+
+func attachRequestProtocol(structure *AIContentStructure, decoded map[string]any) {
+	if structure == nil || len(decoded) == 0 {
+		return
 	}
+	analysis := sessionproto.AnalyzeRequestValue(decoded)
+	if analysis.API != sessionproto.APIUnknown || len(analysis.Blocks) > 0 || analysis.Error != nil {
+		structure.Protocol = &analysis
+	}
+}
+
+func attachResponseProtocol(structure *AIContentStructure, body []byte) *AIContentStructure {
+	analysis := sessionproto.AnalyzeResponse(body, "", 0)
+	if analysis.API == sessionproto.APIUnknown && len(analysis.Blocks) == 0 &&
+		analysis.Error == nil {
+		return structure
+	}
+	if structure == nil {
+		format, stream := responseWireFormat(body)
+		structure = &AIContentStructure{Format: format, Stream: stream}
+	}
+	structure.Protocol = &analysis
+	return structure
 }
 
 func responseWireFormat(body []byte) (format string, stream bool) {

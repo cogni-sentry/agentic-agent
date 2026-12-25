@@ -13,7 +13,7 @@ import (
 const maxTLSRecordSize = 64 * 1024
 
 func peekTLSServerName(connection net.Conn, reader *bufio.Reader, timeout time.Duration) (string, error) {
-	if err := connection.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+	if err := connection.SetReadDeadline(time.Now().Add(timeout)); err != nil && reader.Buffered() == 0 {
 		return "", err
 	}
 	defer connection.SetReadDeadline(time.Time{})

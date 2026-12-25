@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1094,6 +1095,10 @@ func assetDetails(asset assetplugin.Asset) map[string]string {
 		{"output_modes", func() string { return metadata("output_modes") }},
 		{"artifact_kind", func() string { return metadata("artifact_kind") }},
 		{"hook_event", func() string { return metadata("hook_event") }},
+		{"hook_matcher", func() string { return metadata("hook_matcher") }},
+		{"hook_timeout", func() string { return metadata("hook_timeout") }},
+		{"content_hash", func() string { return metadata("content_hash") }},
+		{"config_fingerprint", func() string { return metadata("config_fingerprint") }},
 		{"application_id", func() string { return metadata("application_id") }},
 		{"bundle_id", func() string { return metadata("bundle_id") }},
 		{"software_source", func() string { return metadata("software_source") }},
@@ -1109,6 +1114,14 @@ func assetDetails(asset assetplugin.Asset) map[string]string {
 			result[item.name] = value
 		}
 	}
+	if asset.Correlation != nil {
+		result["asset_lineage_id"] = asset.Correlation.LineageID
+		result["asset_lineage_kind"] = asset.Correlation.Kind
+		result["deployment_state"] = asset.Correlation.State
+		result["deployment_clients"] = strings.Join(asset.Correlation.Clients, ", ")
+		result["deployment_count"] = strconv.Itoa(len(asset.Correlation.Deployments))
+		result["variant_count"] = strconv.Itoa(asset.Correlation.Variants)
+	}
 	return result
 }
 
@@ -1121,6 +1134,8 @@ func assetDetailText(metadata map[string]any, key string) string {
 			return "true"
 		}
 		return "false"
+	case float64:
+		return strconv.FormatFloat(typed, 'f', -1, 64)
 	case []string:
 		return strings.Join(typed, ", ")
 	case []any:

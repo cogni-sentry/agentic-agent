@@ -49,9 +49,14 @@ do next.
 ## Current Capabilities
 
 - Discover local AI agents, desktop apps, browser-delivered AI use, related websites,
-  configuration, and local conversation history.
+  configuration, and local conversation history. Native MCP servers, skills, hooks,
+  commands, subagents, instructions and plugins are attributed to their owning client;
+  mirrored copies and same-name variants share a deployment lineage.
 - Inspect AI connections on-device, understand requests, responses, tool calls, and
-  tool results, and fall back immediately for non-AI or unrecognized traffic.
+  tool results, and fall back immediately for non-AI or unrecognized traffic. The
+  protocol analysis identifies OpenAI Chat, OpenAI Responses, Anthropic Messages,
+  Gemini, MCP and A2A shapes, including reasoning, signed/opaque content, server tools,
+  stop reasons and errors without storing provider error bodies.
 - Present findings in a user-facing Security center covering content signals, AI
   extension risks, and optional contextual review.
 - Show app, website, and protection status; let users pause or resume protection for

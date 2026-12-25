@@ -135,6 +135,22 @@ CGO_ENABLED=0 go build -o discovery ./cmd/discovery/
 - 扫描结果随附 `coverage` 和未命中已知规则的 `review_queue`；
 - 环境变量值与 Header 值不会进入资产结果，Hook 命令中的常见凭据参数会脱敏。
 
+### 跨 Agent 部署关联与原生资产覆盖
+
+资产不再只是按配置文件孤立计数。扫描器会保留每次声明的客户端、路径、作用域、
+运行状态和内容指纹，并为同一逻辑对象生成稳定的 `correlation`：
+
+- `mirrored`：多个 Agent 引用同一 MCP 启动声明，或多个 Skill 目录内容完全一致；
+- `variants`：名称相同但启动参数、Skill 整目录哈希或可编程产物内容不同；
+- `deployments`：组内全部客户端和配置位置，合并和去重不会丢失声明来源。
+
+当前还覆盖 Pi Coding Agent，以及 Gemini CLI、Antigravity、Qwen Code、Qoder、
+Pi、oh-my-pi、Droid、Trae、Juggler、Crush、CodeBuddy、Alma 和 Kimi Code 的
+MCP 配置。Hook 清点同时解析 Claude/Codex/Gemini 的嵌套组、Cursor v1 扁平项、
+ZCode `hooks.events` 和 Antigravity 命名 Hook；只保存脱敏后的命令及不可逆语义
+指纹，不携带原始秘密；MCP 指纹包含环境变量和 Header 名称而不包含其值，
+因此轮换凭据不会把同一逻辑资产管理成不同变体。
+
 ### 配置驱动的场景适配
 
 厂商路径、启动器、项目根、插件布局、开放世界信号和脱敏关键字均放在

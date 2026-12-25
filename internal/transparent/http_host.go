@@ -17,7 +17,7 @@ func peekHTTPHost(
 	reader *bufio.Reader,
 	timeout time.Duration,
 ) (*bufio.Reader, string, error) {
-	if err := connection.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+	if err := connection.SetReadDeadline(time.Now().Add(timeout)); err != nil && reader.Buffered() == 0 {
 		return reader, "", err
 	}
 	defer connection.SetReadDeadline(time.Time{})

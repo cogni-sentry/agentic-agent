@@ -101,6 +101,49 @@ export type AIContentStructure = {
   stream?: boolean;
   messages?: AIMessagePreview[];
   tools?: string[];
+  protocol?: AIProtocolAnalysis;
+};
+
+export type AIProtocolAnalysis = {
+  api: string;
+  request_api?: string;
+  response_api?: string;
+  transport?: string;
+  confidence?: string;
+  evidence?: string[];
+  model?: string;
+  tools?: Array<{
+    namespace?: string;
+    name: string;
+    kind?: string;
+  }>;
+  blocks?: Array<{
+    direction: string;
+    role?: string;
+    kind: string;
+    name?: string;
+    id?: string;
+    parent_id?: string;
+    is_error?: boolean;
+    opaque?: boolean;
+    bytes?: number;
+  }>;
+  stop_reason?: string;
+  raw_stop_reason?: string;
+  request_id?: string;
+  response_id?: string;
+  error?: {
+    code?: string;
+    type?: string;
+    status?: number;
+    message_length?: number;
+  };
+  features?: string[];
+  opaque_reasoning?: boolean;
+  tool_call_count?: number;
+  tool_result_count?: number;
+  server_tool_count?: number;
+  truncated?: boolean;
 };
 
 export type AIRegexMatch = {
@@ -141,6 +184,9 @@ export type AIContentPage = {
   model?: string;
   format?: string;
   stream?: boolean;
+  protocol?: AIProtocolAnalysis;
+  request_protocol?: AIProtocolAnalysis;
+  response_protocol?: AIProtocolAnalysis;
   messages: AIMessagePreview[];
   tools?: string[];
   preview?: string;

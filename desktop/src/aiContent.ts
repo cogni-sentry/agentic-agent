@@ -1,4 +1,9 @@
-import type { AIContentStructure, AIMessagePreview, Session } from "./types";
+import type {
+  AIContentStructure,
+  AIMessagePreview,
+  AIProtocolAnalysis,
+  Session,
+} from "./types";
 
 export type ParsedAIContent = {
   format: string;
@@ -7,6 +12,11 @@ export type ParsedAIContent = {
   tools: string[];
   source: "structured" | "legacy" | "text";
   raw?: string;
+  protocol?: AIProtocolAnalysis;
+  protocols?: {
+    request?: AIProtocolAnalysis;
+    response?: AIProtocolAnalysis;
+  };
 };
 
 function streamingMessageFamily(message: AIMessagePreview, stream: boolean): string {
@@ -307,19 +317,27 @@ export function parseAIContentPreview(
   preview: string | undefined,
   kind: "request" | "response",
   fallbackModel?: string,
+  protocols?: ParsedAIContent["protocols"],
 ): ParsedAIContent | undefined {
-  if (structure?.messages?.length || structure?.tools?.length) {
+  const protocol = structure?.protocol;
+  if (protocol || protocols?.request || protocols?.response ||
+      structure?.messages?.length || structure?.tools?.length) {
+    const tools = structure?.tools?.length
+      ? structure.tools
+      : (protocol?.tools || []).map(tool => tool.name).filter(Boolean);
     return {
-      format: structure.format || (kind === "response" ? "response" : "json"),
-      stream: Boolean(structure.stream),
+      format: protocol?.api || structure?.format || (kind === "response" ? "response" : "json"),
+      stream: Boolean(structure?.stream || protocol?.transport === "sse"),
       messages: normalizeAIMessageTimeline(
-        structure.messages || [],
+        structure?.messages || [],
         kind,
-        Boolean(structure.stream),
+        Boolean(structure?.stream),
       ),
-      tools: structure.tools || [],
+      tools,
       source: "structured",
       raw: preview,
+      ...(protocol ? { protocol } : {}),
+      ...(protocols ? { protocols } : {}),
     };
   }
   const text = preview?.trim();
@@ -412,12 +430,16 @@ export function primaryAIMessage(content: ParsedAIContent | undefined): AIMessag
 export function aiFormatLabel(format?: string): string {
   return ({
     timeline: "完整调用时序",
+    openai_chat_completions: "OpenAI Chat Completions",
+    openai_responses: "OpenAI Responses",
+    anthropic_messages: "Anthropic Messages",
+    gemini_generate_content: "Gemini GenerateContent",
     responses: "Responses API",
     messages: "Messages API",
     gemini: "Gemini",
     completion: "Completion",
-    mcp: "MCP",
-    a2a: "A2A",
+    mcp: "MCP JSON-RPC",
+    a2a: "A2A JSON-RPC",
     "doubao-indexeddb": "豆包本地记录",
     sse: "SSE 流",
     error: "服务端错误",
@@ -425,6 +447,31 @@ export function aiFormatLabel(format?: string): string {
     json: "JSON",
     text: "文本",
   } as Record<string, string>)[format || ""] || format || "AI 消息";
+}
+
+export function aiTransportLabel(transport?: string): string {
+  return ({
+    http_json: "HTTP JSON",
+    sse: "SSE",
+    websocket: "WebSocket",
+  } as Record<string, string>)[transport || ""] || transport || "";
+}
+
+export function aiProtocolBlockLabel(kind?: string): string {
+  return ({
+    text: "文本",
+    reasoning: "推理",
+    tool_call: "工具调用",
+    tool_result: "工具结果",
+    server_tool_call: "服务端工具调用",
+    server_tool_result: "服务端工具结果",
+    image: "图像",
+    audio: "音频",
+    video: "视频",
+    file: "文件",
+    code: "代码",
+    unknown: "协议事件",
+  } as Record<string, string>)[kind || ""] || kind || "协议事件";
 }
 
 export function aiRoleLabel(role?: string): string {

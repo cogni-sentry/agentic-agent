@@ -102,6 +102,23 @@ type Risk struct {
 	AuditHash    string   `json:"audit_hash,omitempty"`
 }
 
+type AssetDeployment struct {
+	Client      string `json:"client,omitempty"`
+	Path        string `json:"path,omitempty"`
+	Scope       string `json:"scope,omitempty"`
+	Liveness    string `json:"liveness,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+}
+
+type Correlation struct {
+	LineageID   string            `json:"lineage_id"`
+	Kind        string            `json:"kind"`
+	State       string            `json:"state"`
+	Clients     []string          `json:"clients,omitempty"`
+	Variants    int               `json:"variants"`
+	Deployments []AssetDeployment `json:"deployments,omitempty"`
+}
+
 type ScanIssue struct {
 	Surface string `json:"surface"`
 	Path    string `json:"path,omitempty"`
@@ -145,6 +162,7 @@ type Asset struct {
 	Evidence         []string       `json:"evidence,omitempty"`
 	EvidenceDetails  []Evidence     `json:"evidence_details,omitempty"`
 	Risk             *Risk          `json:"risk,omitempty"`
+	Correlation      *Correlation   `json:"correlation,omitempty"`
 	Metadata         map[string]any `json:"metadata,omitempty"`
 	SkillNames       []string       `json:"skill_names,omitempty"`
 	Skills           []Skill        `json:"skills,omitempty"`
@@ -359,6 +377,25 @@ func convertAsset(item model.DiscoveredAgent) Asset {
 			AuditSignals: append([]string(nil), item.Risk.AuditSignals...),
 			AuditHash:    item.Risk.AuditHash,
 		}
+	}
+	if item.Correlation != nil {
+		correlation := &Correlation{
+			LineageID: item.Correlation.LineageID,
+			Kind:      item.Correlation.Kind,
+			State:     item.Correlation.State,
+			Clients:   append([]string(nil), item.Correlation.Clients...),
+			Variants:  item.Correlation.Variants,
+		}
+		for _, deployment := range item.Correlation.Deployments {
+			correlation.Deployments = append(correlation.Deployments, AssetDeployment{
+				Client:      deployment.Client,
+				Path:        deployment.Path,
+				Scope:       deployment.Scope,
+				Liveness:    deployment.Liveness,
+				Fingerprint: deployment.Fingerprint,
+			})
+		}
+		asset.Correlation = correlation
 	}
 	if item.Package != nil {
 		asset.Evidence = append(asset.Evidence, item.Package.Name+"@"+item.Package.Version)

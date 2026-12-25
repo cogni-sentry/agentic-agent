@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"agentic-agent/internal/sessionproto"
 )
 
 func TestAnalyzePreservesCompleteLongMessagePair(t *testing.T) {
@@ -760,24 +762,25 @@ func TestAnalyzeWebSocketProtocolJSONFrames(t *testing.T) {
 		response string
 		prompt   string
 		reply    string
+		api      sessionproto.API
 	}{
 		{
 			name:     "OpenAI chat",
 			request:  `{"messages":[{"role":"user","content":"OpenAI WS"}]}`,
 			response: `{"choices":[{"message":{"role":"assistant","content":"OpenAI WS reply"}}]}`,
-			prompt:   "OpenAI WS", reply: "OpenAI WS reply",
+			prompt:   "OpenAI WS", reply: "OpenAI WS reply", api: sessionproto.APIOpenAIChat,
 		},
 		{
 			name:     "Anthropic messages",
-			request:  `{"messages":[{"role":"user","content":[{"type":"text","text":"Anthropic WS"}]}]}`,
+			request:  `{"max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"Anthropic WS"}]}]}`,
 			response: `{"role":"assistant","content":[{"type":"text","text":"Anthropic WS reply"}]}`,
-			prompt:   "Anthropic WS", reply: "Anthropic WS reply",
+			prompt:   "Anthropic WS", reply: "Anthropic WS reply", api: sessionproto.APIAnthropicMessage,
 		},
 		{
 			name:     "Gemini generateContent",
 			request:  `{"contents":[{"role":"user","parts":[{"text":"Gemini WS"}]}]}`,
 			response: `{"candidates":[{"content":{"role":"model","parts":[{"text":"Gemini WS reply"}]}}]}`,
-			prompt:   "Gemini WS", reply: "Gemini WS reply",
+			prompt:   "Gemini WS", reply: "Gemini WS reply", api: sessionproto.APIGeminiGenerate,
 		},
 	}
 	for _, test := range tests {
@@ -792,6 +795,11 @@ func TestAnalyzeWebSocketProtocolJSONFrames(t *testing.T) {
 			if result.StreamType != "WebSocket" ||
 				result.Prompt != test.prompt || result.Response != test.reply {
 				t.Fatalf("result = %#v", result)
+			}
+			if result.ProtocolAnalysis == nil ||
+				result.ProtocolAnalysis.API != test.api ||
+				result.ProtocolAnalysis.Transport != sessionproto.TransportWebSocket {
+				t.Fatalf("protocol analysis = %#v", result.ProtocolAnalysis)
 			}
 		})
 	}

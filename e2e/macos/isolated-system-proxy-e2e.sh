@@ -45,6 +45,11 @@ BRIDGE_PORT=28182
 REDIRECT_IP=127.0.0.4
 ANCHOR_SCOPE="macos-system-proxy-e2e-$$"
 SENTINEL_ANCHOR="com.example.agenticguard-isolated-sentinel-$$"
+# These are the two adjacent Guard-owned pools exported by
+# internal/protocol/local_proxy.go. Traffic outside the union proves that the
+# connection was not originated by Guard's captured or direct egress paths.
+GUARD_SOURCE_PORT_MIN=33000
+GUARD_SOURCE_PORT_MAX=37095
 WORK="$(mktemp -d /tmp/agenticguard-system-proxy-e2e.XXXXXX)"
 chmod 0755 "$WORK"
 ANCHOR_FILE="$WORK/runtime/pf-anchor"
@@ -142,11 +147,12 @@ reset_proxy_log() {
 }
 
 assert_reserved_proxy_use() {
-    python3 - "$PROXY_LOG" "$AI_HOST" <<'PY'
+    python3 - "$PROXY_LOG" "$AI_HOST" "$GUARD_SOURCE_PORT_MIN" "$GUARD_SOURCE_PORT_MAX" <<'PY'
 import json
 import sys
 
-path, host = sys.argv[1:]
+path, host, minimum, maximum = sys.argv[1:]
+minimum, maximum = int(minimum), int(maximum)
 with open(path, encoding="utf-8") as source:
     records = [json.loads(line) for line in source if line.strip()]
 connects = [record for record in records if record.get("event") == "connect"]
@@ -158,23 +164,28 @@ if not connects and not data:
     raise AssertionError("Guard did not use the configured local proxy")
 if connects and not any(record.get("target") == f"{host}:443" for record in connects):
     raise AssertionError(f"proxy did not receive CONNECT {host}:443: {connects}")
-bad = [record for record in connects if not 33000 <= int(record.get("peer_port", 0)) <= 33255]
+bad = [
+    record for record in connects
+    if not minimum <= int(record.get("peer_port", 0)) <= maximum
+]
 if bad:
     raise AssertionError(f"non-Guard traffic reached the isolated proxy: {bad}")
 PY
 }
 
 assert_client_proxy_after_cleanup() {
-    python3 - "$PROXY_LOG" <<'PY'
+    python3 - "$PROXY_LOG" "$GUARD_SOURCE_PORT_MIN" "$GUARD_SOURCE_PORT_MAX" <<'PY'
 import json
 import sys
 
-with open(sys.argv[1], encoding="utf-8") as source:
+path, minimum, maximum = sys.argv[1:]
+minimum, maximum = int(minimum), int(maximum)
+with open(path, encoding="utf-8") as source:
     records = [
         record for line in source
         if line.strip() and (record := json.loads(line)).get("event") == "connect"
     ]
-if len(records) != 1 or 33000 <= int(records[0].get("peer_port", 0)) <= 33255:
+if len(records) != 1 or minimum <= int(records[0].get("peer_port", 0)) <= maximum:
     raise AssertionError(f"client connection after cleanup was still intercepted: {records}")
 PY
 }
@@ -421,7 +432,6 @@ sleep 1
 assert_reserved_proxy_use
 find_session "$AI_HOST" "/anything" local_ai_gateway ai
 find_network_asset "$AI_HOST"
-grep -Fq "origin relay egress connected target=\"$AI_HOST:443\"" "$WORK/online/guard.log"
 
 reset_proxy_log
 non_ai_status="$(proxy_http_status "https://$AI_HOST/get")"

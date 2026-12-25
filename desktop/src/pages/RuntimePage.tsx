@@ -611,12 +611,17 @@ function usePagedAIContent(
         if (!mounted) return;
         const messages = Array.isArray(data.messages) ? data.messages : [];
         const tools = Array.isArray(data.tools) ? data.tools : [];
-        const structured = messages.length || tools.length
+        const protocols = direction === "timeline"
+          ? { request: data.request_protocol, response: data.response_protocol }
+          : undefined;
+        const structured = messages.length || tools.length || data.protocol ||
+            protocols?.request || protocols?.response
           ? {
               format: data.format,
               stream: data.stream,
               messages,
               tools,
+              protocol: data.protocol,
             }
           : undefined;
         setState({
@@ -626,6 +631,7 @@ function usePagedAIContent(
             data.preview,
             direction === "response" ? "response" : "request",
             data.model,
+            protocols,
           ),
           loading: false,
           error: "",
@@ -667,7 +673,12 @@ function PagedAIHistory({
   }, [timeline.data?.pages, timelinePage]);
 
   const hasMessages = (content?: ParsedAIContent) =>
-    Boolean(content?.messages?.some(message => message.content?.trim() || message.tool_calls?.length));
+    Boolean(
+      content?.messages?.some(message => message.content?.trim() || message.tool_calls?.length)
+      || content?.protocol?.blocks?.length
+      || content?.protocols?.request?.blocks?.length
+      || content?.protocols?.response?.blocks?.length,
+    );
   const requestCount = timeline.data?.request_total ?? 0;
   const responseCount = timeline.data?.response_total ?? 0;
   const complete = Boolean(timeline.data && responseCount > 0);

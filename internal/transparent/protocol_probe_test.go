@@ -18,13 +18,13 @@ func TestRawProtocolProbeRecognizesAndReplaysHTTPOnArbitraryPort(t *testing.T) {
 		_ = server.Close()
 	}()
 
-	reader, protocolName, host := peekRawEndpointProtocol(
+	reader, protocolName, host, probeErr := probeRawEndpointProtocol(
 		client,
 		bufio.NewReader(client),
 		2*time.Second,
 	)
 	if protocolName != "http" || host != "custom.example" {
-		t.Fatalf("probe = protocol %q host %q", protocolName, host)
+		t.Fatalf("probe = protocol %q host %q error=%v", protocolName, host, probeErr)
 	}
 	replayed, err := io.ReadAll(reader)
 	if err != nil {

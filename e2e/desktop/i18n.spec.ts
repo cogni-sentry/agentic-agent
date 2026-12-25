@@ -96,3 +96,26 @@ test("English mode covers all primary desktop pages", async ({ page }) => {
     ).toEqual([]);
   }
 });
+
+test("English mode covers deployment correlation and protocol analysis details", async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__AGENTICGUARD_UI_TOKEN__ = "e2e-local-token";
+    localStorage.setItem("agenticguard-locale", "en-US");
+  });
+  await page.goto("/advanced/assets");
+  await page.getByTestId("segment-mcp").click();
+  await page.getByText("Filesystem MCP").click();
+  const correlation = page.getByTestId("asset-correlation");
+  await expect(correlation).toContainText("Cross-client deployment");
+  await expect(correlation).toContainText("Identical copies");
+  await expect(correlation).toContainText("Asset lineage");
+  await expect(correlation).not.toContainText(/[\u3400-\u9fff]/);
+
+  await page.goto("/advanced/network");
+  await page.getByTestId("segment-sessions").click();
+  await page.getByTestId("session-row").filter({ hasText: "gpt-5-codex" }).getByRole("button", { name: "View details" }).click();
+  const protocol = page.getByTestId("session-detail-dialog").getByTestId("ai-protocol-summary");
+  await expect(protocol).toContainText("OpenAI Responses");
+  await expect(protocol).toContainText("Encrypted reasoning");
+  await expect(protocol).not.toContainText(/[\u3400-\u9fff]/);
+});

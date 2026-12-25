@@ -1,7 +1,14 @@
 import { expect, test } from "@playwright/test";
 import path from "node:path";
+import { protocolOnlyTimelinePage } from "./protocolFixture";
 
 const output = path.join(process.cwd(), "test-results", "desktop-visuals");
+
+test.beforeEach(async ({ page }) => {
+  // Screenshots must show settled UI rather than a 120ms navigation color
+  // transition captured halfway through.
+  await page.emulateMedia({ reducedMotion: "reduce" });
+});
 
 test("capture primary desktop surfaces for visual review", async ({ page, request }) => {
   await request.post("http://127.0.0.1:18091/__test/reset");
@@ -55,6 +62,10 @@ test("capture primary desktop surfaces for visual review", async ({ page, reques
   await page.getByTestId("session-row").filter({ hasText: "gpt-5-codex" }).getByRole("button", { name: "查看详情" }).click();
   await expect(page.getByTestId("session-detail-dialog")).toBeVisible();
   await page.screenshot({ path: path.join(output, "session-detail.png"), fullPage: true });
+  const protocolSummary = page.getByTestId("session-detail-dialog").getByTestId("ai-protocol-summary");
+  await expect(protocolSummary).toBeVisible();
+  await protocolSummary.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: path.join(output, "session-protocol.png"), fullPage: true });
   await page.getByTestId("session-detail-dialog").getByRole("button", { name: "关闭", exact: true }).click();
 
   await page.getByTestId("nav-diagnostics").click();
@@ -255,4 +266,58 @@ test("capture app history tab and pagination at desktop and compact widths", asy
   await page.setViewportSize({ width: 760, height: 900 });
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
   await page.screenshot({ path: path.join(output, "consumer-app-history-compact.png") });
+});
+
+test("capture cross-client asset correlation at desktop, dark, and compact widths", async ({ page, request }) => {
+  await request.post("http://127.0.0.1:18091/__test/reset");
+  await page.addInitScript(() => {
+    window.__AGENTICGUARD_UI_TOKEN__ = "e2e-local-token";
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/advanced/assets");
+  if (await page.locator("html").getAttribute("data-theme") !== "light") {
+    await page.getByRole("button", { name: "切换明暗主题" }).click();
+  }
+  await page.getByTestId("segment-mcp").click();
+  await page.getByText("Filesystem MCP").click();
+  const correlation = page.getByTestId("asset-correlation");
+  await expect(correlation).toContainText("一致副本");
+  await correlation.scrollIntoViewIfNeeded();
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+  await page.screenshot({ path: path.join(output, "asset-correlation.png") });
+
+  await page.getByRole("button", { name: "切换明暗主题" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await correlation.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: path.join(output, "asset-correlation-dark.png") });
+
+  await page.setViewportSize({ width: 760, height: 900 });
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+  await expect(correlation).toBeVisible();
+  await correlation.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: path.join(output, "asset-correlation-compact.png") });
+});
+
+test("capture protocol-only MCP call translation details", async ({ page, request }) => {
+  await request.post("http://127.0.0.1:18091/__test/reset");
+  await page.addInitScript(() => {
+    window.__AGENTICGUARD_UI_TOKEN__ = "e2e-local-token";
+  });
+  await page.route("**/api/sessions/session-active-1/ai-content?*", async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(protocolOnlyTimelinePage),
+    });
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/advanced/network");
+  await page.getByTestId("segment-sessions").click();
+  await page.getByTestId("session-row").filter({ hasText: "gpt-5-codex" }).getByRole("button", { name: "查看详情" }).click();
+  const dialog = page.getByTestId("session-detail-dialog");
+  const summary = dialog.getByTestId("ai-protocol-summary");
+  await expect(summary).toContainText("MCP JSON-RPC");
+  await expect(summary.getByTestId("ai-protocol-block")).toHaveCount(2);
+  await summary.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: path.join(output, "session-protocol-only.png") });
 });

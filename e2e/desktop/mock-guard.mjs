@@ -158,6 +158,20 @@ function initialSnapshot() {
             format: "responses",
             stream: true,
             tools: ["read_policy"],
+            protocol: {
+              api: "openai_responses",
+              request_api: "openai_responses",
+              transport: "http_json",
+              confidence: "confirmed",
+              tools: [{ name: "read_policy", kind: "function" }],
+              blocks: [
+                { direction: "request", role: "developer", kind: "text", bytes: 72 },
+                { direction: "request", role: "user", kind: "text", bytes: 43 },
+                { direction: "request", role: "tool", kind: "tool_result", parent_id: "call-policy", bytes: 6880 }
+              ],
+              tool_result_count: 1,
+              features: ["tool_results"]
+            },
             messages: [
               { role: "developer", content: "遵循本机策略，仅在必要时读取网络状态。", truncated: false },
               { role: "user", content: "检查终端网络策略并给出修复建议" },
@@ -166,6 +180,23 @@ function initialSnapshot() {
           },
           response_structure: {
             format: "sse",
+            stream: true,
+            protocol: {
+              api: "openai_responses",
+              response_api: "openai_responses",
+              transport: "sse",
+              confidence: "confirmed",
+              model: "gpt-5-codex",
+              response_id: "resp-fixture-1",
+              stop_reason: "stop",
+              raw_stop_reason: "completed",
+              blocks: [
+                { direction: "response", role: "assistant", kind: "reasoning", opaque: true, bytes: 320 },
+                { direction: "response", role: "assistant", kind: "text", bytes: 96 }
+              ],
+              opaque_reasoning: true,
+              features: ["opaque_reasoning"]
+            },
             messages: [{ role: "assistant", content: "已检查当前策略，建议保留现有 VPN 上游。" }]
           },
           request_match: {
@@ -346,7 +377,18 @@ function initialSnapshot() {
         observed_domains: [],
         network_requests: 0,
         network_bytes: 0,
-        details: { transport: "stdio", command: "npx @modelcontextprotocol/server-filesystem", auth: "process" },
+        details: {
+          transport: "stdio",
+          command: "npx @modelcontextprotocol/server-filesystem",
+          auth: "process",
+          asset_lineage_id: "mcp_server:f86449ada5e36700",
+          asset_lineage_kind: "mcp_server",
+          deployment_state: "mirrored",
+          deployment_clients: "Codex, Cursor",
+          deployment_count: "2",
+          variant_count: "1",
+          config_fingerprint: "a7e8759c1456bf00"
+        },
         skill_names: [],
         skills: [],
         skill_count: 0,
@@ -1163,6 +1205,9 @@ const server = http.createServer(async (req, res) => {
         stream: direction === "timeline"
           ? Boolean(requestStructure?.stream || responseStructure?.stream)
           : structure?.stream,
+        protocol: direction === "timeline" ? undefined : structure?.protocol,
+        request_protocol: direction === "timeline" ? requestStructure?.protocol : undefined,
+        response_protocol: direction === "timeline" ? responseStructure?.protocol : undefined,
         messages: page.items,
         tools: direction === "timeline" ? requestStructure?.tools || [] : structure?.tools || [],
         preview: direction === "response"

@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { aggregateSessionState, parseAIContentPreview, primaryAIMessage } from "./aiContent";
+import {
+  aggregateSessionState,
+  aiFormatLabel,
+  aiProtocolBlockLabel,
+  aiTransportLabel,
+  parseAIContentPreview,
+  primaryAIMessage,
+} from "./aiContent";
 
 describe("structured AI content", () => {
   it("uses backend role messages instead of rendering raw JSON", () => {
@@ -91,5 +98,42 @@ describe("structured AI content", () => {
       { state: "error" },
     ])).toEqual({ state: "closed", errorCount: 1 });
     expect(aggregateSessionState([{ state: "error" }])).toEqual({ state: "error", errorCount: 1 });
+  });
+
+  it("keeps protocol-only MCP analysis visible without inventing chat messages", () => {
+    const protocol = {
+      api: "mcp",
+      request_api: "mcp",
+      transport: "http_json",
+      confidence: "confirmed",
+      tools: [{ name: "read_file", kind: "function" }],
+      blocks: [{ direction: "request", role: "client", kind: "tool_call", name: "read_file" }],
+      tool_call_count: 1,
+    };
+    const parsed = parseAIContentPreview({ format: "json", protocol }, undefined, "request");
+    expect(parsed).toMatchObject({
+      format: "mcp",
+      tools: ["read_file"],
+      messages: [],
+      protocol,
+      source: "structured",
+    });
+    expect(aiFormatLabel(parsed?.format)).toBe("MCP JSON-RPC");
+    expect(aiTransportLabel(protocol.transport)).toBe("HTTP JSON");
+    expect(aiProtocolBlockLabel(protocol.blocks[0].kind)).toBe("工具调用");
+  });
+
+  it("preserves both request and response dialects in a timeline", () => {
+    const request = { api: "anthropic_messages", transport: "http_json", request_api: "anthropic_messages" };
+    const response = { api: "openai_chat_completions", transport: "sse", response_api: "openai_chat_completions" };
+    const parsed = parseAIContentPreview(
+      { format: "timeline", stream: true },
+      undefined,
+      "request",
+      undefined,
+      { request, response },
+    );
+    expect(parsed?.protocols).toEqual({ request, response });
+    expect(parsed?.stream).toBe(true);
   });
 });

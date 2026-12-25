@@ -294,6 +294,7 @@ func cloneAIStructure(structure *AIContentStructure) *AIContentStructure {
 	}
 	copied := *structure
 	copied.Tools = append([]string(nil), structure.Tools...)
+	copied.Protocol = structure.Protocol.Clone()
 	copied.Messages = make([]AIMessagePreview, len(structure.Messages))
 	for index, message := range structure.Messages {
 		copied.Messages[index] = message

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -205,8 +206,13 @@ func TestHeartbeatRetriesTransientProbeFailureWithoutBreakingCircuit(t *testing.
 		case <-time.After(5 * time.Millisecond):
 		}
 	}
-	if !proxy.Ready() || len(statuses) != 0 {
-		t.Fatalf("transient retry changed gateway readiness: ready=%v statuses=%d", proxy.Ready(), len(statuses))
+	for len(statuses) > 0 {
+		if statusErr := <-statuses; statusErr != nil {
+			t.Fatalf("transient failure broke the gateway circuit: %v", statusErr)
+		}
+	}
+	if !proxy.Ready() {
+		t.Fatal("transient retry changed gateway readiness")
 	}
 }
 
@@ -849,6 +855,68 @@ func TestHalfOpenProbeFailureReopensCircuit(t *testing.T) {
 	proxy.finishGatewayAttempt(recoveryProbe, gatewayAttemptFailed)
 	if proxy.Ready() || proxy.FullyReady() {
 		t.Fatal("failed recovery probe did not reopen the circuit")
+	}
+}
+
+func TestHalfOpenCircuitAdmitsExactlyOneConcurrentRecoveryProbe(t *testing.T) {
+	proxy := &Proxy{}
+	proxy.SetReady(false)
+	proxy.onHeartbeatSuccess()
+
+	const contenders = 64
+	start := make(chan struct{})
+	var admitted atomic.Int32
+	var invalid atomic.Bool
+	var wait sync.WaitGroup
+	wait.Add(contenders)
+	for index := 0; index < contenders; index++ {
+		go func() {
+			defer wait.Done()
+			<-start
+			recovery, allowed := proxy.acquireGatewayAttempt()
+			if !allowed {
+				if recovery {
+					invalid.Store(true)
+				}
+				return
+			}
+			if !recovery {
+				invalid.Store(true)
+			}
+			admitted.Add(1)
+		}()
+	}
+	close(start)
+	wait.Wait()
+	if invalid.Load() || admitted.Load() != 1 {
+		t.Fatalf("half-open admitted=%d invalid=%v", admitted.Load(), invalid.Load())
+	}
+	if proxy.FullyReady() {
+		t.Fatal("half-open state became fully ready before its probe completed")
+	}
+	proxy.finishGatewayAttempt(true, gatewayAttemptSucceeded)
+	if !proxy.FullyReady() {
+		t.Fatal("successful half-open probe did not close the circuit")
+	}
+}
+
+func TestHalfOpenHeartbeatsDoNotCloseCircuitWhileProbeIsInFlight(t *testing.T) {
+	proxy := &Proxy{}
+	proxy.SetReady(false)
+	proxy.onHeartbeatSuccess()
+	recovery, allowed := proxy.acquireGatewayAttempt()
+	if !allowed || !recovery {
+		t.Fatalf("recovery probe allowed=%v recovery=%v", allowed, recovery)
+	}
+	for index := 0; index < 10; index++ {
+		proxy.onHeartbeatSuccess()
+		if proxy.FullyReady() {
+			t.Fatal("heartbeat closed half-open circuit while traffic probe was still active")
+		}
+	}
+	proxy.finishGatewayAttempt(recovery, gatewayAttemptFailed)
+	if proxy.Ready() || proxy.FullyReady() {
+		t.Fatal("failed in-flight probe did not reopen the circuit")
 	}
 }
 

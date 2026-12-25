@@ -120,6 +120,29 @@ func TestAssetDetailsPreservesInstalledApplicationMetadata(t *testing.T) {
 	}
 }
 
+func TestAssetDetailsExposeCrossAgentDeploymentCorrelation(t *testing.T) {
+	details := assetDetails(assetplugin.Asset{
+		Correlation: &assetplugin.Correlation{
+			LineageID: "mcp_server:1234",
+			Kind:      "mcp_server",
+			State:     "mirrored",
+			Clients:   []string{"Claude Code", "Cursor"},
+			Variants:  1,
+			Deployments: []assetplugin.AssetDeployment{
+				{Client: "Claude Code", Path: "/home/me/.claude.json"},
+				{Client: "Cursor", Path: "/home/me/.cursor/mcp.json"},
+			},
+		},
+	})
+	if details["asset_lineage_id"] != "mcp_server:1234" ||
+		details["deployment_state"] != "mirrored" ||
+		details["deployment_clients"] != "Claude Code, Cursor" ||
+		details["deployment_count"] != "2" ||
+		details["variant_count"] != "1" {
+		t.Fatalf("correlation details = %#v", details)
+	}
+}
+
 func TestEmbeddedRulesMatchPluginSourceOfTruth(t *testing.T) {
 	source, err := os.ReadFile(filepath.Join(
 		"..", "..", "..", "plugins", "ai-asset-discovery", "rules", "agents.yaml",

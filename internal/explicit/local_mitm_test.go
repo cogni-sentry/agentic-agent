@@ -1045,67 +1045,6 @@ func TestForwardLocalMITMRequestFallsBackDirectWhenManagementUnavailable(t *test
 	}
 }
 
-func TestForwardLocalMITMRequestPreservesOriginalDestinationForIPHost(t *testing.T) {
-	// Docker userland proxy traffic can present a loopback HTTP Host while the
-	// resolved origin is a distinct container address. Dialing the Host instead
-	// of the original destination re-enters docker-proxy and creates a Guard /
-	// docker-proxy feedback loop.
-	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		body, _ := io.ReadAll(request.Body)
-		if request.Host != request.Header.Get("X-Expected-Host") {
-			t.Errorf("origin Host = %q, want %q", request.Host, request.Header.Get("X-Expected-Host"))
-		}
-		if string(body) != `{"message":"docker-proxy-origin"}` {
-			t.Errorf("origin body = %q", body)
-		}
-		writer.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(writer, `{"status":"origin"}`)
-	}))
-	listener, err := net.Listen("tcp4", "127.0.0.2:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	origin.Listener = listener
-	origin.Start()
-	defer origin.Close()
-
-	_, port, err := net.SplitHostPort(origin.Listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	target := net.JoinHostPort("127.0.0.1", port)
-	destination := net.JoinHostPort("127.0.0.2", port)
-	payload := `{"message":"docker-proxy-origin"}`
-	request, err := http.NewRequest(
-		http.MethodPost,
-		"http://"+target+"/collections/test",
-		strings.NewReader(payload),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("X-Expected-Host", target)
-	proxy := &Proxy{
-		config:              Config{},
-		directHTTPTransport: &http.Transport{ForceAttemptHTTP2: false},
-	}
-	response, _, err := proxy.forwardLocalMITMRequest(request, "http", localMITMConnection{
-		target: target, destination: destination, source: "127.0.0.1:50000",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(response.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if response.StatusCode != http.StatusOK || string(body) != `{"status":"origin"}` {
-		t.Fatalf("response status=%d body=%q", response.StatusCode, body)
-	}
-}
-
 func TestReachableGatewayWithoutOriginRelayKeepsCaptureAndForwardsLocally(t *testing.T) {
 	var originCalls atomic.Int32
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {

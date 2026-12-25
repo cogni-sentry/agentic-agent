@@ -14,6 +14,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/tiktoken-go/tokenizer"
+
+	"agentic-agent/internal/sessionproto"
 )
 
 // Complete AI captures are bounded by capture storage and quotas, not by the
@@ -35,13 +37,14 @@ type Message struct {
 }
 
 type Result struct {
-	StreamType      string    `json:"stream_type"`
-	Prompt          string    `json:"prompt,omitempty"`
-	Response        string    `json:"response,omitempty"`
-	Messages        []Message `json:"messages,omitempty"`
-	Usage           Usage     `json:"usage,omitempty"`
-	Complete        bool      `json:"complete,omitempty"`
-	CompletionEvent string    `json:"completion_event,omitempty"`
+	StreamType       string                 `json:"stream_type"`
+	Prompt           string                 `json:"prompt,omitempty"`
+	Response         string                 `json:"response,omitempty"`
+	Messages         []Message              `json:"messages,omitempty"`
+	Usage            Usage                  `json:"usage,omitempty"`
+	ProtocolAnalysis *sessionproto.Analysis `json:"protocol_analysis,omitempty"`
+	Complete         bool                   `json:"complete,omitempty"`
+	CompletionEvent  string                 `json:"completion_event,omitempty"`
 }
 
 type Usage struct {
@@ -83,6 +86,20 @@ func Analyze(
 		result.Response = joinRoleText(result.Messages, "assistant")
 	}
 	result.Usage = usageFromPayloads(requestBody, responseBody, result.Messages)
+	protocolRequest, protocolResponse := requestBody, responseBody
+	if statusCode == http.StatusSwitchingProtocols ||
+		strings.EqualFold(headerValue(responseHeaders, "Upgrade"), "websocket") {
+		protocolRequest = webSocketJSONPayloads(requestBody)
+		protocolResponse = webSocketJSONPayloads(responseBody)
+	}
+	protocolAnalysis := sessionproto.Analyze(
+		protocolRequest, protocolResponse,
+		requestHeaders, responseHeaders, statusCode,
+	)
+	if protocolAnalysis.API != sessionproto.APIUnknown ||
+		len(protocolAnalysis.Blocks) > 0 || protocolAnalysis.Error != nil {
+		result.ProtocolAnalysis = &protocolAnalysis
+	}
 	return result
 }
 
@@ -1049,6 +1066,54 @@ func analyzeWebSocket(requestBody, responseBody []byte) Result {
 	result.Prompt = firstRoleText(requestMessages, "user")
 	result.Response = joinRoleText(responseMessages, "assistant")
 	return result
+}
+
+// webSocketJSONPayloads extracts complete JSON messages from text frames and
+// recognizable binary-envelope strings. The protocol analyzer can then apply
+// the same schema normalization used for HTTP and SSE without depending on
+// the framing implementation.
+func webSocketJSONPayloads(body []byte) []byte {
+	var payloads bytes.Buffer
+	appendPayload := func(payload []byte) {
+		trimmed := bytes.TrimSpace(payload)
+		if len(trimmed) == 0 || !json.Valid(trimmed) {
+			return
+		}
+		if trimmed[0] != '{' && trimmed[0] != '[' {
+			return
+		}
+		if payloads.Len() > 0 {
+			payloads.WriteByte('\n')
+		}
+		payloads.Write(trimmed)
+	}
+	for len(body) > 0 {
+		frame, consumed, ok := parseFrame(body)
+		if !ok {
+			break
+		}
+		body = body[consumed:]
+		if frame.opcode == 0x8 {
+			continue
+		}
+		payload := frame.payload
+		if frame.compressed {
+			decoded, err := inflatePayload(payload)
+			if err != nil {
+				continue
+			}
+			payload = decoded
+		}
+		switch frame.opcode {
+		case 0x1:
+			appendPayload(payload)
+		case 0x2:
+			for _, text := range protobufStrings(payload) {
+				appendPayload([]byte(text))
+			}
+		}
+	}
+	return payloads.Bytes()
 }
 
 func conversationFromJSON(body []byte, direction, kind string) []Message {

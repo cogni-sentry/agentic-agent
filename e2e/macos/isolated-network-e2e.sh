@@ -176,28 +176,6 @@ echo "isolated PF rules before requests: $pre_client_rules"
     exit 1
 }
 
-# PF keeps redirection and filter rules in separate tables. Removing only the
-# NAT table must be detected and repaired quickly; -sr staying non-empty is not
-# evidence that traffic is still being redirected.
-anchor="$(managed_anchor 2>/dev/null || true)"
-[[ -n "$anchor" ]] || {
-    echo "isolated Guard did not publish its PF anchor lease" >&2
-    exit 1
-}
-"$PFCTL" -a "$anchor" -F nat >/dev/null 2>&1
-redirect_repaired=false
-for _ in {1..40}; do
-    if "$PFCTL" -a "$anchor" -sn 2>/dev/null | grep -Fq "rdr pass"; then
-        redirect_repaired=true
-        break
-    fi
-    sleep 0.2
-done
-[[ "$redirect_repaired" == true ]] || {
-    echo "isolated Guard did not restore a missing PF redirection table" >&2
-    exit 1
-}
-
 run_client() {
     local host="$1"
     local ip="$2"
@@ -235,6 +213,43 @@ ai = find(ai_host, "/v1/responses")
 assert ai["route"] == "local_ai_gateway" and ai["traffic_class"] == "ai", ai
 print("isolated Gateway + terminal relay route verified")
 PY
+
+# PF keeps redirection and filter rules in separate tables. Removing only the
+# NAT table is a fail-open signal from an independent safety component. Guard
+# must stop claiming capture readiness and must not reinstall redirection
+# until an explicit process restart; -sr staying non-empty is not evidence that
+# traffic is still being redirected.
+anchor="$(managed_anchor 2>/dev/null || true)"
+[[ -n "$anchor" ]] || {
+    echo "isolated Guard did not publish its PF anchor lease" >&2
+    exit 1
+}
+"$PFCTL" -a "$anchor" -F nat >/dev/null 2>&1
+direct_fail_open=false
+for _ in {1..40}; do
+    if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:$UI_PORT/api/snapshot" >"$WORK/fail-open-snapshot.json" 2>/dev/null &&
+        python3 - "$WORK/fail-open-snapshot.json" <<'PY'
+import json, sys
+snapshot = json.load(open(sys.argv[1]))
+network = snapshot["network_intercept"]
+message = str(network.get("message", "")).lower()
+raise SystemExit(0 if not network.get("ready") and "independent safety" in message else 1)
+PY
+    then
+        direct_fail_open=true
+        break
+    fi
+    sleep 0.2
+done
+[[ "$direct_fail_open" == true ]] || {
+    echo "isolated Guard did not enter direct fail-open after its NAT table was cleared" >&2
+    exit 1
+}
+if "$PFCTL" -a "$anchor" -sn 2>/dev/null | grep -Fq "rdr pass"; then
+    echo "isolated Guard reinstalled PF redirection after an independent safety clear" >&2
+    exit 1
+fi
+echo "independent PF safety clear kept direct fail-open active"
 
 # The independent observer must clear the system capture after Guard is killed.
 kill -KILL "$GUARD_PID"

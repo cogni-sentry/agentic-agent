@@ -896,6 +896,32 @@ agents:
         - ~/.omp/skills
         - "%APPDATA%/omp/skills"
 
+  - name: pi-coding-agent
+    display_name: "Pi Coding Agent"
+    description: "Terminal coding agent with native MCP, skills, packages, subagents and hooks"
+    category: "cli_agent"
+    min_confidence: possible
+    paths:
+      - path: ~/.pi/agent
+    features:
+      processes:
+        - pi
+      binaries:
+        - pi
+      packages:
+        - "@mariozechner/pi-coding-agent"
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+      version_flag: "--version"
+    probe:
+      command: pi
+      args: ["--version"]
+      version_regex: "([0-9]+\\.[0-9]+\\.[0-9]+)"
+    skills:
+      enabled: true
+      scan_paths:
+        - ~/.pi/agent/skills
+        - ~/.agents/skills
+
   - name: grok-cli
     display_name: "Grok CLI"
     description: "Open-source coding agent for the xAI Grok API with sub-agents, skills, remote control, and sandbox"
@@ -2501,6 +2527,20 @@ agents:
         - path: "~/.config/opencode/opencode.json"
         - path: "%APPDATA%/opencode/opencode.json"
           os: windows
+        - path: "~/.gemini/settings.json"
+        - path: "~/.gemini/antigravity-cli/settings.json"
+        - path: "~/.gemini/config/mcp_config.json"
+        - path: "~/.qwen/settings.json"
+        - path: "~/.qoder/settings.json"
+        - path: "~/.pi/agent/mcp.json"
+        - path: "~/.omp/mcp.json"
+        - path: "~/.factory/mcp.json"
+        - path: "~/.trae/mcp.json"
+        - path: "~/.juggler/mcp.json"
+        - path: "~/.config/crush/crush.json"
+        - path: "~/.codebuddy/.mcp.json"
+        - path: "~/.config/alma/mcp.json"
+        - path: "~/.kimi-code/mcp.json"
         - path: "~/.config/goose/config.yaml"
           server_keys: [extensions]
         - path: "%APPDATA%/Block/goose/config/config.yaml"
@@ -2513,6 +2553,21 @@ agents:
         - path: "~/projects/*/.mcp.json"
         - path: "~/repos/*/.mcp.json"
         - path: "~/*/*/.mcp.json"
+        - path: "~/dev/*/.gemini/settings.json"
+        - path: "~/src/*/.gemini/settings.json"
+        - path: "~/workspace/*/.gemini/settings.json"
+        - path: "~/dev/*/.qwen/settings.json"
+        - path: "~/src/*/.qwen/settings.json"
+        - path: "~/workspace/*/.qwen/settings.json"
+        - path: "~/dev/*/.qoder/settings.json"
+        - path: "~/src/*/.qoder/settings.json"
+        - path: "~/workspace/*/.qoder/settings.json"
+        - path: "~/*/*/.pi/mcp.json"
+        - path: "~/*/*/.omp/mcp.json"
+        - path: "~/*/*/.factory/mcp.json"
+        - path: "~/*/*/.trae/mcp.json"
+        - path: "~/*/*/.juggler/mcp.json"
+        - path: "~/*/*/.agents/mcp_config.json"
         - path: "/Library/Application Support/ClaudeCode/managed-settings.json"
           os: darwin
         - path: "/etc/claude-code/managed-settings.json"
@@ -2733,6 +2788,14 @@ agents:
         - { path: "~/dev/*/.claude/settings.local.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
         - { path: "~/*/*/.claude/settings.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
         - { path: "~/*/*/.claude/settings.local.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
+        - { path: "~/.codex/hooks.json", kind: "hooks", category: "ai_hook", client: "Codex" }
+        - { path: "~/.gemini/settings.json", kind: "hooks", category: "ai_hook", client: "Gemini CLI" }
+        - { path: "~/.cursor/hooks.json", kind: "hooks", category: "ai_hook", client: "Cursor" }
+        - { path: "~/.zcode/cli/config.json", kind: "hooks", category: "ai_hook", client: "ZCode" }
+        - { path: "~/.gemini/antigravity-cli/hooks.json", kind: "hooks", category: "ai_hook", client: "Antigravity" }
+        - { path: "~/dev/*/.cursor/hooks.json", kind: "hooks", category: "ai_hook", client: "Cursor" }
+        - { path: "~/src/*/.cursor/hooks.json", kind: "hooks", category: "ai_hook", client: "Cursor" }
+        - { path: "~/workspace/*/.cursor/hooks.json", kind: "hooks", category: "ai_hook", client: "Cursor" }
 
 # ============================================================
 # Package Manager Definitions (rule-driven)

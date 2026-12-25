@@ -60,6 +60,10 @@ type mcpDefinition struct {
 	HeaderNames  []string
 	Capabilities []string
 	OAuth        bool
+	// ConfigFingerprint hashes the semantic launch declaration and env/header
+	// names. Secret values are excluded so credential rotation does not fork
+	// the logical asset lineage.
+	ConfigFingerprint string
 }
 
 type mcpConfigResult struct {
@@ -117,8 +121,15 @@ func (scanner *MCPScanner) ScanDetailed(rules []model.AgentRule) ([]model.Discov
 						continue
 					}
 					seen[name] = struct{}{}
+					client := strings.TrimSpace(configPath.Client)
+					if client == "" {
+						client = inferMCPClient(path)
+					}
+					if client == "" {
+						client = rule.DisplayName
+					}
 					results = append(results,
-						scanner.buildMCPAsset(rule, path, definition, name))
+						scanner.buildMCPAsset(rule, path, definition, name, client))
 				}
 			}
 		}
@@ -382,6 +393,7 @@ func parseMCPServerDefinition(name string, definition map[string]any) (mcpDefini
 	}
 	item.URL = redactMCPURL(item.URL)
 	item.Transport = normalizedMCPTransport(item)
+	item.ConfigFingerprint = mcpConfigFingerprint(item)
 	return item, nil
 }
 
@@ -395,6 +407,34 @@ func sortedMapKeys(values map[string]any) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// mcpConfigFingerprint uses only parsed, format-neutral fields. A JSON and
+// TOML declaration of the same server therefore share a fingerprint even
+// though their syntax differs. It includes env/header names but not values, so
+// rotating a credential never forks the logical asset lineage.
+func mcpConfigFingerprint(definition mcpDefinition) string {
+	payload := struct {
+		Name        string   `json:"name"`
+		Command     string   `json:"command"`
+		Args        []string `json:"args,omitempty"`
+		URL         string   `json:"url,omitempty"`
+		Transport   string   `json:"transport,omitempty"`
+		Disabled    bool     `json:"disabled,omitempty"`
+		EnvNames    []string `json:"env_names,omitempty"`
+		HeaderNames []string `json:"header_names,omitempty"`
+	}{
+		Name: definition.Name, Command: definition.Command, Args: definition.Args,
+		URL: definition.URL, Transport: definition.Transport,
+		Disabled: definition.Disabled, EnvNames: uniqueSorted(definition.EnvNames),
+		HeaderNames: uniqueSorted(definition.HeaderNames),
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		encoded = []byte(fmt.Sprintf("%#v", payload))
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
 }
 
 func parseMCPTOML(content string) mcpConfigResult {
@@ -447,12 +487,14 @@ func parseMCPTOML(content string) mcpConfigResult {
 		definition := definitions[current]
 		if strings.HasPrefix(key, "env.") || sectionKind == "env" {
 			name := strings.TrimPrefix(key, "env.")
-			definition.EnvNames = append(definition.EnvNames, strings.Trim(name, `"'`))
+			name = strings.Trim(name, `"'`)
+			definition.EnvNames = append(definition.EnvNames, name)
 			continue
 		}
 		if strings.HasPrefix(key, "headers.") || sectionKind == "headers" {
 			name := strings.TrimPrefix(key, "headers.")
-			definition.HeaderNames = append(definition.HeaderNames, strings.Trim(name, `"'`))
+			name = strings.Trim(name, `"'`)
+			definition.HeaderNames = append(definition.HeaderNames, name)
 			continue
 		}
 		switch key {
@@ -495,6 +537,7 @@ func parseMCPTOML(content string) mcpConfigResult {
 		}
 		definition.URL = redactMCPURL(definition.URL)
 		definition.Transport = normalizedMCPTransport(*definition)
+		definition.ConfigFingerprint = mcpConfigFingerprint(*definition)
 		definition.EnvNames = uniqueSorted(definition.EnvNames)
 		definition.HeaderNames = uniqueSorted(definition.HeaderNames)
 		definition.Capabilities = uniqueSorted(definition.Capabilities)
@@ -660,6 +703,7 @@ func (scanner *MCPScanner) buildMCPAsset(
 	configPath string,
 	definition mcpDefinition,
 	name string,
+	client string,
 ) model.DiscoveredAgent {
 	config := scanner.config
 	category := rule.Category
@@ -736,18 +780,82 @@ func (scanner *MCPScanner) buildMCPAsset(
 		pinnedValue = *pinned
 	}
 	asset.Metadata = map[string]any{
-		"client": rule.DisplayName, "config_scope": scope,
+		"client": client, "config_scope": scope,
 		"config_path": configPath, "transport": definition.Transport,
 		"server_identity": mcpLaunchIdentity(definition),
 		"capabilities":    append([]string(nil), definition.Capabilities...),
 		"oauth":           definition.OAuth,
 		"args_count":      len(definition.Args), "disabled": definition.Disabled,
 		"pinned": pinnedValue, "launch_signature": mcpLaunchSignature(definition),
-		"env_names":        append([]string(nil), definition.EnvNames...),
-		"header_names":     append([]string(nil), definition.HeaderNames...),
-		"runtime_endpoint": definition.URL,
+		"config_fingerprint": definition.ConfigFingerprint,
+		"env_names":          append([]string(nil), definition.EnvNames...),
+		"header_names":       append([]string(nil), definition.HeaderNames...),
+		"runtime_endpoint":   definition.URL,
 	}
 	return asset
+}
+
+func inferMCPClient(configPath string) string {
+	path := strings.ToLower(filepath.ToSlash(configPath))
+	switch {
+	case strings.Contains(path, "claude_desktop_config"):
+		return "Claude Desktop"
+	case strings.Contains(path, "/.claude"):
+		return "Claude Code"
+	case strings.Contains(path, "/.cursor/"):
+		return "Cursor"
+	case strings.Contains(path, "/.codex/"), strings.Contains(path, "/codex/"):
+		return "Codex"
+	case strings.Contains(path, "/.gemini/antigravity"):
+		return "Antigravity"
+	case strings.Contains(path, "/.gemini/"), strings.Contains(path, "/gemini/"):
+		return "Gemini CLI"
+	case strings.Contains(path, "/.qwen/"):
+		return "Qwen Code"
+	case strings.Contains(path, "/.qoder/"):
+		return "Qoder"
+	case strings.Contains(path, "/.pi/"):
+		return "Pi"
+	case strings.Contains(path, "/.omp/"):
+		return "oh-my-pi"
+	case strings.Contains(path, "/.config/opencode/"), strings.Contains(path, "/appdata/opencode/"):
+		return "OpenCode"
+	case strings.Contains(path, "/.cline/"), strings.Contains(path, "saoudrizwan.claude-dev"):
+		return "Cline"
+	case strings.Contains(path, "/.codeium/windsurf/"):
+		return "Windsurf"
+	case strings.Contains(path, "/.continue/"):
+		return "Continue"
+	case strings.Contains(path, "/.config/zed/"):
+		return "Zed"
+	case strings.Contains(path, "/.config/goose/"), strings.Contains(path, "/.goose/"),
+		strings.Contains(path, "/block/goose/"):
+		return "Goose"
+	case strings.Contains(path, "/.factory/"):
+		return "Droid"
+	case strings.Contains(path, "/.trae/"):
+		return "Trae"
+	case strings.Contains(path, "/.juggler/"):
+		return "Juggler"
+	case strings.Contains(path, "/.config/crush/"):
+		return "Crush"
+	case strings.Contains(path, "/.codebuddy/"):
+		return "CodeBuddy"
+	case strings.Contains(path, "/.config/alma/"):
+		return "Alma"
+	case strings.Contains(path, "/.kimi-code/"):
+		return "Kimi Code"
+	case strings.Contains(path, "/.aws/amazonq/"):
+		return "Amazon Q"
+	case strings.Contains(path, "/.vscode/"),
+		strings.Contains(path, "/library/application support/code/user/"),
+		strings.Contains(path, "/appdata/roaming/code/user/"):
+		return "VS Code"
+	case strings.Contains(path, "/jetbrains/options/"):
+		return "JetBrains"
+	default:
+		return ""
+	}
 }
 
 func mcpDefinitionConfidence(definition mcpDefinition) model.Confidence {

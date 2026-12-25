@@ -68,32 +68,55 @@ type IDEExtension struct {
 
 // DiscoveredAgent is the final result of discovering one AI agent instance.
 type DiscoveredAgent struct {
-	Name             string           `json:"name"`
-	DisplayName      string           `json:"display_name"`
-	Description      string           `json:"description,omitempty"`
-	Version          string           `json:"version"`
-	Confidence       Confidence       `json:"confidence"`
-	ConfidenceScore  int              `json:"confidence_score,omitempty"`
-	ConfidenceReason string           `json:"confidence_reason,omitempty"`
-	AssetType        AssetType        `json:"asset_type"`
-	Category         string           `json:"category,omitempty"`
-	Identity         string           `json:"identity,omitempty"`
-	Liveness         string           `json:"liveness,omitempty"`
-	InstallPath      string           `json:"install_path,omitempty"`
-	Capabilities     []string         `json:"capabilities,omitempty"`
-	Process          *ProcessInfo     `json:"process,omitempty"`
-	Files            []FileEvidence   `json:"files,omitempty"`
-	Extension        *IDEExtension    `json:"extension,omitempty"`
-	Package          *PackageInfo     `json:"package,omitempty"`
-	Binary           *BinaryInfo      `json:"binary,omitempty"`
-	Probe            *ProbeInfo       `json:"probe,omitempty"`
-	Application      *ApplicationInfo `json:"application,omitempty"`
-	Config           map[string]any   `json:"config,omitempty"`
-	Skills           []Skill          `json:"skills,omitempty"`
-	SkillDir         string           `json:"skill_dir,omitempty"` // root directory where skills were discovered
-	Metadata         map[string]any   `json:"metadata,omitempty"`
-	Evidence         []Evidence       `json:"evidence,omitempty"`
-	Risk             *RiskInfo        `json:"risk,omitempty"`
+	Name             string            `json:"name"`
+	DisplayName      string            `json:"display_name"`
+	Description      string            `json:"description,omitempty"`
+	Version          string            `json:"version"`
+	Confidence       Confidence        `json:"confidence"`
+	ConfidenceScore  int               `json:"confidence_score,omitempty"`
+	ConfidenceReason string            `json:"confidence_reason,omitempty"`
+	AssetType        AssetType         `json:"asset_type"`
+	Category         string            `json:"category,omitempty"`
+	Identity         string            `json:"identity,omitempty"`
+	Liveness         string            `json:"liveness,omitempty"`
+	InstallPath      string            `json:"install_path,omitempty"`
+	Capabilities     []string          `json:"capabilities,omitempty"`
+	Process          *ProcessInfo      `json:"process,omitempty"`
+	Files            []FileEvidence    `json:"files,omitempty"`
+	Extension        *IDEExtension     `json:"extension,omitempty"`
+	Package          *PackageInfo      `json:"package,omitempty"`
+	Binary           *BinaryInfo       `json:"binary,omitempty"`
+	Probe            *ProbeInfo        `json:"probe,omitempty"`
+	Application      *ApplicationInfo  `json:"application,omitempty"`
+	Config           map[string]any    `json:"config,omitempty"`
+	Skills           []Skill           `json:"skills,omitempty"`
+	SkillDir         string            `json:"skill_dir,omitempty"` // root directory where skills were discovered
+	Metadata         map[string]any    `json:"metadata,omitempty"`
+	Evidence         []Evidence        `json:"evidence,omitempty"`
+	Risk             *RiskInfo         `json:"risk,omitempty"`
+	Correlation      *AssetCorrelation `json:"correlation,omitempty"`
+}
+
+// AssetDeployment records one client-visible deployment of a logical
+// programmable asset. The same MCP server or skill can be declared by several
+// agents without becoming several unrelated capabilities.
+type AssetDeployment struct {
+	Client      string `json:"client,omitempty"`
+	Path        string `json:"path,omitempty"`
+	Scope       string `json:"scope,omitempty"`
+	Liveness    string `json:"liveness,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+}
+
+// AssetCorrelation describes copies and variants of one native MCP server,
+// skill or AI artifact across local agents and projects.
+type AssetCorrelation struct {
+	LineageID   string            `json:"lineage_id"`
+	Kind        string            `json:"kind"`
+	State       string            `json:"state"` // single | mirrored | variants
+	Clients     []string          `json:"clients,omitempty"`
+	Variants    int               `json:"variants"`
+	Deployments []AssetDeployment `json:"deployments,omitempty"`
 }
 
 // Skill represents a discovered AI agent skill.

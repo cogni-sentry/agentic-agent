@@ -526,6 +526,7 @@ func (e *Engine) RunContext(ctx context.Context) (*Result, error) {
 	}
 	wg2.Wait()
 	allAgents := append(append([]model.DiscoveredAgent(nil), result.Agents...), collector.agents...)
+	seedAssetDeployments(allAgents)
 	if err := ctx.Err(); err != nil {
 		issues.add(model.ScanIssue{
 			Surface: "inventory", Status: "truncated", Reason: err.Error(),
@@ -540,6 +541,7 @@ func (e *Engine) RunContext(ctx context.Context) (*Result, error) {
 	result.Agents = deduplicateAgents(result.Agents)
 	result.Agents = mergeCrossType(result.Agents)
 	result.Agents = appendSkillAssets(result.Agents)
+	correlateAssetDeployments(result.Agents)
 	e.applyRuleCategories(result.Agents)
 	attachEvidence(result.Agents)
 	recordSkillCoverage(&result.Coverage, result.Agents)
@@ -561,9 +563,11 @@ func (e *Engine) RunContext(ctx context.Context) (*Result, error) {
 
 func (e *Engine) finishPartialResult(result *Result, agents []model.DiscoveredAgent, issues []model.ScanIssue, errors []string) *Result {
 	result.Coverage.Issues = append(result.Coverage.Issues, issues...)
+	seedAssetDeployments(agents)
 	result.Agents = deduplicateAgents(agents)
 	result.Agents = mergeCrossType(result.Agents)
 	result.Agents = appendSkillAssets(result.Agents)
+	correlateAssetDeployments(result.Agents)
 	e.applyRuleCategories(result.Agents)
 	attachEvidence(result.Agents)
 	recordSkillCoverage(&result.Coverage, result.Agents)
@@ -1560,7 +1564,13 @@ func deduplicateAgents(agents []model.DiscoveredAgent) []model.DiscoveredAgent {
 		result = append(result, *v)
 	}
 	sort.Slice(result, func(i, j int) bool {
-		return result[i].Name < result[j].Name
+		if result[i].Name != result[j].Name {
+			return result[i].Name < result[j].Name
+		}
+		if confidenceRank(result[i].Confidence) != confidenceRank(result[j].Confidence) {
+			return confidenceRank(result[i].Confidence) > confidenceRank(result[j].Confidence)
+		}
+		return assetTypeMergeRank(result[i].AssetType) > assetTypeMergeRank(result[j].AssetType)
 	})
 	return result
 }
@@ -1975,11 +1985,13 @@ func mergeAgentMetadata(dst *model.DiscoveredAgent, src model.DiscoveredAgent) {
 		risk.AuditSignals = append([]string(nil), src.Risk.AuditSignals...)
 		dst.Risk = &risk
 	}
+	mergeDeploymentMetadata(dst, &src)
 }
 
 // mergeAgentEvidence merges supporting evidence from src into dst.
 // dst is the primary entry; src provides additional signals.
 func mergeAgentEvidence(dst, src *model.DiscoveredAgent) {
+	mergeDeploymentMetadata(dst, src)
 	// Promote confidence if src has higher rank
 	if confidenceRank(src.Confidence) > confidenceRank(dst.Confidence) {
 		// Swap roles: src becomes primary
@@ -2079,6 +2091,13 @@ func mergeAgentEvidence(dst, src *model.DiscoveredAgent) {
 
 // preferAssetType returns the preferred asset type when confidence is equal.
 func preferAssetType(a, b model.AssetType) model.AssetType {
+	if assetTypeMergeRank(a) >= assetTypeMergeRank(b) {
+		return a
+	}
+	return b
+}
+
+func assetTypeMergeRank(assetType model.AssetType) int {
 	rank := map[model.AssetType]int{
 		model.AssetTypeProcess:      6,
 		model.AssetTypeProbe:        5,
@@ -2089,10 +2108,7 @@ func preferAssetType(a, b model.AssetType) model.AssetType {
 		model.AssetTypeIDEExtension: 1,
 		model.AssetTypeConfig:       0,
 	}
-	if rank[a] >= rank[b] {
-		return a
-	}
-	return b
+	return rank[assetType]
 }
 
 func getNestedValue(data map[string]any, path string) any {

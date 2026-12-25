@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const desktopE2ERoot = path.dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = path.resolve(desktopE2ERoot, "../..");
+const webkitMode = process.env.PLAYWRIGHT_WEBKIT === "1";
 
 export default defineConfig({
   testDir: ".",
@@ -17,7 +18,7 @@ export default defineConfig({
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
     viewport: { width: 1440, height: 900 },
-    channel: process.env.PLAYWRIGHT_CHANNEL || "chrome",
+    channel: webkitMode ? undefined : process.env.PLAYWRIGHT_CHANNEL || "chrome",
   },
   webServer: [
     {
@@ -42,10 +43,17 @@ export default defineConfig({
       timeout: 15_000,
     },
   ],
-  projects: [
-    {
-      name: "desktop-chromium",
-      use: { ...devices["Desktop Chrome"] },
-    },
-  ],
+  projects: webkitMode
+    ? [
+        {
+          name: "desktop-webkit",
+          use: { ...devices["Desktop Safari"], browserName: "webkit" },
+        },
+      ]
+    : [
+        {
+          name: "desktop-chromium",
+          use: { ...devices["Desktop Chrome"] },
+        },
+      ],
 });

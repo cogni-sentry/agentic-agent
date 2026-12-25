@@ -16,6 +16,8 @@ e2e/
 ```bash
 make desktop-e2e
 npm --prefix e2e run test:desktop
+(cd e2e && npx playwright install webkit)
+PLAYWRIGHT_WEBKIT=1 npm --prefix e2e run test:desktop
 npm --prefix e2e run readme:gif
 npm --prefix e2e run readme:screenshots
 make package-linux-e2e
@@ -25,6 +27,17 @@ sudo -E bash e2e/linux/proxy-circuit.sh
 sudo ./e2e/macos/isolated-network-e2e.sh
 sudo ./e2e/macos/isolated-system-proxy-e2e.sh
 ```
+
+没有现成管理平台时，macOS 隔离脚本可使用仓库内的最小 mTLS Gateway 夹具：
+
+```bash
+go run ./e2e/macos/isolated-gateway \
+  --listen 127.0.0.1:28443 --cert server.pem --key server.key --client-ca client-ca.pem
+```
+
+再按脚本中的 `AGENTICGUARD_E2E_GATEWAY`、`AGENTICGUARD_E2E_SERVER_NAME` 和
+`AGENTICGUARD_CREDENTIALS_DIR` 变量指向该夹具与对应证书。夹具只应答隔离测试所需的
+健康检查、HTTP/2 AI 审计及证书上传，不提供生产管理能力。
 
 `readme:screenshots` 会明确更新中英文 README 使用的截图。普通 `test:desktop` 只把
 截图写入被忽略的 `test-results/`，不会修改仓库文档。

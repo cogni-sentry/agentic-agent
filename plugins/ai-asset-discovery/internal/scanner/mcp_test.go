@@ -110,6 +110,201 @@ func TestMCPScannerKeepsSameNameInSeparateUserConfigs(t *testing.T) {
 	}
 }
 
+func TestMCPScannerIdentifiesOwningClientFromConfigPath(t *testing.T) {
+	home := t.TempDir()
+	claudePath := filepath.Join(home, ".claude.json")
+	cursorPath := filepath.Join(home, ".cursor", "mcp.json")
+	if err := os.MkdirAll(filepath.Dir(cursorPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	config := `{"mcpServers":{"filesystem":{"command":"npx","args":["@modelcontextprotocol/server-filesystem","/tmp"]}}}`
+	if err := os.WriteFile(claudePath, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cursorPath, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assets, err := newTestMCPScanner().Scan([]model.AgentRule{{
+		Name: "mcp", DisplayName: "MCP Client", Category: "mcp_server",
+		MCP: &model.MCPRule{ConfigPaths: []model.MCPConfigPath{
+			{Path: claudePath}, {Path: cursorPath},
+		}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clients := make(map[string]bool)
+	for _, asset := range assets {
+		client, _ := asset.Metadata["client"].(string)
+		clients[client] = true
+	}
+	if !clients["Claude Code"] || !clients["Cursor"] || len(clients) != 2 {
+		t.Fatalf("clients=%#v assets=%#v", clients, assets)
+	}
+}
+
+func TestInferMCPClientPathMatrix(t *testing.T) {
+	tests := map[string]string{
+		"/Users/me/Library/Application Support/Claude/claude_desktop_config.json": "Claude Desktop",
+		"/home/me/.claude.json":                                   "Claude Code",
+		"/home/me/.cursor/mcp.json":                               "Cursor",
+		"/home/me/.codex/config.toml":                             "Codex",
+		"C:/Users/me/AppData/Roaming/Codex/config.toml":           "Codex",
+		"/home/me/.gemini/antigravity-cli/settings.json":          "Antigravity",
+		"/home/me/.gemini/settings.json":                          "Gemini CLI",
+		"/home/me/.qwen/settings.json":                            "Qwen Code",
+		"/home/me/.qoder/settings.json":                           "Qoder",
+		"/home/me/.pi/agent/mcp.json":                             "Pi",
+		"/home/me/.omp/mcp.json":                                  "oh-my-pi",
+		"/home/me/.config/opencode/opencode.json":                 "OpenCode",
+		"/home/me/.cline/data/settings/cline_mcp_settings.json":   "Cline",
+		"/home/me/.codeium/windsurf/mcp_config.json":              "Windsurf",
+		"/home/me/.continue/config.json":                          "Continue",
+		"/home/me/.config/zed/settings.json":                      "Zed",
+		"/home/me/.config/goose/config.yaml":                      "Goose",
+		"/home/me/.factory/mcp.json":                              "Droid",
+		"/home/me/.trae/mcp.json":                                 "Trae",
+		"/home/me/.juggler/mcp.json":                              "Juggler",
+		"/home/me/.config/crush/crush.json":                       "Crush",
+		"/home/me/.codebuddy/.mcp.json":                           "CodeBuddy",
+		"/home/me/.config/alma/mcp.json":                          "Alma",
+		"/home/me/.kimi-code/mcp.json":                            "Kimi Code",
+		"/home/me/.aws/amazonq/mcp.json":                          "Amazon Q",
+		"/home/me/Library/Application Support/Code/User/mcp.json": "VS Code",
+		"C:/Users/me/AppData/Roaming/Code/User/mcp.json":          "VS Code",
+		"/home/me/.vscode/mcp.json":                               "VS Code",
+		"/home/me/.config/JetBrains/options/mcp.json":             "JetBrains",
+		"/tmp/shared/mcp.json":                                    "",
+	}
+	for path, want := range tests {
+		if got := inferMCPClient(path); got != want {
+			t.Errorf("inferMCPClient(%q)=%q want=%q", path, got, want)
+		}
+	}
+}
+
+func TestMCPScannerFingerprintIgnoresSecretValuesAndNeverExposesThem(t *testing.T) {
+	home := t.TempDir()
+	claudePath := filepath.Join(home, ".claude.json")
+	cursorPath := filepath.Join(home, ".cursor", "mcp.json")
+	codexPath := filepath.Join(home, ".codex", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(cursorPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(codexPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, token string) {
+		body := `{"mcpServers":{"remote":{"command":"node","args":["server.js"],"env":{"API_TOKEN":"` + token + `"}}}}`
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(claudePath, "secret-one")
+	write(cursorPath, "secret-two")
+	if err := os.WriteFile(codexPath, []byte(`
+[mcp_servers.remote]
+command = "node"
+args = ["server.js"]
+[mcp_servers.remote.env]
+API_TOKEN = "secret-three"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assets, err := newTestMCPScanner().Scan([]model.AgentRule{{
+		Name: "mcp", DisplayName: "MCP Client", Category: "mcp_server",
+		MCP: &model.MCPRule{ConfigPaths: []model.MCPConfigPath{
+			{Path: claudePath}, {Path: cursorPath}, {Path: codexPath},
+		}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(assets) != 3 {
+		t.Fatalf("assets=%#v", assets)
+	}
+	fingerprints := make(map[string]bool)
+	for _, asset := range assets {
+		fingerprint, _ := asset.Metadata["config_fingerprint"].(string)
+		if fingerprint == "" {
+			t.Fatalf("config fingerprints=%#v", fingerprints)
+		}
+		fingerprints[fingerprint] = true
+	}
+	if len(fingerprints) != 1 {
+		t.Fatalf("secret-only changes forked the fingerprint: %#v", fingerprints)
+	}
+	encoded, err := json.Marshal(assets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "secret-one") ||
+		strings.Contains(string(encoded), "secret-two") ||
+		strings.Contains(string(encoded), "secret-three") {
+		t.Fatalf("MCP env value leaked into asset: %s", encoded)
+	}
+}
+
+func TestMCPConfigFingerprintIsFormatNeutral(t *testing.T) {
+	jsonDefinition := map[string]any{
+		"command": "node",
+		"args":    []any{"server.js"},
+		"env":     map[string]any{"API_TOKEN": "same-secret"},
+	}
+	jsonItem, err := parseMCPServerDefinition("remote", jsonDefinition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tomlResult := parseMCPTOML(`
+[mcp_servers.remote]
+command = "node"
+args = ["server.js"]
+[mcp_servers.remote.env]
+API_TOKEN = "same-secret"
+`)
+	if len(tomlResult.Definitions) != 1 {
+		t.Fatalf("TOML definitions=%#v errors=%#v", tomlResult.Definitions, tomlResult.Errors)
+	}
+	if jsonItem.ConfigFingerprint == "" ||
+		jsonItem.ConfigFingerprint != tomlResult.Definitions[0].ConfigFingerprint {
+		t.Fatalf("JSON/TOML fingerprints differ: %q / %q",
+			jsonItem.ConfigFingerprint, tomlResult.Definitions[0].ConfigFingerprint)
+	}
+}
+
+func TestMCPConfigFingerprintTracksSemanticsWithoutSecretValueChurn(t *testing.T) {
+	fingerprint := func(definition map[string]any) string {
+		t.Helper()
+		item, err := parseMCPServerDefinition("remote", definition)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(item.ConfigFingerprint, "secret") {
+			t.Fatalf("fingerprint contains secret text: %q", item.ConfigFingerprint)
+		}
+		return item.ConfigFingerprint
+	}
+	base := fingerprint(map[string]any{
+		"url": "https://user:secret-one@mcp.example.test/v1?token=query-one", "env": map[string]any{"API_TOKEN": "env-one"},
+	})
+	rotated := fingerprint(map[string]any{
+		"url": "https://user:secret-two@mcp.example.test/v1?token=query-two", "env": map[string]any{"API_TOKEN": "env-two"},
+	})
+	if base == "" || base != rotated {
+		t.Fatalf("secret rotation changed config lineage: %q / %q", base, rotated)
+	}
+	otherEnvName := fingerprint(map[string]any{
+		"url": "https://user:secret-one@mcp.example.test/v1?token=query-one", "env": map[string]any{"OTHER_TOKEN": "env-one"},
+	})
+	otherEndpoint := fingerprint(map[string]any{
+		"url": "https://user:secret-one@mcp.example.test/v2?token=query-one", "env": map[string]any{"API_TOKEN": "env-one"},
+	})
+	if otherEnvName == base || otherEndpoint == base {
+		t.Fatalf("semantic changes did not change fingerprint: base=%q env=%q endpoint=%q",
+			base, otherEnvName, otherEndpoint)
+	}
+}
+
 func TestMCPScannerManagedScopeWinsForSameLaunch(t *testing.T) {
 	home := t.TempDir()
 	restore := config.SetHomeDirectory(home)

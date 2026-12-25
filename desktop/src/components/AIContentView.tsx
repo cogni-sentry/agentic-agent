@@ -1,6 +1,13 @@
 import type { ParsedAIContent } from "../aiContent";
-import { aiFormatLabel, aiRoleLabel, primaryAIMessage } from "../aiContent";
-import type { AIMessagePreview } from "../types";
+import {
+  aiFormatLabel,
+  aiProtocolBlockLabel,
+  aiRoleLabel,
+  aiTransportLabel,
+  primaryAIMessage,
+} from "../aiContent";
+import { formatBytes } from "../lib";
+import type { AIMessagePreview, AIProtocolAnalysis } from "../types";
 import { Badge } from "./Primitives";
 
 function roleTone(role: string): "good" | "info" | "warn" | "neutral" | "bad" {
@@ -99,6 +106,87 @@ function MessageBody({ message }: { message: AIMessagePreview }) {
   );
 }
 
+function protocolFeatureLabel(feature: string): string {
+  return ({
+    protocol_translation: "协议转换",
+    opaque_reasoning: "加密推理",
+    server_tools: "服务端工具",
+    chunked_json: "分块 JSON",
+    json_rpc: "JSON-RPC",
+  } as Record<string, string>)[feature] || "";
+}
+
+function ProtocolSummary({ content }: { content: ParsedAIContent }) {
+  const request = content.protocols?.request;
+  const response = content.protocols?.response;
+  const protocols = request || response
+    ? [request, response].filter((item): item is AIProtocolAnalysis => Boolean(item))
+    : content.protocol ? [content.protocol] : [];
+  if (!protocols.length) return null;
+
+  const toolCalls = protocols.reduce((total, item) => total + (item.tool_call_count || 0), 0);
+  const toolResults = protocols.reduce((total, item) => total + (item.tool_result_count || 0), 0);
+  const serverTools = protocols.reduce((total, item) => total + (item.server_tool_count || 0), 0);
+  const transports = Array.from(new Set(protocols.map(item => aiTransportLabel(item.transport)).filter(Boolean)));
+  const translated = Boolean(request && response && request.api !== response.api);
+  const sameDialect = Boolean(request && response && request.api === response.api);
+  const routeProtocols: AIProtocolAnalysis[] = request || response
+    ? sameDialect && request
+      ? [request]
+      : [request, response].filter((item): item is AIProtocolAnalysis => Boolean(item))
+    : [];
+  const features = Array.from(new Set(protocols.flatMap(item => item.features || [])))
+    .map(protocolFeatureLabel)
+    .filter(feature => feature && !(translated && feature === "协议转换"));
+  const blocks = (request || response
+    ? [
+        ...(request?.blocks || []).map(block => ({ ...block, direction: block.direction || "request" })),
+        ...(response?.blocks || []).map(block => ({ ...block, direction: block.direction || "response" })),
+      ]
+    : protocols.flatMap(item => item.blocks || []));
+
+  return (
+    <div className="ai-protocol-summary" data-testid="ai-protocol-summary">
+      {(request || response) ? (
+        <div className="ai-protocol-route" aria-label="请求响应协议">
+          <strong>{aiFormatLabel(routeProtocols[0]?.api)}</strong>
+          {routeProtocols.length > 1 ? (
+            <><span aria-hidden="true">→</span><strong>{aiFormatLabel(routeProtocols[1].api)}</strong></>
+          ) : null}
+        </div>
+      ) : null}
+      <div className="ai-protocol-metrics">
+        {transports.map(transport => <span key={transport}>{transport}</span>)}
+        {toolCalls ? <span>调用 {toolCalls}</span> : null}
+        {toolResults ? <span>结果 {toolResults}</span> : null}
+        {serverTools ? <span>服务端工具 {serverTools}</span> : null}
+        {translated ? <span>协议转换</span> : null}
+        {features.map(feature => <span key={feature}>{feature}</span>)}
+      </div>
+      {!content.messages.length && blocks.length ? (
+        <div className="ai-protocol-block-list" aria-label="规范化协议事件">
+          {blocks.slice(0, 8).map((block, index) => (
+            <div className="ai-protocol-block" data-testid="ai-protocol-block" key={`${block.direction}-${block.kind}-${block.id || block.name || index}`}>
+              <Badge tone={block.kind === "tool_result" && block.is_error ? "bad" : block.kind === "reasoning" ? "warn" : "neutral"}>
+                {aiProtocolBlockLabel(block.kind)}
+              </Badge>
+              <span>
+                <strong>{block.name || block.id || (block.direction === "response" ? "模型响应" : "请求内容")}</strong>
+                <small>
+                  <span>{block.direction === "response" ? "响应" : "请求"}</span>
+                  {block.bytes ? <span>{formatBytes(block.bytes)}</span> : null}
+                  {block.opaque ? <span>不透明内容</span> : null}
+                </small>
+              </span>
+            </div>
+          ))}
+          {blocks.length > 8 ? <small className="muted">另有 {blocks.length - 8} 个协议事件。</small> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function AIContentView({
   content,
   compact = false,
@@ -138,6 +226,7 @@ export function AIContentView({
   return (
     <div className={`ai-content-view${isError ? " ai-content-error" : ""}`} data-testid={testId}>
       {header}
+      <ProtocolSummary content={content} />
       {content.tools.length ? (
         <div className="ai-tool-list" aria-label="可用工具">
           <span>工具</span>
@@ -165,6 +254,8 @@ export function AIContentView({
             );
           })}
         </div>
+      ) : content.protocol || content.protocols ? (
+        <p className="muted ai-content-empty">已识别协议和调用事件，但没有可展示的对话正文。</p>
       ) : <p className="muted ai-content-empty">已识别 AI 协议，但本次预览没有可展示的消息文本。</p>}
     </div>
   );

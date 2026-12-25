@@ -37,6 +37,9 @@ describe("desktop localization", () => {
     expect(translateText("已保护 3 个 AI 应用", "en-US")).toBe("3 AI apps protected");
     expect(translateText("4 条消息", "en-US")).toBe("4 messages");
     expect(translateText("更新于 刚刚", "en-US")).toBe("Updated Just now");
+    expect(translateText("一致副本", "en-US")).toBe("Identical copies");
+    expect(translateText("调用 2", "en-US")).toBe("2 calls");
+    expect(translateText("另有 3 个协议事件。", "en-US")).toBe("Plus 3 protocol events.");
   });
 
   it("translates dynamic security, activity, and pagination copy without mixed fragments", () => {

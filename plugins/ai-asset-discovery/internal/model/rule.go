@@ -119,6 +119,8 @@ type MCPRule struct {
 type MCPConfigPath struct {
 	Path string `yaml:"path" json:"path"`
 	OS   string `yaml:"os,omitempty" json:"os,omitempty"`
+	// Client overrides the owning application inferred from Path.
+	Client string `yaml:"client,omitempty" json:"client,omitempty"`
 	// ServerKeys overrides the global MCP collection keys for this file. Some
 	// clients (for example Goose) store MCP definitions under "extensions".
 	ServerKeys []string `yaml:"server_keys,omitempty" json:"server_keys,omitempty"`

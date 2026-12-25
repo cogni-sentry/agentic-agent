@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -99,6 +100,10 @@ func (scanner *ArtifactScanner) scanPath(rule model.AgentRule, item model.Artifa
 			identityPrefix = "artifact"
 		}
 		identity := identityPrefix + "|" + kind + "|" + canonicalConfigPath(path)
+		contentHash := ""
+		if info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= 8<<20 {
+			contentHash = fileSHA256(path)
+		}
 		assetName := artifactAssetName(kind, path)
 		evidenceSource := "artifact"
 		evidenceProof := "programmable AI artifact is present"
@@ -125,6 +130,7 @@ func (scanner *ArtifactScanner) scanPath(rule model.AgentRule, item model.Artifa
 				"artifact_kind": kind,
 				"client":        item.Client,
 				"config_scope":  artifactScope(path, scanner.config.Scope),
+				"content_hash":  contentHash,
 			},
 		})
 	}
@@ -205,8 +211,8 @@ func parseHookAssets(
 	if err := json.Unmarshal(data, &document); err != nil {
 		return nil
 	}
-	hooks, ok := document["hooks"].(map[string]any)
-	if !ok {
+	hooks := hookEventLists(document)
+	if len(hooks) == 0 {
 		return nil
 	}
 	events := make([]string, 0, len(hooks))
@@ -216,56 +222,131 @@ func parseHookAssets(
 	sort.Strings(events)
 	var result []model.DiscoveredAgent
 	for _, event := range events {
-		groups, ok := hooks[event].([]any)
-		if !ok {
-			continue
-		}
+		groups := hooks[event]
 		for groupIndex, rawGroup := range groups {
 			group, ok := rawGroup.(map[string]any)
 			if !ok {
 				continue
 			}
 			matcher, _ := group["matcher"].(string)
-			entries, ok := group["hooks"].([]any)
-			if !ok {
-				continue
+			entries, nested := group["hooks"].([]any)
+			if !nested {
+				if _, flat := group["command"].(string); !flat {
+					continue
+				}
+				entries = []any{group}
 			}
 			for hookIndex, rawHook := range entries {
 				hook, ok := rawHook.(map[string]any)
 				if !ok {
 					continue
 				}
-				command, _ := hook["command"].(string)
-				if strings.TrimSpace(command) == "" {
-					continue
+				asset := buildHookAsset(
+					configPath, event, matcher, hook, groupIndex, hookIndex,
+					client, category, config,
+				)
+				if asset.Identity != "" {
+					result = append(result, asset)
 				}
-				identity := "hook|" + canonicalConfigPath(configPath) + "|" +
-					event + "|" + matcher + "|" + itoa(groupIndex) + "|" + itoa(hookIndex)
-				result = append(result, model.DiscoveredAgent{
-					Name:        artifactAssetName("hook", identity),
-					DisplayName: event + " Hook",
-					Confidence:  model.ConfidenceConfirmed,
-					AssetType:   model.AssetTypeArtifact,
-					Category:    category,
-					Identity:    identity,
-					Liveness:    "declared_only",
-					InstallPath: configPath,
-					Evidence: []model.Evidence{{
-						Channel: model.EvidenceConfig, Source: "hook", Path: configPath,
-						Proof:      "agent lifecycle hook is configured",
-						Confidence: model.ConfidenceConfirmed,
-					}},
-					Metadata: map[string]any{
-						"artifact_kind": "hook", "client": client,
-						"hook_event": event, "hook_matcher": matcher,
-						"command":      redactedHookCommand(command, config.Redaction),
-						"config_scope": artifactScope(configPath, config.Scope),
-					},
-				})
 			}
 		}
 	}
 	return result
+}
+
+// hookEventLists accepts the shapes Magpie documents for native hooks:
+// Claude/Codex/Gemini nested groups, Cursor's flat version-1 entries,
+// ZCode's hooks.events map and Antigravity's named top-level hook objects.
+func hookEventLists(document map[string]any) map[string][]any {
+	if rawHooks, ok := document["hooks"].(map[string]any); ok {
+		if events, ok := rawHooks["events"].(map[string]any); ok {
+			return hookArrays(events)
+		}
+		if events := hookArrays(rawHooks); len(events) > 0 {
+			return events
+		}
+	}
+	// Antigravity keeps several named hooks at the root. Merge entries from
+	// each named hook into one event view; group indices still preserve the
+	// exact configured entry.
+	named := make(map[string][]any)
+	keys := make([]string, 0, len(document))
+	for key := range document {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		object, ok := document[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		for event, entries := range hookArrays(object) {
+			named[event] = append(named[event], entries...)
+		}
+	}
+	return named
+}
+
+func hookArrays(events map[string]any) map[string][]any {
+	result := make(map[string][]any)
+	for event, raw := range events {
+		if entries, ok := raw.([]any); ok && len(entries) > 0 {
+			result[event] = entries
+		}
+	}
+	return result
+}
+
+func buildHookAsset(
+	configPath, event, matcher string,
+	hook map[string]any,
+	groupIndex, hookIndex int,
+	client, category string,
+	config model.DiscoveryConfig,
+) model.DiscoveredAgent {
+	command, _ := hook["command"].(string)
+	if strings.TrimSpace(command) == "" {
+		return model.DiscoveredAgent{}
+	}
+	identity := "hook|" + canonicalConfigPath(configPath) + "|" +
+		event + "|" + matcher + "|" + itoa(groupIndex) + "|" + itoa(hookIndex)
+	redactedCommand := redactedHookCommand(command, config.Redaction)
+	fingerprint := hookCommandFingerprint(event, matcher, redactedCommand)
+	metadata := map[string]any{
+		"artifact_kind": "hook", "client": client,
+		"hook_event": event, "hook_matcher": matcher,
+		"command":      redactedCommand,
+		"config_scope": artifactScope(configPath, config.Scope),
+		"content_hash": fingerprint,
+	}
+	if timeout, ok := hook["timeout"]; ok {
+		metadata["hook_timeout"] = timeout
+	}
+	return model.DiscoveredAgent{
+		Name:        artifactAssetName("hook", identity),
+		DisplayName: event + " Hook",
+		Confidence:  model.ConfidenceConfirmed,
+		AssetType:   model.AssetTypeArtifact,
+		Category:    category,
+		Identity:    identity,
+		Liveness:    "declared_only",
+		InstallPath: configPath,
+		Evidence: []model.Evidence{{
+			Channel: model.EvidenceConfig, Source: "hook", Path: configPath,
+			Proof:      "agent lifecycle hook is configured",
+			Confidence: model.ConfidenceConfirmed,
+		}},
+		Metadata: metadata,
+	}
+}
+
+func hookCommandFingerprint(event, matcher, command string) string {
+	sum := sha256.Sum256([]byte(
+		strings.TrimSpace(event) + "\x00" +
+			strings.TrimSpace(matcher) + "\x00" +
+			strings.TrimSpace(command),
+	))
+	return hex.EncodeToString(sum[:])
 }
 
 func redactedHookCommand(command string, config model.RedactionConfig) string {
@@ -372,4 +453,17 @@ func itoa(value int) string {
 		value /= 10
 	}
 	return string(digits[index:])
+}
+
+func fileSHA256(path string) string {
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, io.LimitReader(file, (8<<20)+1)); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(hash.Sum(nil))
 }

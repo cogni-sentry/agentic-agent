@@ -1,4 +1,5 @@
 import { expect, test, type Route } from "@playwright/test";
+import { protocolOnlyTimelinePage } from "./protocolFixture";
 
 type HistorySession = {
   id: string;
@@ -1076,6 +1077,13 @@ test("AI assets, MCP detail, Skill preview, and proxy action", async ({ page }) 
   await page.getByText("Filesystem MCP").click();
   await expect(page.getByTestId("asset-inspector")).toContainText("MCP 能力");
   await expect(page.getByTestId("asset-inspector")).toContainText("mcp:tools");
+  const correlation = page.getByTestId("asset-correlation");
+  await expect(correlation).toBeVisible();
+  await expect(correlation).toContainText("跨客户端部署");
+  await expect(correlation).toContainText("一致副本");
+  await expect(correlation).toContainText("Codex");
+  await expect(correlation).toContainText("Cursor");
+  await expect(correlation).toContainText("mcp_server:f86449ada5e36700");
 
   await page.getByTestId("segment-agent").click();
   await page.getByTestId("asset-search").fill("Claude");
@@ -1109,6 +1117,40 @@ test("AI assets, MCP detail, Skill preview, and proxy action", async ({ page }) 
   await page.getByRole("button", { name: "源码视图" }).click();
   await expect(page.locator(".source-view")).toContainText("# Guard Review");
   await page.getByRole("button", { name: "关闭 Skill 预览" }).click();
+});
+
+test("protocol-only MCP calls stay visible across translated protocol details and compact layouts", async ({ page, request }) => {
+  await request.post("http://127.0.0.1:18091/__test/reset");
+  await page.addInitScript(() => {
+    window.__AGENTICGUARD_UI_TOKEN__ = "e2e-local-token";
+  });
+  await page.route("**/api/sessions/session-active-1/ai-content?*", async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(protocolOnlyTimelinePage),
+    });
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/advanced/network");
+  await page.getByTestId("segment-sessions").click();
+  await page.getByTestId("session-row").filter({ hasText: "gpt-5-codex" }).getByRole("button", { name: "查看详情" }).click();
+  const dialog = page.getByTestId("session-detail-dialog");
+  const protocol = dialog.getByTestId("ai-protocol-summary");
+  await expect(protocol).toBeVisible();
+  await expect(protocol).toContainText("MCP JSON-RPC");
+  await expect(protocol).toContainText("OpenAI Chat Completions");
+  await expect(protocol).toContainText("协议转换");
+  await expect(protocol).toContainText("WebSocket");
+  await expect(protocol).toContainText("调用 1");
+  await expect(protocol).toContainText("JSON-RPC");
+  const toolBlock = protocol.getByTestId("ai-protocol-block").filter({ hasText: "工具调用" });
+  await expect(toolBlock).toContainText("read_file");
+  await expect(dialog).not.toContainText("本轮未采集到可展示的调用时序");
+
+  await page.setViewportSize({ width: 760, height: 900 });
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+  await expect(protocol).toBeVisible();
 });
 
 test("runtime process controls and network sessions work", async ({ page }) => {
@@ -1181,6 +1223,12 @@ test("runtime process controls and network sessions work", async ({ page }) => {
   await expect(page.getByTestId("detail-ai-timeline").getByTestId("ai-message-card")).toHaveCount(4);
   await expect(page.getByTestId("detail-ai-timeline")).not.toContainText('"messages"');
   await expect(page.getByTestId("detail-ai-timeline")).toContainText("END-OF-TOOL-OUTPUT");
+  const protocolSummary = page.getByTestId("detail-ai-timeline").getByTestId("ai-protocol-summary");
+  await expect(protocolSummary).toBeVisible();
+  await expect(protocolSummary).toContainText("OpenAI Responses");
+  await expect(protocolSummary).toContainText("HTTP JSON");
+  await expect(protocolSummary).toContainText("SSE");
+  await expect(protocolSummary).toContainText("加密推理");
   await expect(page.getByTestId("session-detail-dialog")).not.toContainText("受上限截断");
   await expect(page.getByTestId("detail-ai-timeline")).toContainText("已检查当前策略");
   await page.waitForTimeout(5500);

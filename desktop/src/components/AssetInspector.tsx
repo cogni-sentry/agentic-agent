@@ -1,3 +1,4 @@
+import { assetCorrelation } from "../assetCorrelation";
 import { assetKind, assetTypeLabel, formatBytes, formatTime, relativeTime, riskTone } from "../lib";
 import type { Asset } from "../types";
 import { Badge } from "./Primitives";
@@ -25,6 +26,7 @@ export function AssetInspector({
     );
   }
   const kind = assetKind(asset);
+  const correlation = assetCorrelation(asset);
   return (
     <aside className="inspector" aria-label="资产详情" data-testid="asset-inspector">
       <header className="inspector-head">
@@ -68,6 +70,40 @@ export function AssetInspector({
           <div><dt>最近发现</dt><dd>{relativeTime(asset.last_seen)}</dd></div>
         </dl>
       </div>
+
+      {correlation ? (
+        <div className="inspector-section asset-correlation" data-testid="asset-correlation">
+          <div className="inspector-section-title">
+            <h3>跨客户端部署</h3>
+            <Badge tone={correlation.tone}>{correlation.label}</Badge>
+          </div>
+          <p className="correlation-note">
+            {correlation.state === "mirrored"
+              ? "多个客户端使用相同的语义配置。"
+              : correlation.state === "variants"
+                ? "同名资产存在不同语义配置，请核对差异。"
+                : "当前仅发现一个部署位置。"}
+          </p>
+          <div className="inline-stats correlation-stats">
+            <div><strong>{correlation.clients.length}</strong><span>客户端</span></div>
+            <div><strong>{correlation.deploymentCount}</strong><span>部署位置</span></div>
+            <div><strong>{correlation.variantCount}</strong><span>语义版本</span></div>
+          </div>
+          {correlation.clients.length ? (
+            <ul className="tag-list correlation-clients" aria-label="部署客户端">
+              {correlation.clients.map(client => <li key={client}>{client}</li>)}
+            </ul>
+          ) : null}
+          {correlation.lineageId ? (
+            <dl className="detail-grid correlation-lineage">
+              <div className="wide">
+                <dt>资产谱系</dt>
+                <dd className="mono wrap">{correlation.lineageId}</dd>
+              </div>
+            </dl>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="inspector-section">
         <h3>网络证据</h3>
