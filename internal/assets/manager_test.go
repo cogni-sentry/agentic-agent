@@ -82,6 +82,35 @@ func (scanner modeReportingScanner) Scan(ctx context.Context, mode ScanMode) ([]
 	return nil, nil
 }
 
+type slowFullScanScanner struct {
+	fullStarted  chan time.Time
+	fullFinished chan time.Time
+}
+
+func (scanner slowFullScanScanner) Scan(ctx context.Context, mode ScanMode) ([]telemetry.AssetSummary, error) {
+	if mode != ScanFull {
+		return nil, nil
+	}
+	select {
+	case scanner.fullStarted <- time.Now():
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	timer := time.NewTimer(40 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case scanner.fullFinished <- time.Now():
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return nil, nil
+}
+
 type channelMeasuredScanner struct {
 	modes   chan ScanMode
 	metrics ScanMetrics
@@ -931,6 +960,55 @@ func TestManagerProcessTriggersDoNotStarveDueFullScan(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("continuous process triggers starved the due full asset scan")
+}
+
+func TestManagerOverrunningFullScanKeepsMinimumIdleGap(t *testing.T) {
+	scanner := slowFullScanScanner{
+		fullStarted:  make(chan time.Time, 4),
+		fullFinished: make(chan time.Time, 4),
+	}
+	const (
+		processInterval = 30 * time.Millisecond
+		fullInterval    = 50 * time.Millisecond
+	)
+	manager := NewManager(
+		scanner,
+		telemetry.NewStore(1, time.Now(), "", "", "", "", nil),
+		nil,
+		processInterval,
+		fullInterval,
+		time.Second,
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager.Start(ctx)
+
+	select {
+	case <-scanner.fullStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first full scan did not start")
+	}
+	select {
+	case finishedAt := <-scanner.fullFinished:
+		// A full scan that overran its start-to-start interval must not run
+		// again immediately merely because a runtime trigger is pending.
+		manager.Trigger(ScanProcesses)
+		select {
+		case <-scanner.fullStarted:
+			t.Fatal("overrunning full scan restarted without an idle gap")
+		case <-time.After(15 * time.Millisecond):
+		}
+		select {
+		case nextStartedAt := <-scanner.fullStarted:
+			if gap := nextStartedAt.Sub(finishedAt); gap < processInterval-5*time.Millisecond {
+				t.Fatalf("full scan idle gap = %s, want at least %s", gap, processInterval)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("second full scan did not resume after the idle gap")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first full scan did not finish")
+	}
 }
 
 func TestManagerDefaultsCPUBudgetToThreePercent(t *testing.T) {

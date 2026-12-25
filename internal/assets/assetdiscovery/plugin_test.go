@@ -432,6 +432,44 @@ func TestScanDiscoversWorkProjectMCPArtifactsAndSkills(t *testing.T) {
 	}
 }
 
+func TestScanDiscoversNestedOrganizationProjectArtifactsAndSkills(t *testing.T) {
+	home := t.TempDir()
+	project := filepath.Join(home, "work", "cogni-sentry", "agentic-agent")
+	for path, body := range map[string]string{
+		filepath.Join(project, ".mcp.json"): `
+{"mcpServers":{"docs":{"type":"http","url":"https://example.com/mcp"}}}
+`,
+		filepath.Join(project, ".claude", "skills", "review", "SKILL.md"):  "---\nname: review\ndescription: review nested project changes\n---\nReview.\n",
+		filepath.Join(project, ".claude", "commands", "verify.md"):         "# Verify\n",
+		filepath.Join(project, ".cursor", "skills", "inspect", "SKILL.md"): "---\nname: inspect\ndescription: inspect nested project files\n---\nInspect.\n",
+		filepath.Join(project, "AGENTS.md"):                                "# Nested project instructions\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plugin := newWithHomeDirectory(home)
+	items, err := plugin.Scan(context.Background(), assets.ScanFull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, item := range items {
+		counts[item.Category]++
+	}
+	if counts["mcp_server"] != 1 || counts["skill"] != 2 ||
+		counts["ai_command"] != 1 || counts["ai_instruction"] != 1 {
+		t.Fatalf(
+			"nested project assets: mcp=%d skills=%d commands=%d instructions=%d; items=%#v",
+			counts["mcp_server"], counts["skill"], counts["ai_command"],
+			counts["ai_instruction"], items,
+		)
+	}
+}
+
 func TestMergeUniquePackageEvidenceJoinsPackageProbeToPathBinary(t *testing.T) {
 	items := mergeUniquePackageEvidence([]telemetry.AssetSummary{
 		{

@@ -131,6 +131,8 @@ func generatePositiveValue(p model.PatternRule) (string, bool) {
 			"python",                              // matches ^(python3?|node)$
 			"python3",                             // matches ^(python3?|node)$
 			"node",                                // matches ^(python3?|node)$
+			"chrome",                              // matches the Google Chrome process-name rule
+			"/opt/google/chrome/chrome",           // matches the Google Chrome executable rule
 			"ChatGPT",                             // matches chatgpt patterns
 			"chatgpt",                             // matches chatgpt patterns
 			"ChatGpt",                             // matches [Cc]hat[Gg][Pp][Tt]

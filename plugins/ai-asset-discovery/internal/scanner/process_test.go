@@ -3,10 +3,12 @@ package scanner
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/ai-asset-discovery/internal/model"
+	"github.com/ai-asset-discovery/internal/rule"
 )
 
 func TestProcessScannerPacesEnumeration(t *testing.T) {
@@ -1183,5 +1185,47 @@ func TestProcessFilterDropsBrowserHelpersAndKeepsPrimaryApps(t *testing.T) {
 	filtered := ps.filterProcesses(procs)
 	if len(filtered) != 2 || filtered[0].Name != "Google Chrome" || filtered[1].Name != "Safari" {
 		t.Fatalf("filtered browser processes = %#v", filtered)
+	}
+}
+
+func TestGoogleChromeRuleDoesNotMatchGenericChromiumRuntimes(t *testing.T) {
+	rules, err := rule.NewLoader().LoadFile(filepath.Join("..", "..", "rules", "agents.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanner := NewProcessScanner()
+	scanner.SetSnapshot([]model.ProcessInfo{
+		{
+			PID:        101,
+			Name:       "chrome-headless-shell",
+			CmdLine:    "/root/.cache/puppeteer/chrome-headless-shell/chrome-headless-shell --headless",
+			Executable: "/root/.cache/puppeteer/chrome-headless-shell/chrome-headless-shell",
+		},
+		{
+			PID:        102,
+			Name:       "chrome",
+			CmdLine:    "/root/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome --headless",
+			Executable: "/root/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome",
+		},
+		{
+			PID:        103,
+			Name:       "chrome",
+			CmdLine:    "/opt/google/chrome/chrome",
+			Executable: "/opt/google/chrome/chrome",
+		},
+	})
+	agents, err := scanner.ScanSnapshot(rules.Agents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chrome []model.DiscoveredAgent
+	for _, agent := range agents {
+		if agent.Name == "google-chrome" {
+			chrome = append(chrome, agent)
+		}
+	}
+	if len(chrome) != 1 || chrome[0].Process == nil ||
+		chrome[0].Process.Executable != "/opt/google/chrome/chrome" {
+		t.Fatalf("Google Chrome matches = %#v", chrome)
 	}
 }

@@ -572,6 +572,7 @@ agents:
         - ~/.claude/skills
         - ~/.claude-code/skills
         - "~/*/*/.claude/skills"
+        - "~/work/*/*/.claude/skills"
 
   - name: openclaw
     display_name: "OpenClaw"
@@ -701,6 +702,8 @@ agents:
         - "~/.codex/plugins/cache/*/*/*/skills"
         - "~/*/*/.codex/skills"
         - "~/*/*/.codex/plugins/cache/*/*/*/skills"
+        - "~/work/*/*/.codex/skills"
+        - "~/work/*/*/.codex/plugins/cache/*/*/*/skills"
 
   - name: qwen-code
     display_name: "Qwen Code"
@@ -1176,11 +1179,16 @@ agents:
         os: windows
       - path: "%PROGRAMFILES(X86)%/Google/Chrome/Application/chrome.exe"
         os: windows
-    features:
-      processes:
-        - chrome
-        - "Google Chrome"
-        - google-chrome
+    process:
+      match_logic: and
+      name_patterns:
+        - type: regex
+          value: '(?i)^(?:chrome|google chrome|google-chrome)(?:\.exe)?$'
+          weight: 8
+      exe_patterns:
+        - type: regex
+          value: '(?i)(?:^|[/\\])(?:opt[/\\]google[/\\]chrome[/\\]chrome|usr[/\\]lib[/\\]google-chrome[/\\]chrome|usr[/\\]bin[/\\]google-chrome(?:-stable)?|applications[/\\]google chrome\.app[/\\]contents[/\\]macos[/\\]google chrome|program files(?: \(x86\))?[/\\]google[/\\]chrome[/\\]application[/\\]chrome\.exe)(?:\s|$)'
+          weight: 10
     skills:
       enabled: false
 
@@ -1574,6 +1582,7 @@ agents:
       scan_paths:
         - ~/.cursor/skills
         - "~/*/*/.cursor/skills"
+        - "~/work/*/*/.cursor/skills"
 
   - name: cursor-agent
     display_name: "Cursor Agent CLI"
@@ -2491,6 +2500,7 @@ agents:
         - path: "~/code/*/.cursor/mcp.json"
         - path: "~/projects/*/.cursor/mcp.json"
         - path: "~/*/*/.cursor/mcp.json"
+        - path: "~/work/*/*/.cursor/mcp.json"
         - path: "~/Library/Application Support/Code/User/mcp.json"
           os: darwin
         - path: "~/.config/Code/User/mcp.json"
@@ -2504,6 +2514,7 @@ agents:
         - path: "~/code/*/.vscode/mcp.json"
         - path: "~/projects/*/.vscode/mcp.json"
         - path: "~/*/*/.vscode/mcp.json"
+        - path: "~/work/*/*/.vscode/mcp.json"
         - path: "~/.codex/config.toml"
         - path: "~/.cline/data/settings/cline_mcp_settings.json"
         - path: "~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
@@ -2553,21 +2564,31 @@ agents:
         - path: "~/projects/*/.mcp.json"
         - path: "~/repos/*/.mcp.json"
         - path: "~/*/*/.mcp.json"
+        - path: "~/work/*/*/.mcp.json"
         - path: "~/dev/*/.gemini/settings.json"
         - path: "~/src/*/.gemini/settings.json"
         - path: "~/workspace/*/.gemini/settings.json"
+        - path: "~/work/*/*/.gemini/settings.json"
         - path: "~/dev/*/.qwen/settings.json"
         - path: "~/src/*/.qwen/settings.json"
         - path: "~/workspace/*/.qwen/settings.json"
+        - path: "~/work/*/*/.qwen/settings.json"
         - path: "~/dev/*/.qoder/settings.json"
         - path: "~/src/*/.qoder/settings.json"
         - path: "~/workspace/*/.qoder/settings.json"
+        - path: "~/work/*/*/.qoder/settings.json"
         - path: "~/*/*/.pi/mcp.json"
+        - path: "~/work/*/*/.pi/mcp.json"
         - path: "~/*/*/.omp/mcp.json"
+        - path: "~/work/*/*/.omp/mcp.json"
         - path: "~/*/*/.factory/mcp.json"
+        - path: "~/work/*/*/.factory/mcp.json"
         - path: "~/*/*/.trae/mcp.json"
+        - path: "~/work/*/*/.trae/mcp.json"
         - path: "~/*/*/.juggler/mcp.json"
+        - path: "~/work/*/*/.juggler/mcp.json"
         - path: "~/*/*/.agents/mcp_config.json"
+        - path: "~/work/*/*/.agents/mcp_config.json"
         - path: "/Library/Application Support/ClaudeCode/managed-settings.json"
           os: darwin
         - path: "/etc/claude-code/managed-settings.json"
@@ -2658,6 +2679,7 @@ agents:
         - path: "~/projects/*/.well-known/agent-card.json"
         - path: "~/repos/*/.well-known/agent-card.json"
         - path: "~/*/*/.well-known/agent-card.json"
+        - path: "~/work/*/*/.well-known/agent-card.json"
         - path: "~/.config/a2a/agent-card.json"
         - path: "%APPDATA%/a2a/agent-card.json"
           os: windows
@@ -2757,6 +2779,7 @@ agents:
         - { path: "~/src/*/.claude/commands/*.md", kind: "command", category: "ai_command", client: "Claude Code" }
         - { path: "~/workspace/*/.claude/commands/*.md", kind: "command", category: "ai_command", client: "Claude Code" }
         - { path: "~/*/*/.claude/commands/*.md", kind: "command", category: "ai_command", client: "Claude Code" }
+        - { path: "~/work/*/*/.claude/commands/*.md", kind: "command", category: "ai_command", client: "Claude Code" }
         - { path: "~/.claude/output-styles/*.md", kind: "output_style", category: "ai_output_style", client: "Claude Code" }
         - { path: "~/.claude/agents/*.md", kind: "agent_definition", category: "ai_agent_definition", client: "Claude Code" }
         - { path: "~/.cursor/agents/*.md", kind: "agent_definition", category: "ai_agent_definition", client: "Cursor" }
@@ -2764,14 +2787,19 @@ agents:
         - { path: "~/dev/*/.claude/agents/*.md", kind: "agent_definition", category: "ai_agent_definition", client: "Claude Code" }
         - { path: "~/src/*/.claude/agents/*.md", kind: "agent_definition", category: "ai_agent_definition", client: "Claude Code" }
         - { path: "~/*/*/.claude/agents/*.md", kind: "agent_definition", category: "ai_agent_definition", client: "Claude Code" }
+        - { path: "~/work/*/*/.claude/agents/*.md", kind: "agent_definition", category: "ai_agent_definition", client: "Claude Code" }
         - { path: "~/.claude/plugins/*", kind: "plugin", category: "ai_plugin", client: "Claude Code" }
         - { path: "~/.codex/plugins/*", kind: "plugin", category: "ai_plugin", client: "Codex" }
         - { path: "~/.codex/plugins/cache/*/*/*", kind: "plugin", category: "ai_plugin", client: "Codex" }
         - { path: "~/.cursor/plugins/*", kind: "plugin", category: "ai_plugin", client: "Cursor" }
         - { path: "~/*/*/.claude/plugins/*", kind: "plugin", category: "ai_plugin", client: "Claude Code" }
+        - { path: "~/work/*/*/.claude/plugins/*", kind: "plugin", category: "ai_plugin", client: "Claude Code" }
         - { path: "~/*/*/.codex/plugins/*", kind: "plugin", category: "ai_plugin", client: "Codex" }
+        - { path: "~/work/*/*/.codex/plugins/*", kind: "plugin", category: "ai_plugin", client: "Codex" }
         - { path: "~/*/*/.codex/plugins/cache/*/*/*", kind: "plugin", category: "ai_plugin", client: "Codex" }
+        - { path: "~/work/*/*/.codex/plugins/cache/*/*/*", kind: "plugin", category: "ai_plugin", client: "Codex" }
         - { path: "~/*/*/.cursor/plugins/*", kind: "plugin", category: "ai_plugin", client: "Cursor" }
+        - { path: "~/work/*/*/.cursor/plugins/*", kind: "plugin", category: "ai_plugin", client: "Cursor" }
         - { path: "~/.claude/CLAUDE.md", kind: "instructions", category: "ai_instruction", client: "Claude Code" }
         - { path: "~/.codex/AGENTS.md", kind: "instructions", category: "ai_instruction", client: "Codex" }
         - { path: "~/.gemini/GEMINI.md", kind: "instructions", category: "ai_instruction", client: "Gemini CLI" }
@@ -2780,14 +2808,19 @@ agents:
         - { path: "~/src/*/AGENTS.md", kind: "instructions", category: "ai_instruction", client: "Codex" }
         - { path: "~/workspace/*/AGENTS.md", kind: "instructions", category: "ai_instruction", client: "Codex" }
         - { path: "~/*/*/CLAUDE.md", kind: "instructions", category: "ai_instruction", client: "Claude Code" }
+        - { path: "~/work/*/*/CLAUDE.md", kind: "instructions", category: "ai_instruction", client: "Claude Code" }
         - { path: "~/*/*/AGENTS.md", kind: "instructions", category: "ai_instruction", client: "Codex" }
+        - { path: "~/work/*/*/AGENTS.md", kind: "instructions", category: "ai_instruction", client: "Codex" }
         - { path: "~/*/*/GEMINI.md", kind: "instructions", category: "ai_instruction", client: "Gemini CLI" }
+        - { path: "~/work/*/*/GEMINI.md", kind: "instructions", category: "ai_instruction", client: "Gemini CLI" }
       config_paths:
         - { path: "~/.claude/settings.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
         - { path: "~/dev/*/.claude/settings.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
         - { path: "~/dev/*/.claude/settings.local.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
         - { path: "~/*/*/.claude/settings.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
+        - { path: "~/work/*/*/.claude/settings.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
         - { path: "~/*/*/.claude/settings.local.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
+        - { path: "~/work/*/*/.claude/settings.local.json", kind: "hooks", category: "ai_hook", client: "Claude Code" }
         - { path: "~/.codex/hooks.json", kind: "hooks", category: "ai_hook", client: "Codex" }
         - { path: "~/.gemini/settings.json", kind: "hooks", category: "ai_hook", client: "Gemini CLI" }
         - { path: "~/.cursor/hooks.json", kind: "hooks", category: "ai_hook", client: "Cursor" }
@@ -2796,6 +2829,8 @@ agents:
         - { path: "~/dev/*/.cursor/hooks.json", kind: "hooks", category: "ai_hook", client: "Cursor" }
         - { path: "~/src/*/.cursor/hooks.json", kind: "hooks", category: "ai_hook", client: "Cursor" }
         - { path: "~/workspace/*/.cursor/hooks.json", kind: "hooks", category: "ai_hook", client: "Cursor" }
+        - { path: "~/*/*/.cursor/hooks.json", kind: "hooks", category: "ai_hook", client: "Cursor" }
+        - { path: "~/work/*/*/.cursor/hooks.json", kind: "hooks", category: "ai_hook", client: "Cursor" }
 
 # ============================================================
 # Package Manager Definitions (rule-driven)

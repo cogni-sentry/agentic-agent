@@ -368,6 +368,21 @@ func (manager *Manager) loop(ctx context.Context) {
 	// user profile and must not delay the platform's first useful inventory.
 	manager.Refresh(ctx, ScanProcesses)
 	nextFull := time.Now().Add(manager.interval)
+	runScan := func(mode ScanMode) {
+		startedAt := time.Now()
+		manager.Refresh(ctx, mode)
+		if mode != ScanFull {
+			return
+		}
+		// Preserve the configured start-to-start cadence when a full scan
+		// finishes in time, but never start another full scan immediately when
+		// it overruns that cadence. Runtime triggers may otherwise promote the
+		// still-due pass and keep the scanner busy indefinitely.
+		nextFull = startedAt.Add(manager.fullInterval)
+		if finishedAt := time.Now(); !nextFull.After(finishedAt) {
+			nextFull = finishedAt.Add(manager.interval)
+		}
+	}
 scanLoop:
 	for {
 		// Schedule from scan completion, not from a long-running ticker. A scan
@@ -394,7 +409,6 @@ scanLoop:
 				if mode == ScanProcesses && manager.fullScanAllowed() &&
 					!time.Now().Before(nextFull) {
 					mode = ScanFull
-					nextFull = time.Now().Add(manager.fullInterval)
 				}
 				if !timer.Stop() {
 					select {
@@ -402,15 +416,14 @@ scanLoop:
 					default:
 					}
 				}
-				manager.Refresh(ctx, mode)
+				runScan(mode)
 				continue scanLoop
 			case <-timer.C:
 				mode := ScanProcesses
 				if manager.fullScanAllowed() && !time.Now().Before(nextFull) {
 					mode = ScanFull
-					nextFull = time.Now().Add(manager.fullInterval)
 				}
-				manager.Refresh(ctx, mode)
+				runScan(mode)
 				continue scanLoop
 			}
 		}
