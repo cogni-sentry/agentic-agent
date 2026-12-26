@@ -1448,7 +1448,7 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 	// read. By this point the bounded probe/audit has completed, so the outgoing
 	// origin request must not repeat the Expect negotiation.
 	request.Header.Del("Expect")
-	if request.Body != nil {
+	if localMITMRequestNeedsBodyCounter(request) {
 		requestCounter = &localMITMRequestBodyCounter{ReadCloser: request.Body}
 		request.Body = requestCounter
 	}
@@ -2803,6 +2803,18 @@ func localOriginRetryWithoutProxySafe(request *http.Request) bool {
 	return request.Body == nil ||
 		request.Body == http.NoBody ||
 		request.ContentLength == 0
+}
+
+func localMITMRequestNeedsBodyCounter(request *http.Request) bool {
+	if request == nil || request.Body == nil || request.Body == http.NoBody {
+		return false
+	}
+	// GET/HEAD bodies may already have been replayed through an empty
+	// io.NopCloser while retaining ContentLength zero. Wrapping that reader as
+	// an unknown-length streaming body prevents Go's transport from retrying a
+	// safe request after an HTTP/2 GOAWAY and turns a recoverable upstream
+	// connection reset into a synthetic 502.
+	return request.ContentLength != 0
 }
 
 // localOriginAuthority keeps a trustworthy DNS identity when transparent

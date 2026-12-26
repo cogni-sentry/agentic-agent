@@ -214,6 +214,52 @@ func TestOriginTLSCompatibilityFailureRecognizesClientCertificateErrors(t *testi
 	}
 }
 
+func TestLocalMITMRequestBodyCounterSkipsKnownEmptyBodies(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		request  *http.Request
+		expected bool
+	}{
+		{
+			name:     "no body",
+			request:  &http.Request{},
+			expected: false,
+		},
+		{
+			name:     "http no body",
+			request:  &http.Request{Body: http.NoBody, ContentLength: 0},
+			expected: false,
+		},
+		{
+			name: "empty reader",
+			request: &http.Request{
+				Body: io.NopCloser(strings.NewReader("")), ContentLength: 0,
+			},
+			expected: false,
+		},
+		{
+			name: "known request body",
+			request: &http.Request{
+				Body: io.NopCloser(strings.NewReader("x")), ContentLength: 1,
+			},
+			expected: true,
+		},
+		{
+			name: "unknown-length request body",
+			request: &http.Request{
+				Body: io.NopCloser(strings.NewReader("x")), ContentLength: -1,
+			},
+			expected: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := localMITMRequestNeedsBodyCounter(test.request); got != test.expected {
+				t.Fatalf("localMITMRequestNeedsBodyCounter() = %v, want %v", got, test.expected)
+			}
+		})
+	}
+}
+
 func TestLocalOriginTransportForwardsWithoutOriginCertificateTrust(t *testing.T) {
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Host != "vpn.example.test:44401" {
