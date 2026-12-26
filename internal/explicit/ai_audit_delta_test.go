@@ -523,6 +523,11 @@ func TestLocalMITMAuditReportsIncrementalSuffixForRequestAndResponse(t *testing.
 	if err := proxy.config.Telemetry.AttachSQLite(database); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := proxy.config.Telemetry.Close(); err != nil {
+			t.Errorf("close incremental audit telemetry: %v", err)
+		}
+	})
 	proxy.aiAuditWait.Store(true)
 	proxy.SetReady(true)
 	payloads := []string{
