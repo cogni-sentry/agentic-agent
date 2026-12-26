@@ -218,6 +218,30 @@ func (store *SQLiteDB) initialize() error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS ai_audit_watermarks_updated_at
 			ON ai_audit_watermarks(updated_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS ai_conversation_messages (
+			state_key TEXT NOT NULL,
+			direction TEXT NOT NULL,
+			source_id TEXT NOT NULL DEFAULT '',
+			content_hash TEXT NOT NULL,
+			occurrence INTEGER NOT NULL,
+			role TEXT NOT NULL DEFAULT '',
+			event TEXT NOT NULL DEFAULT '',
+			tool_name TEXT NOT NULL DEFAULT '',
+			tool_use_id TEXT NOT NULL DEFAULT '',
+			content BLOB NOT NULL,
+			analysis_complete INTEGER NOT NULL DEFAULT 0,
+			analysis_ruleset_version TEXT NOT NULL DEFAULT '',
+			analysis_checked_at TEXT NOT NULL DEFAULT '',
+			report_acked INTEGER NOT NULL DEFAULT 0,
+			report_acknowledged_at TEXT NOT NULL DEFAULT '',
+			first_seen_at TEXT NOT NULL,
+			last_seen_at TEXT NOT NULL,
+			PRIMARY KEY(state_key, direction, content_hash, occurrence)
+		)`,
+		`CREATE INDEX IF NOT EXISTS ai_conversation_messages_state
+			ON ai_conversation_messages(state_key, direction, last_seen_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS ai_conversation_messages_source
+			ON ai_conversation_messages(state_key, direction, source_id)`,
 		`CREATE TABLE IF NOT EXISTS local_conversation_state (
 			state_key TEXT PRIMARY KEY,
 			content_digest BLOB NOT NULL,
@@ -268,6 +292,23 @@ func (store *SQLiteDB) initialize() error {
 		if _, err := store.db.Exec(statement); err != nil {
 			return fmt.Errorf("initialize sqlite: %w", err)
 		}
+	}
+	// Older ledgers persisted every SSE delta as a separate durable response
+	// message. They are derived transport frames, not logical messages, and
+	// must never be replayed to the management platform as new content.
+	if _, err := store.db.Exec(`
+		DELETE FROM ai_conversation_messages
+		WHERE LOWER(TRIM(direction))='response'
+		  AND (
+			LOWER(event) LIKE '%.delta'
+			OR LOWER(event) LIKE '%_delta'
+			OR LOWER(event) LIKE '%.done'
+			OR LOWER(event) LIKE '%.completed'
+			OR LOWER(event) LIKE '%.in_progress'
+			OR LOWER(event) LIKE '%_in_progress'
+		  )
+	`); err != nil {
+		return fmt.Errorf("remove legacy streaming response fragments: %w", err)
 	}
 	for _, column := range []struct {
 		name       string

@@ -285,7 +285,16 @@ async fn run_user_asset_scan(mode: Option<String>) -> Result<String, String> {
             Some("processes") => "processes",
             Some(_) => return Err("asset scan mode must be full or processes".to_string()),
         };
-        let scan_timeout = if scan_mode == "processes" { "1m" } else { "10m" };
+        let scan_timeout = if scan_mode == "processes" {
+            "1m"
+        } else {
+            // A full scan covers filesystem metadata, installed apps, IDE
+            // extensions, packages, binaries, Skills, MCP/A2A configs, browser
+            // extensions and AI artifacts. On large developer machines the
+            // bounded 3% CPU scan can legitimately exceed ten minutes; cutting
+            // it off discards the only complete inventory publish.
+            "30m"
+        };
         let output = tauri::async_runtime::spawn_blocking(|| {
             let mut command = std::process::Command::new("/usr/local/agenticguard/bin/guard");
             let current_temp = std::env::temp_dir();
@@ -422,12 +431,7 @@ fn watch_walk_files(
     }
 }
 
-fn watch_find_indexeddb(
-    root: &Path,
-    depth: usize,
-    hash: &mut u64,
-    files: &mut usize,
-) {
+fn watch_find_indexeddb(root: &Path, depth: usize, hash: &mut u64, files: &mut usize) {
     if depth > 8 || *files >= 50_000 {
         return;
     }
@@ -451,22 +455,32 @@ fn watch_find_indexeddb(
     }
 }
 
+#[cfg(test)]
 fn local_conversation_watch_token_for_home(home: &Path) -> String {
+    local_conversation_watch_token_for_home_access(home, true)
+}
+
+fn local_conversation_watch_token_for_home_access(
+    home: &Path,
+    include_protected_app_data: bool,
+) -> String {
     let mut hash = 0xcbf29ce484222325_u64;
     let mut files = 0_usize;
-    watch_find_indexeddb(
-        &home
-            .join("Library")
-            .join("Containers")
-            .join("com.bot.neotix.doubao")
-            .join("Data")
-            .join("Library")
-            .join("Application Support")
-            .join("Doubao"),
-        0,
-        &mut hash,
-        &mut files,
-    );
+    if include_protected_app_data {
+        watch_find_indexeddb(
+            &home
+                .join("Library")
+                .join("Containers")
+                .join("com.bot.neotix.doubao")
+                .join("Data")
+                .join("Library")
+                .join("Application Support")
+                .join("Doubao"),
+            0,
+            &mut hash,
+            &mut files,
+        );
+    }
     let accept_session = |_: &Path, name: &str| {
         let lower = name.to_ascii_lowercase();
         lower.ends_with(".jsonl")
@@ -489,11 +503,19 @@ fn local_conversation_watch_token_for_home(home: &Path) -> String {
 }
 
 #[tauri::command]
-fn local_conversation_watch_state() -> Result<String, String> {
+async fn local_conversation_watch_state() -> Result<String, String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| "HOME is unavailable for local conversation watch".to_string())?;
-    Ok(local_conversation_watch_token_for_home(&home))
+    #[cfg(target_os = "macos")]
+    let include_protected_app_data = desktop_has_full_disk_access();
+    #[cfg(not(target_os = "macos"))]
+    let include_protected_app_data = true;
+    tauri::async_runtime::spawn_blocking(move || {
+        local_conversation_watch_token_for_home_access(&home, include_protected_app_data)
+    })
+    .await
+    .map_err(|error| format!("cannot join local conversation watch: {error}"))
 }
 
 // Asset inventory can be larger than an OS pipe buffer. Capturing it through
@@ -1147,6 +1169,21 @@ mod tests {
         let second = local_conversation_watch_token_for_home(home.path());
         assert_ne!(first, second);
         assert!(second.ends_with(":1"));
+    }
+
+    #[test]
+    fn local_conversation_watch_skips_protected_doubao_data_without_access() {
+        let home = tempfile::tempdir().expect("temp home");
+        let database = home
+            .path()
+            .join("Library/Containers/com.bot.neotix.doubao/Data/Library/Application Support/Doubao/Default/IndexedDB/chrome_doubao-chat_0.indexeddb.leveldb");
+        fs::create_dir_all(&database).expect("create IndexedDB fixture");
+        fs::write(database.join("000016.log"), b"message").expect("write fixture record");
+        let without_access = local_conversation_watch_token_for_home_access(home.path(), false);
+        let with_access = local_conversation_watch_token_for_home_access(home.path(), true);
+        assert!(without_access.ends_with(":0"));
+        assert!(with_access.ends_with(":1"));
+        assert_ne!(without_access, with_access);
     }
 
     #[test]

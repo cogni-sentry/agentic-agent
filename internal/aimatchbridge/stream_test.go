@@ -27,6 +27,33 @@ func TestSSEChunksMergeBeforeRegex(t *testing.T) {
 	}
 }
 
+func TestResponsesReasoningAndOutputRemainLogicalMessages(t *testing.T) {
+	fullOutput := "final answer"
+	body := []byte(
+		"event: response.reasoning_text.delta\ndata: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"plan \"}\n\n" +
+			"event: response.reasoning_text.delta\ndata: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"carefully\"}\n\n" +
+			"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"final \"}\n\n" +
+			"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\n" +
+			"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"" +
+			fullOutput + "\"}]}]}}\n\n",
+	)
+	parsed := streamparse.Analyze(
+		nil, body, nil, map[string][]string{"Content-Type": {"text/event-stream"}}, 200,
+	)
+	messages := CanonicalStreamMessages(parsed.Messages, "response")
+	if len(messages) != 2 {
+		t.Fatalf("canonical messages = %#v", messages)
+	}
+	if messages[0].Role != "assistant" || messages[0].Event != "reasoning" ||
+		messages[0].Text != "plan carefully" {
+		t.Fatalf("reasoning message = %#v", messages[0])
+	}
+	if messages[1].Role != "assistant" || messages[1].Event != "message" ||
+		messages[1].Text != fullOutput {
+		t.Fatalf("output message = %#v", messages[1])
+	}
+}
+
 func TestSSEWithoutCompletionCannotBecomeClean(t *testing.T) {
 	body := []byte(
 		"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"visible prefix\"}}]}\n\n",

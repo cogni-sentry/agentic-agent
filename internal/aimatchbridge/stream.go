@@ -76,6 +76,16 @@ func FromAuditPayload(
 	)
 }
 
+// CanonicalStreamMessages exposes the same logical-message normalization used
+// by deterministic matching. Durable ledgers must store these canonical
+// messages rather than raw provider deltas.
+func CanonicalStreamMessages(
+	messages []streamparse.Message,
+	direction string,
+) []streamparse.Message {
+	return canonicalStreamMessages(messages, direction)
+}
+
 func fromStreamMessages(
 	captureID string,
 	direction aimatch.Direction,
@@ -150,24 +160,33 @@ func canonicalStreamMessages(
 			continue
 		}
 		candidate := message
+		textFamily := streamTextFamily(event)
+		normalizedEvent := ""
+		if textualStreamEvent(event) {
+			normalizedEvent = "message"
+			if textFamily == "reasoning" {
+				normalizedEvent = "reasoning"
+			}
+		}
 		if direction == string(aimatch.DirectionResponse) &&
 			strings.EqualFold(candidate.Role, "assistant") &&
 			textualStreamEvent(event) && len(result) > 0 {
 			previous := &result[len(result)-1]
 			if strings.EqualFold(previous.Role, "assistant") &&
 				previous.ToolName == "" && previous.ToolUseID == "" &&
-				textualStreamEvent(strings.ToLower(previous.Event)) {
+				textualStreamEvent(strings.ToLower(previous.Event)) &&
+				streamTextFamily(strings.ToLower(previous.Event)) == textFamily {
 				previous.Text = mergeStreamContent(
 					previous.Text, candidate.Text,
 					sseSnapshotEvent(event),
 				)
-				previous.Event = "message"
+				previous.Event = normalizedEvent
 				continue
 			}
 		}
 		if direction == string(aimatch.DirectionResponse) &&
 			textualStreamEvent(event) {
-			candidate.Event = "message"
+			candidate.Event = normalizedEvent
 		}
 		if len(result) > 0 {
 			previous := result[len(result)-1]
@@ -200,13 +219,27 @@ func normalizeStreamPairEvent(event string) string {
 func textualStreamEvent(event string) bool {
 	switch event {
 	case "", "message", "text", "content", "content_block", "prompt", "query",
-		"question", "content_block_delta", "response.output_text.delta",
+		"question", "reasoning", "thinking", "content_block_delta", "response.output_text.delta",
 		"response.output_text.done", "response.refusal.done",
+		"response.reasoning_text.delta", "response.reasoning_text.done",
+		"response.reasoning_summary_text.delta",
+		"response.reasoning_summary_text.done",
 		"response.completed", "response.done":
 		return true
 	default:
-		return strings.Contains(event, "delta") || strings.HasSuffix(event, ".text")
+		return strings.Contains(event, "delta") ||
+			strings.HasSuffix(event, ".text") ||
+			strings.Contains(event, "reasoning_text") ||
+			strings.Contains(event, "reasoning_summary_text")
 	}
+}
+
+func streamTextFamily(event string) string {
+	event = strings.ToLower(strings.TrimSpace(event))
+	if strings.Contains(event, "reasoning") || event == "thinking" {
+		return "reasoning"
+	}
+	return "output"
 }
 
 func sseSnapshotEvent(event string) bool {
