@@ -10,7 +10,7 @@ import (
 	"agentic-agent/internal/telemetry"
 )
 
-func TestSessionClassifierLocksFirstConfirmedNonAIRequest(t *testing.T) {
+func TestEachRequestGetsIndependentRecognitionContext(t *testing.T) {
 	classifier := &localMITMSessionClassifier{}
 	ordinary := []byte(`{"operation":"refresh","resource":"invoice"}`)
 	result, inspected := classifier.inspectPayload(
@@ -23,12 +23,12 @@ func TestSessionClassifierLocksFirstConfirmedNonAIRequest(t *testing.T) {
 	}
 	aiBody := []byte(`{"messages":[{"role":"user","content":"this must not be inspected"}]}`)
 	result, inspected = classifier.inspectPayload(aiBody, "application/json", "www.deepseek.com")
-	if inspected || result.Class != aitraffic.ClassNonAI {
-		t.Fatalf("later request was inspected after direct decision: result=%#v inspected=%v", result, inspected)
+	if !inspected || result.Class != aitraffic.ClassAI {
+		t.Fatalf("later AI request was not independently recognized: result=%#v inspected=%v", result, inspected)
 	}
 }
 
-func TestSessionClassifierStopsInspectionAt8MiB(t *testing.T) {
+func TestLargeNonAIRequestDoesNotDisableLaterRecognition(t *testing.T) {
 	classifier := &localMITMSessionClassifier{}
 	large := append(
 		[]byte(`{"operation":"upload","payload":"`),
@@ -48,12 +48,12 @@ func TestSessionClassifierStopsInspectionAt8MiB(t *testing.T) {
 		"application/json",
 		"fe-static.deepseek.com",
 	)
-	if inspected || result.Class == aitraffic.ClassAI {
-		t.Fatalf("post-budget AI request was inspected: result=%#v inspected=%v", result, inspected)
+	if !inspected || result.Class != aitraffic.ClassAI {
+		t.Fatalf("later AI request was skipped: result=%#v inspected=%v", result, inspected)
 	}
 }
 
-func TestSessionClassifierLocksIdentifiedAISession(t *testing.T) {
+func TestConfirmedAIRecognitionDoesNotBlindLaterRequestInspection(t *testing.T) {
 	classifier := &localMITMSessionClassifier{}
 	aiBody := []byte(`{"messages":[{"role":"user","content":"question"}]}`)
 	result, inspected := classifier.inspectPayload(aiBody, "application/json", "ordinary.example")
@@ -65,12 +65,12 @@ func TestSessionClassifierLocksIdentifiedAISession(t *testing.T) {
 		"application/json",
 		"ordinary.example",
 	)
-	if inspected || result.Class != aitraffic.ClassAI {
-		t.Fatalf("identified session became direct: result=%#v inspected=%v", result, inspected)
+	if !inspected || result.Class != aitraffic.ClassNonAI {
+		t.Fatalf("later non-AI request was not independently classified: result=%#v inspected=%v", result, inspected)
 	}
 }
 
-func TestConcurrentRequestDoesNotOverrideTheFirstConfirmedDecision(t *testing.T) {
+func TestConcurrentRequestsEachReceiveRecognitionContext(t *testing.T) {
 	classifier := &localMITMSessionClassifier{}
 	reservation, result, inspect := classifier.beginRequest()
 	if !inspect || result.Class != "" {
@@ -81,7 +81,7 @@ func TestConcurrentRequestDoesNotOverrideTheFirstConfirmedDecision(t *testing.T)
 		"application/json",
 		"www.deepseek.com",
 	)
-	if inspected || result.Class != aitraffic.ClassNonAI ||
+	if !inspected || result.Class != aitraffic.ClassAI ||
 		result.Confidence != aitraffic.ConfidenceConfirmed {
 		t.Fatalf("concurrent result=%#v inspected=%v", result, inspected)
 	}
@@ -94,8 +94,8 @@ func TestConcurrentRequestDoesNotOverrideTheFirstConfirmedDecision(t *testing.T)
 		"application/json",
 		"www.deepseek.com",
 	)
-	if inspected || result.Class != aitraffic.ClassNonAI {
-		t.Fatalf("sequential request changed fixed decision: result=%#v inspected=%v", result, inspected)
+	if !inspected || result.Class != aitraffic.ClassAI {
+		t.Fatalf("sequential request was skipped: result=%#v inspected=%v", result, inspected)
 	}
 }
 
@@ -152,12 +152,12 @@ func TestPlainHTTPConnectionRetainsItsFirstRequestClassifier(t *testing.T) {
 		"application/json",
 		"origin.example",
 	)
-	if second != first || inspected || result.Class != aitraffic.ClassNonAI {
+	if second != first || !inspected || result.Class != aitraffic.ClassAI {
 		t.Fatalf("second plain HTTP request reused=%v result=%#v inspected=%v", second == first, result, inspected)
 	}
 }
 
-func TestSampleRequestReaches8MiBAcrossManySmallReads(t *testing.T) {
+func TestSampleRequestReachesOneMiBAcrossManySmallReads(t *testing.T) {
 	payload := bytes.Repeat([]byte("a"), aitraffic.MaxSessionBytes)
 	sample, replay, truncated, err := sampleLocalMITMRequest(
 		&smallReadCloser{reader: bytes.NewReader(payload), size: 1024},

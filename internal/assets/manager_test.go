@@ -367,6 +367,27 @@ func TestManagerIngestsUserSessionInventory(t *testing.T) {
 	}
 }
 
+func TestManagerIngestsExplicitUnlimitedUserSessionBudget(t *testing.T) {
+	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
+	manager := NewManager(fakeScanner{}, store, nil, time.Minute, time.Hour, time.Second)
+	budget := 0.0
+	err := manager.Ingest(context.Background(), InventorySubmission{
+		Assets:           []telemetry.AssetSummary{{ID: "unlimited-agent", Name: "Unlimited Agent", Confidence: "confirmed", AssetType: "config"}},
+		Report:           Report{Coverage: telemetry.AssetCoverage{Complete: true}},
+		ScannedAt:        time.Now().UTC(),
+		CPUPercent:       98.7,
+		CPUBudgetPercent: &budget,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := store.Snapshot(telemetry.ResourceSnapshot{})
+	if snapshot.AssetScan.CPUBudgetPercent != 0 ||
+		snapshot.AssetScan.CPUPercent != 98.7 {
+		t.Fatalf("unlimited user inventory scan metrics = %#v", snapshot.AssetScan)
+	}
+}
+
 func TestManagerProcessIngestPublishesQuickAppsWithoutDroppingFullCatalog(t *testing.T) {
 	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
 	manager := NewManager(fakeScanner{}, store, nil, time.Minute, time.Hour, time.Second)
@@ -1599,7 +1620,7 @@ func TestAssetManagerForwardsUnredactedLocalConversationSnapshotsToSecurityConsu
 		Source: "workbuddy-session-jsonl", AppID: "com.tencent.workbuddy.mac",
 		SessionID: "session-1",
 		Messages: []telemetry.AIMessagePreview{{
-			Role: "user", Content: "plain sk-proj-abcdefghijklmnop1234",
+			Role: "user", Content: "plain sk-TESTFIXTURE00000000000000",
 		}},
 	}
 	scanner := localConversationProviderScanner{

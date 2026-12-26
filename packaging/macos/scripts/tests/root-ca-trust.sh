@@ -17,6 +17,9 @@ fail() {
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/agenticguard-root-ca-test.XXXXXX")"
 KEYCHAIN="$WORK/test.keychain-db"
 trap 'security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
+FAKE_TRUST_STATE="$WORK/fake-trust-state"
+FAKE_TRUST_LOG="$WORK/fake-trust-add.log"
+export FAKE_TRUST_STATE FAKE_TRUST_LOG
 
 security create-keychain -p test-password "$KEYCHAIN"
 security unlock-keychain -p test-password "$KEYCHAIN"
@@ -37,10 +40,22 @@ if [[ "\${1:-}" == "add-trusted-cert" ]]; then
         esac
     done
     [[ -n "\$keychain" && -f "\$cert" ]] || exit 2
-    exec /usr/bin/security import "\$cert" -k "\$keychain" -T /usr/bin/security
+    /usr/bin/security import "\$cert" -k "\$keychain" -T /usr/bin/security
+    fingerprint="\$(/usr/bin/openssl x509 -in "\$cert" -noout -fingerprint -sha256 |
+        /usr/bin/sed -n 's/^[^=]*=//p' | /usr/bin/tr -d ':' |
+        /usr/bin/tr '[:lower:]' '[:upper:]')"
+    printf '%s\n' "\$fingerprint" >>"$FAKE_TRUST_STATE"
+    printf '%s\n' "\$fingerprint" >>"$FAKE_TRUST_LOG"
+    exit 0
 fi
 if [[ "\${1:-}" == "verify-cert" ]]; then
-    exit 0
+    cert="\${3:-}"
+    [[ -n "\$cert" && -f "\$cert" ]] || exit 1
+    fingerprint="\$(/usr/bin/openssl x509 -in "\$cert" -noout -fingerprint -sha256 |
+        /usr/bin/sed -n 's/^[^=]*=//p' | /usr/bin/tr -d ':' |
+        /usr/bin/tr '[:lower:]' '[:upper:]')"
+    /usr/bin/grep -Fxq "\$fingerprint" "$FAKE_TRUST_STATE" 2>/dev/null
+    exit \$?
 fi
 exec /usr/bin/security "\$@"
 EOF
@@ -74,6 +89,27 @@ agenticguard_install_root_ca "$FIRST_CA" "$CA_NAME" "$KEYCHAIN"
 agenticguard_certificate_present "$FIRST_CA" "$CA_NAME" "$KEYCHAIN" ||
     fail "installed CA fingerprint was not found"
 "$TEST_SECURITY" verify-cert -c "$FIRST_CA" -p ssl -k "$KEYCHAIN" -L >/dev/null
+
+# A completed install must be idempotent, but an existing certificate without
+# trust settings (the residue of an interrupted package authorization) must be
+# repaired rather than treated as a successful install merely because its
+# fingerprint is in the keychain.
+FIRST_FINGERPRINT="$(agenticguard_certificate_sha256 "$FIRST_CA")"
+BEFORE_REPAIR_ADDS="$(wc -l <"$FAKE_TRUST_LOG" | tr -d ' ')"
+agenticguard_install_root_ca "$FIRST_CA" "$CA_NAME" "$KEYCHAIN" ||
+    fail "trusted CA reinstall failed"
+AFTER_IDEMPOTENT_ADDS="$(wc -l <"$FAKE_TRUST_LOG" | tr -d ' ')"
+[[ "$AFTER_IDEMPOTENT_ADDS" == "$BEFORE_REPAIR_ADDS" ]] ||
+    fail "trusted CA reinstall unnecessarily rewrote trust settings"
+/usr/bin/grep -Fvx "$FIRST_FINGERPRINT" "$FAKE_TRUST_STATE" >"$FAKE_TRUST_STATE.tmp" || true
+/bin/mv "$FAKE_TRUST_STATE.tmp" "$FAKE_TRUST_STATE"
+agenticguard_install_root_ca "$FIRST_CA" "$CA_NAME" "$KEYCHAIN" ||
+    fail "existing CA with missing trust settings was not repaired"
+AFTER_REPAIR_ADDS="$(wc -l <"$FAKE_TRUST_LOG" | tr -d ' ')"
+[[ "$AFTER_REPAIR_ADDS" -gt "$AFTER_IDEMPOTENT_ADDS" ]] ||
+    fail "missing trust settings did not re-run add-trusted-cert"
+"$TEST_SECURITY" verify-cert -c "$FIRST_CA" -p ssl -k "$KEYCHAIN" -L >/dev/null ||
+    fail "repaired CA did not verify as a trusted root"
 
 # A different certificate with the same product name must not satisfy the
 # fingerprint check or cause the exact certificate to be removed incorrectly.

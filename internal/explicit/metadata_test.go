@@ -309,7 +309,7 @@ func TestGatewayConnectHeadersRequireTerminalEgressOnlyForRelayAllowlist(t *test
 	}
 }
 
-func TestMetadataHeadersRejectSpoofingOverTCP(t *testing.T) {
+func TestMetadataHeadersRejectSpoofingWithoutConfiguredFallback(t *testing.T) {
 	proxy := &Proxy{config: Config{
 		AppID:       "com.example.default",
 		TeamID:      "DEFAULTTEAM",
@@ -330,11 +330,11 @@ func TestMetadataHeadersRejectSpoofingOverTCP(t *testing.T) {
 	request.Header.Set(protocol.HeaderTeamID, "ATTACKER")
 
 	headers := proxy.metadataHeaders(request)
-	if got := headers.Get(protocol.HeaderAppID); got != "com.example.default" {
-		t.Fatalf("spoofed App ID was accepted: %q", got)
+	if got := headers.Get(protocol.HeaderAppID); got != "" {
+		t.Fatalf("spoofed App ID or Guard identity was used as process identity: %q", got)
 	}
-	if got := headers.Get(protocol.HeaderTeamID); got != "DEFAULTTEAM" {
-		t.Fatalf("spoofed Team ID was accepted: %q", got)
+	if got := headers.Get(protocol.HeaderTeamID); got != "" {
+		t.Fatalf("spoofed Team ID or Guard identity was used as process identity: %q", got)
 	}
 	if got := headers.Get(protocol.HeaderTerminalID); got != "terminal-default" {
 		t.Fatalf("spoofed Terminal ID was accepted: %q", got)
@@ -417,8 +417,8 @@ func TestMetadataHeadersForwardVerifiedHookProcessPath(t *testing.T) {
 	if got := headers.Get(protocol.HeaderClientName); got != "codex" {
 		t.Fatalf("client name = %q", got)
 	}
-	if got := headers.Get(protocol.HeaderAppID); got != "com.example.default" {
-		t.Fatalf("spoofed App ID was accepted: %q", got)
+	if got := headers.Get(protocol.HeaderAppID); got != "" {
+		t.Fatalf("spoofed App ID or Guard identity was used as process identity: %q", got)
 	}
 }
 
@@ -479,6 +479,66 @@ func TestTelemetryUsesTrustedBridgeMetadata(t *testing.T) {
 		}
 	}
 	t.Fatal("docker session was not recorded")
+}
+
+func TestExplicitSessionKeepsGuardsIdentityOutOfUnknownProcess(t *testing.T) {
+	store := telemetry.NewStore(1, time.Now(), "gateway:8443", "gateway", "127.0.0.1:18080", "/tmp/guard.sock", nil)
+	proxy := &Proxy{config: Config{
+		AppID:       "com.openai.codex",
+		TeamID:      "GUARDTEAM",
+		ProcessPath: "/Applications/AgenticGuard.app/Contents/MacOS/AgenticGuard",
+		TerminalID:  "terminal-local",
+		Telemetry:   store,
+	}}
+	request := httptest.NewRequest(
+		http.MethodConnect,
+		"http://example.com:443/",
+		nil,
+	)
+	request.RemoteAddr = "127.0.0.1:52000"
+	proxy.beginSession(request, "flow-unknown", "CONNECT", "example.com:443", "", "gateway")
+
+	snapshot := store.Snapshot(telemetry.ResourceSnapshot{})
+	if len(snapshot.Sessions) != 1 {
+		t.Fatalf("sessions = %#v", snapshot.Sessions)
+	}
+	process := snapshot.Sessions[0].Process
+	if process.AppID != "" || process.TeamID != "" || process.Executable != "" {
+		t.Fatalf("unknown process inherited Guard identity: %#v", process)
+	}
+}
+
+func TestExplicitSessionPreservesPartialProcessIdentity(t *testing.T) {
+	store := telemetry.NewStore(1, time.Now(), "gateway:8443", "gateway", "127.0.0.1:18080", "/tmp/guard.sock", nil)
+	proxy := &Proxy{config: Config{
+		AppID:      "com.openai.codex",
+		TerminalID: "terminal-local",
+		Telemetry:  store,
+	}}
+	request := httptest.NewRequest(
+		http.MethodConnect,
+		"http://example.com:443/",
+		nil,
+	)
+	request.RemoteAddr = "127.0.0.1:52000"
+	request = request.WithContext(withResolvedProcessIdentity(request.Context(), telemetry.ProcessInfo{
+		PID:  4242,
+		Name: "mystery-helper",
+		UID:  501,
+	}))
+	proxy.beginSession(request, "flow-partial", "CONNECT", "example.com:443", "", "gateway")
+
+	snapshot := store.Snapshot(telemetry.ResourceSnapshot{})
+	if len(snapshot.Sessions) != 1 {
+		t.Fatalf("sessions = %#v", snapshot.Sessions)
+	}
+	process := snapshot.Sessions[0].Process
+	if process.PID != 4242 || process.Name != "mystery-helper" || process.UID != 501 {
+		t.Fatalf("partial process identity was not preserved: %#v", process)
+	}
+	if process.AppID != "" || process.Executable != "" {
+		t.Fatalf("partial process was filled with Guard identity: %#v", process)
+	}
 }
 
 type staticProcessResolver struct {

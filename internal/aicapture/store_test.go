@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -73,6 +74,56 @@ func TestStoreEnforcesCaptureCapacity(t *testing.T) {
 	for _, path := range paths[1:] {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("newer capture %s was removed: %v", path, err)
+		}
+	}
+}
+
+func TestStoreWriteNeverPrunesTheJustPublishedCapture(t *testing.T) {
+	directory := t.TempDir()
+	store, err := New(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	paths := make([]string, 0, 3)
+	for index, name := range []string{"referenced-a.bin", "referenced-b.bin", "referenced-c.bin"} {
+		path := filepath.Join(directory, name)
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Truncate(100 << 20); err != nil {
+			_ = file.Close()
+			t.Fatal(err)
+		}
+		_ = file.Close()
+		modTime := now.Add(time.Duration(index-3) * time.Minute)
+		if err := os.Chtimes(path, modTime, modTime); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+	}
+	for index, path := range paths {
+		pending := `{"request_capture_file":` + quoteJSON(path) + `}`
+		if err := os.WriteFile(
+			filepath.Join(directory, ".ai-audit-pending-"+string(rune('a'+index))+".json"),
+			[]byte(pending),
+			0o600,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.lastPrune.Store(0)
+	capture, err := store.Write("new-complete-capture", strings.NewReader("complete body"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Open(capture.ID); err != nil {
+		t.Fatalf("just-published complete capture was pruned: %v", err)
+	}
+	for _, path := range paths {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("referenced capture %s was pruned: %v", path, err)
 		}
 	}
 }

@@ -40,6 +40,7 @@ type platformNetworkInterceptConfig struct {
 	OriginRelayRequired         bool
 	OriginRelayReady            func() bool
 	ActivationReady             func() bool
+	ActivationIssue             func() (string, string)
 	OriginRelayEgressProxy      string
 	NetworkFailureSignals       chan string
 	PFAnchor                    string
@@ -120,6 +121,14 @@ func startPlatformNetworkIntercept(
 			return nil, explicitErr
 		}
 	}
+	localProxyEndpoints = canonicalDarwinLocalProxyEndpoints(localProxyEndpoints)
+	localProxyRegistry := newDarwinLocalProxyEndpointRegistry(localProxyEndpoints)
+	pinnedExplicitLocalProxies := make([]string, 0, len(config.ExplicitLocalProxyEndpoints))
+	for _, value := range config.ExplicitLocalProxyEndpoints {
+		if endpoint := localHTTPProxyEndpoint(value, config.ListenAddress); endpoint != "" {
+			pinnedExplicitLocalProxies = append(pinnedExplicitLocalProxies, endpoint)
+		}
+	}
 	var guardEgressSourcesMu sync.RWMutex
 	guardEgressSources := darwinIPv4SourceAddresses()
 	managementAddresses := darwinManagementAddresses(ctx, config.ManagementEndpoints)
@@ -152,7 +161,7 @@ func startPlatformNetworkIntercept(
 			State: state, Message: message, Listen: config.ListenAddress,
 			DestinationHosts: config.DestHosts, DestinationPorts: config.DestPorts,
 			PassThroughPorts:    append([]int(nil), config.PassThroughPorts...),
-			LocalProxyEndpoints: append([]string(nil), localProxyEndpoints...),
+			LocalProxyEndpoints: localProxyRegistry.Snapshot(),
 			GuardEgressSources:  append([]string(nil), guardEgressSources...),
 			IPv6:                config.EnableIPv6,
 		})
@@ -227,9 +236,9 @@ func startPlatformNetworkIntercept(
 	}
 	bridge, err := transparent.NewBridge(transparent.BridgeConfig{
 		GuardSocket:            config.GuardSocket,
-		LocalProxyEndpoints:    localProxyEndpoints,
-		IsLocalProxyProcess:    darwinLocalProxyProcessMatcher(ctx, localProxyEndpoints),
-		IsLocalProxyConnection: darwinLocalProxyConnectionMatcher(ctx, localProxyEndpoints),
+		IsLocalProxyEndpoint:   localProxyRegistry.Matches,
+		IsLocalProxyProcess:    darwinLocalProxyProcessMatcher(ctx, localProxyRegistry.Snapshot),
+		IsLocalProxyConnection: darwinLocalProxyConnectionMatcher(ctx, localProxyRegistry.Snapshot),
 		Resolver:               &pfuid.CachedPFStateResolver{TTL: 100 * time.Millisecond},
 		PolicyResolver:         policyClient,
 		DirectDialContext:      platformOriginRelayDialer,
@@ -297,6 +306,23 @@ func startPlatformNetworkIntercept(
 	}
 	anchorLeaseWritten := true
 	serveContext, cancelServe := context.WithCancel(ctx)
+	go monitorDarwinLocalProxyEndpoints(
+		serveContext,
+		localProxyRegistry,
+		darwinLocalProxyRefreshInterval,
+		func(refreshContext context.Context) ([]string, error) {
+			next := []string{}
+			if !config.DisableLocalProxyDiscovery {
+				next = detectDarwinLocalProxyEndpoints(
+					refreshContext,
+					config.OriginRelayEgressProxy,
+					config.ListenAddress,
+				)
+			}
+			next = append(next, pinnedExplicitLocalProxies...)
+			return canonicalDarwinLocalProxyEndpoints(next), nil
+		},
+	)
 	clearPF := func() {
 		clearContext, cancelClear := context.WithTimeout(context.Background(), pfRuleOperationTimeout)
 		defer cancelClear()
@@ -399,27 +425,21 @@ func startPlatformNetworkIntercept(
 			cancelStatus()
 			relayReady := !config.OriginRelayRequired ||
 				(config.OriginRelayReady != nil && config.OriginRelayReady())
-			if config.ActivationReady != nil && !config.ActivationReady() {
-				if active {
-					if clearErr := clearPFAnchor(); clearErr != nil {
-						log.Printf("pf startup readiness gate could not clear rules: %v", clearErr)
-					} else {
-						active = false
-					}
-				}
-				setStatus(false, "waiting", "Local proxy and matching components are not ready; routing directly")
-				select {
-				case <-serveContext.Done():
-					return
-				case <-ticker.C:
-					continue
+			activationReady := config.ActivationReady == nil || config.ActivationReady()
+			interceptReady, gateState, gateMessage := networkInterceptGateDecision(
+				status,
+				statusErr,
+				activationReady,
+				config.OriginRelayRequired,
+				relayReady,
+			)
+			if !interceptReady && !activationReady && config.ActivationIssue != nil {
+				if issueState, issueMessage := config.ActivationIssue(); issueState != "" && issueMessage != "" {
+					gateState = "error"
+					gateMessage = issueMessage
 				}
 			}
-			if statusErr == nil && !relayInterceptEligible(
-				status,
-				config.OriginRelayRequired,
-				config.OriginRelayReady,
-			) {
+			if !interceptReady {
 				if active {
 					if clearErr := clearPFAnchor(); clearErr != nil {
 						log.Printf("pf readiness gate could not clear rules: %v", clearErr)
@@ -432,15 +452,7 @@ func startPlatformNetworkIntercept(
 						)
 					}
 				}
-				state := "degraded"
-				message := "Gateway data plane is not ready; routing directly"
-				if !status.TrafficEnabled {
-					state = "paused"
-					message = "Traffic auditing is paused; PF interception is disabled"
-				} else if !relayReady {
-					message = "Terminal origin relay is not registered; PF interception is disabled"
-				}
-				setStatus(false, state, message)
+				setStatus(false, gateState, gateMessage)
 				select {
 				case <-serveContext.Done():
 					return
@@ -495,6 +507,15 @@ func startPlatformNetworkIntercept(
 				)
 			}
 			vpnControlEndpoints = mergedVPNControlEndpoints
+			currentLocalProxyEndpoints := localProxyRegistry.Pending()
+			if !sameStringSet(localProxyEndpoints, currentLocalProxyEndpoints) {
+				log.Printf(
+					"pf local proxy endpoints updated: %v -> %v",
+					localProxyEndpoints,
+					currentLocalProxyEndpoints,
+				)
+				localProxyEndpoints = currentLocalProxyEndpoints
+			}
 			effectiveLocalProxies := localProxyEndpoints
 			if len(currentSources) == 0 {
 				// Without a non-loopback source PF cannot distinguish Guard's
@@ -540,6 +561,7 @@ func startPlatformNetworkIntercept(
 				active = true
 				appliedRules = nextRules
 				lastAppliedAt = time.Now()
+				localProxyRegistry.CommitPending()
 			} else {
 				if active {
 					verifyContext, cancelVerify := context.WithTimeout(
@@ -601,6 +623,7 @@ func startPlatformNetworkIntercept(
 					}
 					appliedRules = nextRules
 					lastAppliedAt = time.Now()
+					localProxyRegistry.CommitPending()
 				}
 				active = true
 			}

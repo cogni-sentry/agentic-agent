@@ -222,7 +222,7 @@ func TestLocalMITMWebSocketReconstructsAIMessageAndAuditsItLocally(t *testing.T)
 	}
 }
 
-func TestLocalMITMWebSocketLocksDirectAfterFirstNonAIMessage(t *testing.T) {
+func TestLocalMITMWebSocketRecognizesLaterAIMessageAfterNonAI(t *testing.T) {
 	classifier := &localMITMSessionClassifier{}
 	reconstructor := &aitraffic.WebSocketMessageReconstructor{}
 	first := inspectLocalMITMWebSocketFrame(
@@ -235,7 +235,7 @@ func TestLocalMITMWebSocketLocksDirectAfterFirstNonAIMessage(t *testing.T) {
 		"ws.example.test",
 	)
 	if first.classification.Class != aitraffic.ClassNonAI ||
-		!first.stop || !first.complete {
+		first.stop || !first.complete {
 		t.Fatalf("first ordinary message = %#v", first)
 	}
 	second := inspectLocalMITMWebSocketFrame(
@@ -250,9 +250,9 @@ func TestLocalMITMWebSocketLocksDirectAfterFirstNonAIMessage(t *testing.T) {
 		classifier,
 		"ws.example.test",
 	)
-	if second.classification.Class != aitraffic.ClassNonAI ||
-		second.payload != nil || !second.complete || !second.stop {
-		t.Fatalf("later AI-shaped message was inspected after direct decision = %#v", second)
+	if second.classification.Class != aitraffic.ClassAI ||
+		second.payload == nil || !second.complete || !second.stop {
+		t.Fatalf("later AI-shaped message was not recognized = %#v", second)
 	}
 }
 
@@ -472,9 +472,9 @@ func TestLocalMITMWebSocketServerAIMessageDoesNotClassifyWithoutAIRequest(t *tes
 	}
 }
 
-func TestLocalMITMWebSocketStopsBufferingAt8MiB(t *testing.T) {
+func TestLocalMITMWebSocketStopsRecognitionBufferingAtOneMiB(t *testing.T) {
 	if raceInstrumentationEnabled {
-		t.Skip("8 MiB WebSocket framing throughput is validated without race instrumentation")
+		t.Skip("large WebSocket framing throughput is validated without race instrumentation")
 	}
 	release := make(chan struct{})
 	defer close(release)
@@ -545,7 +545,7 @@ func TestLocalMITMWebSocketStopsBufferingAt8MiB(t *testing.T) {
 			t.Fatalf("origin payload length = %d, want %d", length, want)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("origin did not receive the pass-through frame after the 8 MiB prefix")
+		t.Fatal("origin did not receive the pass-through frame after the 1 MiB recognition prefix")
 	}
 	if gatewayCalls.Load() != 0 {
 		t.Fatalf("Gateway received %d non-AI WebSocket connections", gatewayCalls.Load())

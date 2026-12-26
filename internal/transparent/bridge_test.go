@@ -366,7 +366,7 @@ func TestBridgeRelaysThroughGuardSocket(t *testing.T) {
 	}
 }
 
-func TestBridgeUnwrapsLoopbackProxyCONNECTBeforeGuard(t *testing.T) {
+func TestBridgeUnwrapsDynamicLocalProxyCONNECTBeforeGuard(t *testing.T) {
 	guardSocket, guardDial, guardConnections := pipeGuard(t)
 	headers := make(chan http.Header, 1)
 	go func() {
@@ -386,12 +386,15 @@ func TestBridgeUnwrapsLoopbackProxyCONNECTBeforeGuard(t *testing.T) {
 	}()
 
 	schemeTargets := make(chan string, 1)
+	var localProxyEnabled atomic.Bool
 	bridge, err := NewBridge(BridgeConfig{
-		GuardSocket:         guardSocket,
-		DialContext:         guardDial,
-		Resolver:            staticResolver{target: "127.0.0.1:7890"},
-		LocalProxyEndpoints: []string{"127.0.0.1:7890"},
-		PolicyResolver:      &fixedPolicyResolver{decision: ProcessDecision{ProxyEnabled: true, Managed: true}},
+		GuardSocket: guardSocket,
+		DialContext: guardDial,
+		Resolver:    staticResolver{target: "127.0.0.1:7890"},
+		IsLocalProxyEndpoint: func(endpoint string) bool {
+			return localProxyEnabled.Load() && endpoint == "127.0.0.1:7890"
+		},
+		PolicyResolver: &fixedPolicyResolver{decision: ProcessDecision{ProxyEnabled: true, Managed: true}},
 		SchemeForTarget: func(target string) (string, error) {
 			schemeTargets <- target
 			return targetScheme(target)
@@ -400,6 +403,7 @@ func TestBridgeUnwrapsLoopbackProxyCONNECTBeforeGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	localProxyEnabled.Store(true)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	client, bridgeClient := net.Pipe()
@@ -739,6 +743,94 @@ func TestBridgeBypassesUnmanagedLocalProxyWithoutDroppingCONNECT(t *testing.T) {
 	}
 	if requestLine := <-proxySawCONNECT; requestLine != "CONNECT chat.deepseek.com:443 HTTP/1.1" {
 		t.Fatalf("local proxy request line = %q", requestLine)
+	}
+	responseReader := bufio.NewReader(client)
+	statusLine, err := responseReader.ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(statusLine, "HTTP/1.1 200 ") {
+		t.Fatalf("local proxy response = %q", statusLine)
+	}
+	if blank, err := responseReader.ReadString('\n'); err != nil || strings.TrimSpace(blank) != "" {
+		t.Fatalf("local proxy response header terminator = %q, err=%v", blank, err)
+	}
+	if _, err := client.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	echo := make([]byte, 4)
+	if _, err := io.ReadFull(client, echo); err != nil {
+		t.Fatal(err)
+	}
+	if string(echo) != "ping" {
+		t.Fatalf("echo = %q", echo)
+	}
+}
+
+func TestBridgeCertificateBypassReplaysConnectThroughOriginalHTTPProxy(t *testing.T) {
+	proxyClient, proxyServer := net.Pipe()
+	defer proxyClient.Close()
+	defer proxyServer.Close()
+	proxySawCONNECT := make(chan string, 1)
+	go func() {
+		reader := bufio.NewReader(proxyServer)
+		firstLine, readErr := reader.ReadString('\n')
+		if readErr != nil {
+			return
+		}
+		for {
+			line, lineErr := reader.ReadString('\n')
+			if lineErr != nil {
+				return
+			}
+			if line == "\r\n" || line == "\n" {
+				break
+			}
+		}
+		proxySawCONNECT <- strings.TrimSpace(firstLine)
+		_, _ = io.WriteString(proxyServer, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		payload := make([]byte, 4)
+		if _, echoErr := io.ReadFull(reader, payload); echoErr == nil {
+			_, _ = proxyServer.Write(payload)
+		}
+	}()
+
+	process := telemetry.ProcessInfo{AppID: "com.google.Chrome", TeamID: "TEAM1"}
+	bypass := NewCertificateBypass(time.Minute)
+	bypass.Record(process, "www.google.com")
+	bridge, err := NewBridge(BridgeConfig{
+		GuardSocket:         filepath.Join(t.TempDir(), "unused.sock"),
+		Resolver:            staticResolver{target: "127.0.0.1:7890"},
+		LocalProxyEndpoints: []string{"127.0.0.1:7890"},
+		ProcessResolver:     fixedProcessResolver{process: process},
+		CertificateBypass:   bypass,
+		DialContext: func(_ context.Context, _, address string) (net.Conn, error) {
+			if address == "127.0.0.1:7890" {
+				return proxyClient, nil
+			}
+			return nil, fmt.Errorf("certificate bypass dialed origin directly instead of the original proxy: %s", address)
+		},
+		PolicyResolver: &fixedPolicyResolver{
+			decision: ProcessDecision{ProxyEnabled: true, Managed: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client, bridgeClient := net.Pipe()
+	defer client.Close()
+	go bridge.handleConnection(ctx, bridgeClient)
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(
+		client,
+		"CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\n",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if requestLine := <-proxySawCONNECT; requestLine != "CONNECT www.google.com:443 HTTP/1.1" {
+		t.Fatalf("original local proxy request line = %q", requestLine)
 	}
 	responseReader := bufio.NewReader(client)
 	statusLine, err := responseReader.ReadString('\n')

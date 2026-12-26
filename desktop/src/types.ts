@@ -351,6 +351,17 @@ export type NetworkInterceptStatus = {
   updated_at?: string;
 };
 
+export type LocalMITMHealthStatus = {
+  supported: boolean;
+  ready: boolean;
+  certificate_trusted: boolean;
+  state?: "ready" | "not_installed" | "untrusted" | "unavailable" | "unsupported" | string;
+  message?: string;
+  fingerprint_sha256?: string;
+  last_error?: string;
+  checked_at?: string;
+};
+
 export type RuntimeCaptureStatus = {
   collector: "adr" | "sysmon" | "unavailable";
   platform: string;
@@ -421,8 +432,18 @@ export type SkillSummary = {
   risk_score: number;
   scan_summary?: string;
   scan_error?: string;
+  scan_message?: string;
+  scan_description?: string;
   scanned_at?: string;
   auto_scan: boolean;
+  engine?: string;
+  scan_id?: string;
+  branch_id?: string;
+  source?: string;
+  cache_hit?: boolean;
+  primary_confidence?: number;
+  alerts?: SkillScanAlert[];
+  stats?: SkillScanStats;
 };
 
 export type SkillPreview = {
@@ -439,9 +460,55 @@ export type SkillScanItem = {
   risk_level?: string;
   risk_score: number;
   summary?: string;
+  unit_description?: string;
   error?: string;
+  message?: string;
+  engine?: string;
+  scan_id?: string;
+  branch_id?: string;
+  source?: string;
+  cache_hit?: boolean;
+  primary_confidence?: number;
+  alerts?: SkillScanAlert[];
+  stats?: SkillScanStats;
   updated_at: string;
   scanned_at?: string;
+};
+
+export type SkillScanAlert = {
+  id?: string;
+  severity: string;
+  category?: string;
+  stage?: string;
+  file?: string;
+  line?: number;
+  column?: number;
+  description: string;
+  evidence?: string;
+  recommendation?: string;
+  confidence?: number;
+};
+
+export type SkillScanStats = {
+  discovered_units?: number;
+  scanned_units?: number;
+  risk_units?: number;
+  files?: number;
+  bytes?: number;
+  iocs?: number;
+  llm_requests?: number;
+  segments?: number;
+};
+
+export type SkillScanEngine = {
+  management_configured: boolean;
+  configured: boolean;
+  endpoint?: string;
+  rate_limited: boolean;
+  manual_scan_pending?: boolean;
+  retry_at?: string;
+  message?: string;
+  last_error?: string;
 };
 
 export type PlatformAuditEvidence = {
@@ -532,6 +599,7 @@ export type Snapshot = {
     consecutive_failures: number;
   };
   network_intercept?: NetworkInterceptStatus;
+  local_mitm?: LocalMITMHealthStatus;
   adr?: RuntimeCaptureStatus;
   runtime_capture?: RuntimeCaptureStatus;
   resources: {
@@ -577,6 +645,7 @@ export type Snapshot = {
     errors: number;
     last_duration_ms: number;
     items?: SkillScanItem[];
+    engine?: SkillScanEngine;
   };
   platform_audit?: {
     last_sync?: string;

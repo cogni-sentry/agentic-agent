@@ -391,6 +391,13 @@ func TestLocalAIAuditDecisionTimeoutIsThreeSecondsAndFailsOpen(t *testing.T) {
 	if localAIAuditDecisionTimeout != 3*time.Second {
 		t.Fatalf("decision timeout = %s, want 3s", localAIAuditDecisionTimeout)
 	}
+	if localAIAuditAsyncReportTimeout <= localAIAuditDecisionTimeout {
+		t.Fatalf(
+			"async report timeout = %s, must exceed blocking decision timeout %s",
+			localAIAuditAsyncReportTimeout,
+			localAIAuditDecisionTimeout,
+		)
+	}
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(writer, `{"choices":[{"message":{"role":"assistant","content":"timeout-origin"}}]}`)

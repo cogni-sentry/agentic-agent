@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { isTauri } from "../api";
 import { formatBytes, formatDuration, formatTime, guardLabel, inventoryAssetCount, networkCoverage, relativeTime } from "../lib";
-import type { Snapshot } from "../types";
+import type { SkillScanEngine, Snapshot } from "../types";
 import { Badge, Metric, Section } from "../components/Primitives";
 import { CredentialImport } from "../components/CredentialImport";
 
@@ -11,6 +11,8 @@ export function DiagnosticsPage({
   busy,
   onADRToggle,
   onConfigureUpstream,
+  onConfigureSkillScanEngine,
+  onScanSkillsNow,
   onCredentialsImported,
 }: {
   snapshot: Snapshot;
@@ -18,10 +20,13 @@ export function DiagnosticsPage({
   busy: boolean;
   onADRToggle: (enabled: boolean) => Promise<void>;
   onConfigureUpstream: (gateway: string, serverName: string) => Promise<void>;
+  onConfigureSkillScanEngine: (endpoint: string) => Promise<void>;
+  onScanSkillsNow: () => Promise<void>;
   onCredentialsImported: () => Promise<void>;
 }) {
   const guard = guardLabel(snapshot);
   const network = snapshot.network_intercept;
+  const localMITM = snapshot.local_mitm;
   const adr = snapshot.adr;
   const runtimeCaptureRequiresManagement = snapshot.gateway.configured === false;
   const standalone = snapshot.gateway.configured === false;
@@ -35,6 +40,12 @@ export function DiagnosticsPage({
   const isMacOS = /Mac/i.test(navigator.platform || navigator.userAgent);
   const [gatewayDraft, setGatewayDraft] = useState(snapshot.gateway.address || "");
   const [serverNameDraft, setServerNameDraft] = useState(snapshot.gateway.server_name || "");
+  const scanEngine = snapshot.skill_scan.engine || {
+    management_configured: standalone,
+    configured: false,
+    rate_limited: false,
+    manual_scan_pending: false,
+  };
   useEffect(() => {
     setGatewayDraft(snapshot.gateway.address || "");
     setServerNameDraft(snapshot.gateway.server_name || "");
@@ -55,8 +66,25 @@ export function DiagnosticsPage({
       <div className="metric-strip diagnostics-metrics">
         <Metric label="平台连接" value={platformMetric.value} detail={platformMetric.detail} tone={platformMetric.tone} />
         <Metric label="AI 资产识别" value={snapshot.asset_scan.coverage?.complete ? "完整" : "部分"} detail={`已发现 ${assetTotal} 个资产`} tone={snapshot.asset_scan.coverage?.complete ? "good" : "warn"} />
-        <Metric label="Skill 安全检查" value={`${snapshot.skill_scan.scanned}/${snapshot.skill_scan.total}`} detail={snapshot.skill_scan.errors ? `${snapshot.skill_scan.errors} 项需要处理` : snapshot.skill_scan.pending ? `${snapshot.skill_scan.pending} 项等待检查` : "已完成"} tone={snapshot.skill_scan.errors || snapshot.skill_scan.pending ? "warn" : "good"} />
+        <Metric
+          label="Skill 安全检查"
+          value={`${snapshot.skill_scan.scanned}/${snapshot.skill_scan.total}`}
+          detail={snapshot.skill_scan.errors
+            ? `${snapshot.skill_scan.errors} 项需要处理`
+            : snapshot.skill_scan.pending
+              ? `${snapshot.skill_scan.pending} 项等待${snapshot.skill_scan.auto_scan ? "检查" : "手动扫描"}`
+              : "已完成"}
+          tone={snapshot.skill_scan.errors ? "warn" : snapshot.skill_scan.pending ? "neutral" : "good"}
+        />
         <Metric label="运行影响" value={`${snapshot.resources.cpu_percent.toFixed(1)}%`} detail={`内存 ${formatBytes(snapshot.resources.resident_bytes)}`} />
+        {localMITM?.supported ? (
+          <Metric
+            label="MITM 证书"
+            value={localMITM.ready ? "可信" : "异常"}
+            detail={localMITM.ready ? "系统 SSL 信任已通过" : localMITMStateLabel(localMITM.state)}
+            tone={localMITM.ready ? "good" : "bad"}
+          />
+        ) : null}
       </div>
 
       <div className="diagnostics-grid">
@@ -86,9 +114,11 @@ export function DiagnosticsPage({
         <Section
           title="流量接管"
           description="终端网络层按资产策略选择送网关、直连或阻断，不依赖业务应用读取代理设置。"
-          actions={network?.configured
-            ? <Badge tone={network.ready ? "good" : network.state === "error" ? "bad" : "warn"}>{network.ready ? "网络级接管就绪" : network.state === "error" ? "接管异常" : "正在接管"}</Badge>
-            : <Badge tone="neutral">未集成</Badge>}
+          actions={!network
+            ? <Badge tone="neutral">未集成</Badge>
+            : network.configured
+              ? <Badge tone={network.ready ? "good" : network.state === "error" ? "bad" : "warn"}>{network.ready ? "网络级接管就绪" : network.state === "error" ? "接管异常" : "正在接管"}</Badge>
+              : <Badge tone="neutral">未启用</Badge>}
           testId="network-interception-diagnostics"
         >
           {network?.configured ? (
@@ -125,7 +155,32 @@ export function DiagnosticsPage({
                 </div>
               </div>
             </>
-          ) : <p className="muted">当前 Guard 版本未提供网络接管状态。</p>}
+          ) : (
+            <p className="muted">
+              {network
+                ? "本机网络层接管未启用；当前仅使用显式代理路径。"
+                : "当前 Guard 版本未提供网络接管状态。"}
+            </p>
+          )}
+        </Section>
+
+        <Section
+          title="MITM 证书与系统信任"
+          description="Guard 每次启动及持续运行期间都会核对当前终端根证书是否确实获得系统 SSL 信任。"
+          actions={localMITM?.supported
+            ? <Badge tone={localMITM.ready ? "good" : "bad"}>{localMITM.ready ? "系统信任正常" : "证书信任异常"}</Badge>
+            : <Badge tone="neutral">当前平台不适用</Badge>}
+          testId="local-mitm-trust-diagnostics"
+        >
+          {localMITM?.supported ? (
+            <dl className="detail-grid diagnostic-list">
+              <div><dt>状态</dt><dd><Badge tone={localMITM.ready ? "good" : "bad"}>{localMITM.ready ? "已受信任" : localMITMStateLabel(localMITM.state)}</Badge></dd></div>
+              <div><dt>最近检查</dt><dd>{localMITM.checked_at ? relativeTime(localMITM.checked_at) : "—"}</dd></div>
+              <div className="wide"><dt>根证书指纹</dt><dd className="mono wrap">{localMITM.fingerprint_sha256 || "—"}</dd></div>
+              <div className="wide"><dt>检查结果</dt><dd className={localMITM.ready ? "wrap" : "text-bad wrap"}>{localMITM.message || (localMITM.ready ? "终端 MITM 根证书已受系统信任。" : "终端 MITM 根证书信任检查未通过。")}</dd></div>
+              {localMITM.last_error ? <div className="wide"><dt>技术详情</dt><dd className="mono wrap">{localMITM.last_error}</dd></div> : null}
+            </dl>
+          ) : <p className="muted">当前平台不通过 macOS System.keychain 校验 MITM 根证书。</p>}
         </Section>
 
         {!isMacOS ? <Section
@@ -246,6 +301,13 @@ export function DiagnosticsPage({
           </details>
         </Section>
 
+        <SkillScanEngineSection
+          engine={scanEngine}
+          busy={busy}
+          onConfigure={onConfigureSkillScanEngine}
+          onScan={onScanSkillsNow}
+        />
+
         <Section title="AI 资产识别" description="自动发现本机正在使用的 AI 应用、技能、MCP 与相关配置。">
           <dl className="detail-grid diagnostic-list">
             <div><dt>最近清点</dt><dd>{formatTime(snapshot.asset_scan.last_scan)}</dd></div>
@@ -268,7 +330,7 @@ export function DiagnosticsPage({
 
         <Section title="Skill 安全检查" description="检查 Skill 的指令、工具权限和可疑行为。">
           <dl className="detail-grid diagnostic-list">
-            <div><dt>自动扫描</dt><dd><Badge tone={snapshot.skill_scan.auto_scan ? "good" : "neutral"}>{snapshot.skill_scan.auto_scan ? "开启" : "关闭"}</Badge></dd></div>
+            <div><dt>扫描方式</dt><dd><Badge tone={snapshot.skill_scan.auto_scan ? "good" : "neutral"}>{snapshot.skill_scan.auto_scan ? "自动扫描" : "手动触发"}</Badge></dd></div>
             <div><dt>总数</dt><dd>{snapshot.skill_scan.total}</dd></div>
             <div><dt>已扫描</dt><dd>{snapshot.skill_scan.scanned}</dd></div>
             <div><dt>待扫描</dt><dd>{snapshot.skill_scan.pending}</dd></div>
@@ -283,6 +345,142 @@ export function DiagnosticsPage({
     </div>
   );
 }
+
+export function SkillScanEngineSection({
+  engine,
+  busy,
+  onConfigure,
+  onScan,
+}: {
+  engine: SkillScanEngine;
+  busy: boolean;
+  onConfigure: (endpoint: string) => Promise<void>;
+  onScan: () => Promise<void>;
+}) {
+  const [draft, setDraft] = useState(engine.endpoint || "");
+  useEffect(() => {
+    setDraft(engine.endpoint || "");
+  }, [engine.endpoint]);
+  const dirty = draft.trim() !== (engine.endpoint || "");
+  const hasError = Boolean(engine.last_error) && !engine.rate_limited;
+  return (
+    <Section
+      title="Skill 扫描引擎"
+      description={engine.management_configured
+        ? "已接入管理平台，Skill 压缩包只发送到管理平台，第三方引擎配置保持锁定。"
+        : "独立模式可接入 DeepSkills 兼容引擎；填写地址不会触发扫描，只有点击“立即扫描”后才会打包并上传本机 Skill。"}
+      actions={engine.management_configured
+        ? <Badge tone="info">平台管理</Badge>
+        : engine.rate_limited
+          ? <Badge tone="info">限速等待</Badge>
+          : engine.configured && engine.manual_scan_pending
+            ? <Badge tone="info">正在扫描</Badge>
+            : engine.configured
+              ? <Badge tone="good">手动扫描</Badge>
+            : <Badge tone="neutral">未配置</Badge>}
+      testId="skill-scan-engine-settings"
+    >
+      {engine.management_configured ? (
+        <div className="engine-managed-note">
+          <span className="engine-managed-mark" aria-hidden="true">✓</span>
+          <div>
+            <strong>由管理平台统一扫描</strong>
+            <p>终端已信任并连接管理平台，不能同时配置第三方 Skill 扫描引擎。在管理平台解除这台终端前，此处保持只读。</p>
+          </div>
+        </div>
+      ) : (
+        <>
+          <form
+            className="scan-engine-form"
+            onSubmit={event => {
+              event.preventDefault();
+              if (!dirty) return;
+              void onConfigure(draft.trim());
+            }}
+          >
+            <label>
+              <span>扫描引擎地址</span>
+              <input
+                type="text"
+                value={draft}
+                onChange={event => setDraft(event.target.value)}
+                spellCheck={false}
+                autoComplete="off"
+                aria-label="第三方 Skill 扫描引擎地址"
+                data-testid="skill-scan-engine-input"
+              />
+              <small>只填写域名或 IP，可附加端口。未填写端口时默认使用 HTTPS 443，扫描路径固定为 <code>/api/v1/scans</code>。</small>
+            </label>
+            <div className="upstream-form-actions">
+              <button
+                type="submit"
+                className={engine.configured ? "button button-secondary" : "button button-primary"}
+                disabled={busy || !dirty || !draft.trim()}
+                data-testid="skill-scan-engine-save"
+              >
+                {busy ? "正在保存…" : engine.configured ? "更换引擎配置" : "保存引擎配置"}
+              </button>
+              {engine.configured ? (
+                <button
+                  type="button"
+                  className="button button-primary"
+                  disabled={busy || engine.manual_scan_pending || engine.rate_limited}
+                  onClick={() => void onScan()}
+                  data-testid="skill-scan-engine-scan-now"
+                >
+                  {engine.manual_scan_pending ? "正在扫描…" : "立即扫描"}
+                </button>
+              ) : null}
+              {engine.configured ? (
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  disabled={busy}
+                  onClick={() => void onConfigure("")}
+                  data-testid="skill-scan-engine-clear"
+                >
+                  停用第三方引擎
+                </button>
+              ) : null}
+            </div>
+          </form>
+          {engine.rate_limited ? (
+            <div className="rate-limit-notice" role="status" data-testid="skill-scan-rate-limit">
+              <span className="rate-limit-icon" aria-hidden="true">i</span>
+              <div>
+                <strong>扫描引擎正在限速，这不是扫描异常</strong>
+                <p>{engine.message || "终端会按服务要求的等待时间自动重试，无需重新配置。"}{engine.retry_at ? ` 预计重试时间：${formatTime(engine.retry_at)}。` : ""}</p>
+              </div>
+            </div>
+          ) : null}
+          {engine.configured || hasError ? (
+            <dl className="detail-grid diagnostic-list engine-status-list">
+              <div className="wide"><dt>扫描服务</dt><dd className="mono wrap">{engine.endpoint || "—"}</dd></div>
+              <div><dt>协议与路径</dt><dd className="mono">HTTPS · /api/v1/scans</dd></div>
+              <div><dt>请求超时</dt><dd>10 分钟</dd></div>
+              <div className="wide">
+                <dt>状态说明</dt>
+                <dd className={hasError ? "text-bad wrap" : "muted"}>
+                  {hasError
+                    ? engine.last_error
+                    : engine.rate_limited
+                      ? "已遵守 Retry-After，等待结束后继续扫描，未计入异常。"
+                      : engine.manual_scan_pending
+                        ? "手动扫描请求已保存；终端正在逐个打包、上传并获取结果。"
+                        : "当前为手动模式。保存地址或发现新 Skill 都不会自动上传，只有点击“立即扫描”才会开始。"}
+                </dd>
+              </div>
+            </dl>
+          ) : null}
+          {!engine.configured && !engine.rate_limited && !hasError ? (
+            <p className="form-note">未配置时仅清点本机 Skill，不上传内容；地址输入框保持空白。配置后仍需手动点击“立即扫描”。</p>
+          ) : null}
+        </>
+      )}
+    </Section>
+  );
+}
+
 function adrStateLabel(state?: string): string {
   switch (state) {
   case "collecting":
@@ -308,6 +506,15 @@ function networkStatusMessage(message?: string): string {
   if (normalized === "network-wide tcp interception is disabled") return "网络级 TCP 接管已关闭";
   if (normalized === "network-wide tcp interception is not configured") return "网络级 TCP 接管尚未配置";
   return message || "运行正常";
+}
+
+function localMITMStateLabel(state?: string): string {
+  if (state === "ready") return "系统信任正常";
+  if (state === "not_installed") return "根证书未安装";
+  if (state === "untrusted") return "根证书未受信任";
+  if (state === "unavailable") return "无法验证信任状态";
+  if (state === "unsupported") return "当前平台不适用";
+  return state || "未知";
 }
 
 function assetScanModeLabel(mode?: string): string {

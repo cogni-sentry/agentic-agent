@@ -22,6 +22,8 @@ type aiAuditOutboxEntry struct {
 	CreatedAt             time.Time              `json:"created_at"`
 	Report                protocol.AIAuditReport `json:"report"`
 	LocalMetadata         map[string][]string    `json:"local_metadata,omitempty"`
+	LocalStateKey         string                 `json:"local_state_key,omitempty"`
+	LocalMessageIDs       []string               `json:"local_message_ids,omitempty"`
 	RequestCaptureFile    string                 `json:"request_capture_file,omitempty"`
 	RequestCaptureSHA256  string                 `json:"request_capture_sha256,omitempty"`
 	RequestCaptureBytes   int64                  `json:"request_capture_bytes,omitempty"`
@@ -48,6 +50,8 @@ func (p *Proxy) persistAIAuditOutbox(report protocol.AIAuditReport) error {
 		CreatedAt:             time.Now().UTC(),
 		Report:                report,
 		LocalMetadata:         cloneAIAuditMetadata(report.LocalMetadata),
+		LocalStateKey:         report.LocalStateKey,
+		LocalMessageIDs:       append([]string(nil), report.LocalMessageIDs...),
 		RequestCaptureFile:    report.RequestCaptureFile,
 		RequestCaptureSHA256:  report.RequestCaptureSHA256,
 		RequestCaptureBytes:   report.RequestCaptureBytes,
@@ -127,6 +131,8 @@ func (p *Proxy) recoverAIAuditOutbox() {
 		report := entry.Report
 		report.OutboxRecovery = true
 		report.LocalMetadata = cloneAIAuditMetadata(entry.LocalMetadata)
+		report.LocalStateKey = entry.LocalStateKey
+		report.LocalMessageIDs = append([]string(nil), entry.LocalMessageIDs...)
 		report.RequestCaptureFile = entry.RequestCaptureFile
 		report.RequestCaptureSHA256 = entry.RequestCaptureSHA256
 		report.RequestCaptureBytes = entry.RequestCaptureBytes
@@ -138,6 +144,7 @@ func (p *Proxy) recoverAIAuditOutbox() {
 		}
 		outcome := p.submitLocalAIAudit(context.Background(), nil, report)
 		if outcome.delivered() {
+			p.acknowledgeAIAuditMessages(report, true)
 			if err := store.RemovePending(aiAuditOutboxKind, document.Key); err != nil {
 				log.Printf("remove delivered AI audit outbox entry failed: %v", err)
 			}

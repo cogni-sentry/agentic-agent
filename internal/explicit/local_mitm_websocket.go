@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	localWebSocketRelayFrameBytes = 8 << 20
+	localWebSocketRelayFrameBytes = 1 << 20
 	localWebSocketContinueIdle    = 100 * time.Millisecond
 )
 
@@ -374,6 +374,7 @@ func (p *Proxy) auditLocalMITMCanonicalWebSocketResponse(
 			report.ResponseCaptureID = capture.ID
 			report.ResponseCaptureFile = capture.Path
 			report.ResponseCaptureSHA256 = capture.SHA256
+			report.ResponseCaptureBytes = capture.Bytes
 			report.ResponseBodyBytes = capture.Bytes
 			if capture.Bytes > localAIReportInlineLimit {
 				if capturedResult, matchErr := analyzeLocalAICaptureRegex(

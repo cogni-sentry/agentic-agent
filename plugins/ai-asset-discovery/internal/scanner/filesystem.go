@@ -406,6 +406,12 @@ func expandRecursiveGlobContextWithBudget(
 		if entry.IsDir() {
 			return nil
 		}
+		if !entry.Type().IsRegular() {
+			// FIFOs, sockets, devices and symlinks must never be counted as
+			// regular evidence files. Opening a FIFO without a writer blocks
+			// the entire inventory indefinitely.
+			return nil
+		}
 		if globPathMatch(patternSlash, rootSlash+"/"+filepath.ToSlash(relative)) {
 			info, err := entry.Info()
 			if err != nil || !budget.consumeFile(path, info.Size()) {
@@ -486,6 +492,10 @@ func globPathMatch(pattern, path string) bool {
 }
 
 func (fs *FileScanner) checkFileContent(path, contains string) (string, bool) {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return "", false
@@ -532,6 +542,9 @@ func (fs *FileScanner) walkDirContextWithBudget(ctx context.Context, root string
 			return filepath.SkipDir
 		}
 		if !d.IsDir() {
+			if !d.Type().IsRegular() {
+				return nil
+			}
 			info, statErr := d.Info()
 			if statErr != nil || !budget.consumeFile(path, info.Size()) {
 				return nil

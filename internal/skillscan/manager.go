@@ -2,6 +2,7 @@ package skillscan
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -32,6 +33,10 @@ const (
 
 var ErrArchiveTooLarge = errors.New("skill archive exceeds upload limit")
 
+var ErrThirdPartyEngineManaged = errors.New("已接入管理平台，不能配置第三方 Skill 扫描引擎")
+
+var ErrThirdPartyEngineNotConfigured = errors.New("请先配置第三方 Skill 扫描引擎")
+
 type Remote interface {
 	SkillScanPolicy(context.Context, string) (protocol.SkillScanPolicy, error)
 	SkillScanCommands(context.Context, string) ([]protocol.SkillScanCommand, error)
@@ -40,33 +45,57 @@ type Remote interface {
 }
 
 type State struct {
-	SkillID      string     `json:"skill_id"`
-	Path         string     `json:"path"`
-	Digest       string     `json:"digest,omitempty"`
-	Status       string     `json:"status"`
-	RiskLevel    string     `json:"risk_level,omitempty"`
-	RiskScore    int        `json:"risk_score,omitempty"`
-	Summary      string     `json:"summary,omitempty"`
-	Error        string     `json:"error,omitempty"`
-	ArchiveBytes int64      `json:"archive_bytes,omitempty"`
-	UpdatedAt    time.Time  `json:"updated_at"`
-	ScannedAt    *time.Time `json:"scanned_at,omitempty"`
+	SkillID         string                     `json:"skill_id"`
+	Path            string                     `json:"path"`
+	Digest          string                     `json:"digest,omitempty"`
+	Status          string                     `json:"status"`
+	RiskLevel       string                     `json:"risk_level,omitempty"`
+	RiskScore       int                        `json:"risk_score,omitempty"`
+	Summary         string                     `json:"summary,omitempty"`
+	UnitDescription string                     `json:"unit_description,omitempty"`
+	Error           string                     `json:"error,omitempty"`
+	Message         string                     `json:"message,omitempty"`
+	Retryable       bool                       `json:"retryable,omitempty"`
+	Engine          string                     `json:"engine,omitempty"`
+	ScanID          string                     `json:"scan_id,omitempty"`
+	BranchID        string                     `json:"branch_id,omitempty"`
+	Source          string                     `json:"source,omitempty"`
+	CacheHit        bool                       `json:"cache_hit,omitempty"`
+	Confidence      *float64                   `json:"primary_confidence,omitempty"`
+	Alerts          []telemetry.SkillScanAlert `json:"alerts,omitempty"`
+	Stats           *telemetry.SkillScanStats  `json:"stats,omitempty"`
+	RetryAt         *time.Time                 `json:"retry_at,omitempty"`
+	RequestID       string                     `json:"request_id,omitempty"`
+	ArchiveBytes    int64                      `json:"archive_bytes,omitempty"`
+	UpdatedAt       time.Time                  `json:"updated_at"`
+	ScannedAt       *time.Time                 `json:"scanned_at,omitempty"`
 }
 
 type Manager struct {
-	store       *telemetry.Store
-	remote      Remote
-	terminalID  string
-	statePath   string
-	archiveDir  string
-	interval    time.Duration
-	autoLimit   int64
-	syncTimeout time.Duration
-	mu          sync.Mutex
-	states      map[string]State
-	reported    map[string]string
-	lastSync    time.Time
-	lastError   string
+	store            *telemetry.Store
+	remote           Remote
+	terminalID       string
+	statePath        string
+	engineConfigPath string
+	archiveDir       string
+	interval         time.Duration
+	autoLimit        int64
+	syncTimeout      time.Duration
+	mu               sync.Mutex
+	states           map[string]State
+	reported         map[string]string
+	lastSync         time.Time
+	lastError        string
+	engineEndpoint   string
+	engine           engineScanner
+	rateLimited      bool
+	retryAt          *time.Time
+	rateLimitMessage string
+	engineLastError  string
+	manualScanID     string
+	wake             chan struct{}
+	scanCancelMu     sync.Mutex
+	scanCancel       context.CancelFunc
 }
 
 func NewManager(store *telemetry.Store, remote Remote, terminalID, statePath string, interval time.Duration, autoLimit int64) (*Manager, error) {
@@ -86,16 +115,151 @@ func NewManager(store *telemetry.Store, remote Remote, terminalID, statePath str
 	if err != nil {
 		return nil, err
 	}
-	return &Manager{
+	manager := &Manager{
 		store: store, remote: remote, terminalID: terminalID, statePath: statePath,
-		archiveDir: filepath.Join(filepath.Dir(statePath), ".tmp"),
-		interval:   interval, autoLimit: autoLimit, syncTimeout: DefaultSyncTimeout,
+		engineConfigPath: filepath.Join(filepath.Dir(statePath), "skill-scan-engine.json"),
+		archiveDir:       filepath.Join(filepath.Dir(statePath), ".tmp"),
+		interval:         interval, autoLimit: autoLimit, syncTimeout: DefaultSyncTimeout,
 		states: states, reported: make(map[string]string, len(states)),
-	}, nil
+		wake: make(chan struct{}, 1),
+	}
+	if config, loadErr := loadEngineConfig(manager.engineConfigPath); loadErr != nil {
+		manager.engineLastError = loadErr.Error()
+	} else if config.Endpoint != "" {
+		client, clientErr := newEngineClient(config.Endpoint)
+		if clientErr != nil {
+			manager.engineLastError = clientErr.Error()
+		} else {
+			manager.engineEndpoint = config.Endpoint
+			manager.engine = client
+			manager.manualScanID = config.ManualScanID
+		}
+	}
+	return manager, nil
 }
 
 func (m *Manager) Start(ctx context.Context) {
 	go m.loop(ctx)
+}
+
+func (m *Manager) EngineView() telemetry.SkillScanEngine {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.engineSnapshotLocked()
+}
+
+func (m *Manager) ConfigureEngine(endpoint string) (telemetry.SkillScanEngine, error) {
+	if m.managementConfigured() {
+		return m.EngineView(), ErrThirdPartyEngineManaged
+	}
+	canonical, err := NormalizeEngineEndpoint(endpoint)
+	if err != nil {
+		return telemetry.SkillScanEngine{}, err
+	}
+	var scanner engineScanner
+	if canonical != "" {
+		scanner, err = newEngineClient(canonical)
+		if err != nil {
+			return telemetry.SkillScanEngine{}, err
+		}
+	}
+	// A third-party scan may legitimately run for ten minutes. Cancel the
+	// in-flight HTTP request so changing or disabling the engine does not
+	// leave the settings control blocked for the whole scan timeout.
+	m.cancelActiveScan()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := saveEngineConfig(m.engineConfigPath, engineConfig{Endpoint: canonical}); err != nil {
+		return m.engineSnapshotLocked(), fmt.Errorf("保存 Skill 扫描引擎配置: %w", err)
+	}
+	previousEndpoint := m.engineEndpoint
+	m.engineEndpoint = canonical
+	m.engine = scanner
+	m.engineLastError = ""
+	m.lastError = ""
+	m.manualScanID = ""
+	m.rateLimited = false
+	m.retryAt = nil
+	m.rateLimitMessage = ""
+	if canonical != "" && canonical != previousEndpoint {
+		engineID := "third_party:" + canonical
+		for id, state := range m.states {
+			m.states[id] = State{
+				SkillID: state.SkillID, Path: state.Path, Digest: state.Digest,
+				Status: "unscanned", Engine: engineID,
+				UpdatedAt: time.Now().UTC(),
+			}
+		}
+		if err := m.saveStates(); err != nil {
+			m.engineLastError = err.Error()
+		}
+	}
+	m.publish(protocol.SkillScanPolicy{
+		TerminalID: m.terminalID,
+		AutoScan:   false,
+	}, 0)
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+	return m.engineSnapshotLocked(), nil
+}
+
+func (m *Manager) ScanNow() (telemetry.SkillScanEngine, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.managementConfigured() {
+		return m.engineSnapshotLocked(), ErrThirdPartyEngineManaged
+	}
+	if m.engine == nil || m.engineEndpoint == "" {
+		return m.engineSnapshotLocked(), ErrThirdPartyEngineNotConfigured
+	}
+	if m.manualScanID == "" {
+		requestID := fmt.Sprintf("%d", time.Now().UTC().UnixNano())
+		if err := saveEngineConfig(m.engineConfigPath, engineConfig{
+			Endpoint: m.engineEndpoint, ManualScanID: requestID,
+		}); err != nil {
+			return m.engineSnapshotLocked(), fmt.Errorf("保存 Skill 手动扫描请求: %w", err)
+		}
+		m.manualScanID = requestID
+		m.lastError = ""
+		m.publish(protocol.SkillScanPolicy{TerminalID: m.terminalID}, 0)
+		select {
+		case m.wake <- struct{}{}:
+		default:
+		}
+	}
+	return m.engineSnapshotLocked(), nil
+}
+
+func (m *Manager) setActiveScanCancel(cancel context.CancelFunc) {
+	m.scanCancelMu.Lock()
+	m.scanCancel = cancel
+	m.scanCancelMu.Unlock()
+}
+
+func (m *Manager) clearActiveScanCancel() {
+	m.scanCancelMu.Lock()
+	m.scanCancel = nil
+	m.scanCancelMu.Unlock()
+}
+
+func (m *Manager) cancelActiveScan() {
+	m.scanCancelMu.Lock()
+	cancel := m.scanCancel
+	m.scanCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (m *Manager) nextRetryAt() (time.Time, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.retryAt == nil || !m.rateLimited {
+		return time.Time{}, false
+	}
+	return *m.retryAt, true
 }
 
 func (m *Manager) loop(ctx context.Context) {
@@ -105,14 +269,26 @@ func (m *Manager) loop(ctx context.Context) {
 	case <-ctx.Done():
 		return
 	case <-timer.C:
+	case <-m.wake:
 	}
 	for {
 		m.Sync(ctx)
-		timer.Reset(m.interval)
+		delay := m.interval
+		if retryAt, ok := m.nextRetryAt(); ok {
+			untilRetry := time.Until(retryAt)
+			if untilRetry <= 0 {
+				untilRetry = 100 * time.Millisecond
+			}
+			if untilRetry < delay {
+				delay = untilRetry
+			}
+		}
+		timer.Reset(delay)
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+		case <-m.wake:
 		}
 	}
 }
@@ -127,9 +303,18 @@ func (m *Manager) Sync(ctx context.Context) {
 	defer cancel()
 	started := time.Now()
 	if state, ok := m.remote.(interface{ ManagementConfigured() bool }); ok && !state.ManagementConfigured() {
+		if m.engine != nil && m.engineEndpoint != "" {
+			m.setActiveScanCancel(cancel)
+			defer m.clearActiveScanCancel()
+			m.syncThirdParty(syncCtx, started)
+			return
+		}
 		m.syncLocalInventory(started)
 		return
 	}
+	m.rateLimited = false
+	m.retryAt = nil
+	m.rateLimitMessage = ""
 	policy, err := m.remote.SkillScanPolicy(syncCtx, m.terminalID)
 	if err != nil {
 		m.lastError = err.Error()
@@ -218,7 +403,8 @@ func (m *Manager) Sync(ctx context.Context) {
 			continue
 		}
 		previous, found := m.states[skill.ID]
-		changed := !found || previous.Digest != digest
+		changed := !found || previous.Digest != digest ||
+			(previous.Engine != "" && previous.Engine != "management_platform")
 		if changed {
 			previous = State{SkillID: skill.ID, Path: skill.Path, Digest: digest, Status: "unscanned"}
 		}
@@ -302,7 +488,19 @@ func (m *Manager) Sync(ctx context.Context) {
 		previous.RiskLevel = result.RiskLevel
 		previous.RiskScore = result.RiskScore
 		previous.Summary = result.Summary
+		previous.UnitDescription = result.Message
 		previous.Error = ""
+		previous.Message = ""
+		previous.Retryable = false
+		previous.RetryAt = nil
+		previous.Engine = "management_platform"
+		previous.ScanID = ""
+		previous.BranchID = ""
+		previous.Source = ""
+		previous.CacheHit = result.ArchiveCached
+		previous.Confidence = nil
+		previous.Alerts = platformFindings(result.Findings)
+		previous.Stats = nil
 		previous.ArchiveBytes = firstNonZero(result.ArchiveBytes, size)
 		previous.ScannedAt = result.ScannedAt
 		previous.UpdatedAt = time.Now().UTC()
@@ -337,6 +535,12 @@ func (m *Manager) syncLocalInventory(started time.Time) {
 			state.Path = skill.Path
 			state.UpdatedAt = time.Now().UTC()
 		}
+		if state.Status == "rate_limited" {
+			state.Status = "unscanned"
+			state.Message = ""
+			state.RetryAt = nil
+			state.UpdatedAt = time.Now().UTC()
+		}
 		m.states[skill.ID] = state
 	}
 	for id := range m.states {
@@ -351,7 +555,264 @@ func (m *Manager) syncLocalInventory(started time.Time) {
 	}
 	m.lastSync = time.Now().UTC()
 	m.lastError = ""
+	m.rateLimited = false
+	m.retryAt = nil
+	m.rateLimitMessage = ""
 	m.publish(protocol.SkillScanPolicy{TerminalID: m.terminalID, AutoScan: false}, time.Since(started))
+}
+
+func (m *Manager) syncThirdParty(ctx context.Context, started time.Time) {
+	policy := protocol.SkillScanPolicy{TerminalID: m.terminalID, AutoScan: false}
+	m.lastError = ""
+	engineID := "third_party:" + m.engineEndpoint
+	manualScanID := m.manualScanID
+	skills := flattenSkills(m.store.Assets(), m.terminalID)
+	current := make(map[string]bool, len(skills))
+	for _, skill := range skills {
+		current[skill.ID] = true
+	}
+	for id := range m.states {
+		if !current[id] {
+			delete(m.states, id)
+		}
+	}
+	if manualScanID == "" {
+		m.syncThirdPartyInventoryLocked(policy, engineID, skills, started)
+		return
+	}
+	for _, skill := range skills {
+		if ctx.Err() != nil {
+			m.lastError = "skill scan cycle deadline reached; remaining skills stay pending"
+			m.publishProgress(policy, started)
+			return
+		}
+		digest, err := digestSkill(skill.Path)
+		if err != nil {
+			m.record(skill, State{
+				SkillID: skill.ID, Path: skill.Path, Status: "error",
+				Error: err.Error(), Engine: engineID, RequestID: manualScanID,
+			})
+			m.publishProgress(policy, started)
+			continue
+		}
+		previous, found := m.states[skill.ID]
+		if !found || previous.Digest != digest || previous.Engine != engineID {
+			previous = State{
+				SkillID: skill.ID, Path: skill.Path, Digest: digest,
+				Status: "unscanned", Engine: engineID,
+			}
+		}
+		previous.Path = skill.Path
+		previous.UpdatedAt = time.Now().UTC()
+		if previous.RequestID == manualScanID {
+			m.states[skill.ID] = previous
+			continue
+		}
+		if previous.Status == "rate_limited" && previous.RetryAt != nil {
+			if previous.RetryAt.After(time.Now().UTC()) {
+				retryAt := previous.RetryAt.UTC()
+				m.rateLimited = true
+				m.retryAt = &retryAt
+				m.rateLimitMessage = firstNonEmpty(previous.Message, "扫描引擎限速，等待自动重试")
+				m.publishProgress(policy, started)
+				return
+			}
+			previous.Status = "unscanned"
+			previous.Message = ""
+			previous.RetryAt = nil
+			previous.Retryable = false
+		}
+		if previous.Status == "error" {
+			previous.Status = "unscanned"
+			previous.Error = ""
+			previous.Retryable = false
+			previous.UpdatedAt = time.Now().UTC()
+		}
+
+		archivePath, size, _, archiveErr := archiveSkillZip(
+			skill.Path, ThirdPartyMaxArchiveBytes, m.archiveDir,
+		)
+		if archiveErr != nil {
+			status := "error"
+			message := archiveErr.Error()
+			if errors.Is(archiveErr, ErrArchiveTooLarge) {
+				status = "too_large"
+				message = "Skill 压缩包超过第三方扫描引擎 50 MiB 上限"
+			}
+			previous.Status = status
+			previous.Error = message
+			previous.Message = ""
+			previous.Retryable = false
+			previous.RetryAt = nil
+			previous.RequestID = manualScanID
+			previous.UpdatedAt = time.Now().UTC()
+			m.states[skill.ID] = previous
+			m.publishProgress(policy, started)
+			continue
+		}
+
+		previous.Status = "scanning"
+		previous.ArchiveBytes = size
+		previous.Error = ""
+		previous.Message = ""
+		previous.Retryable = false
+		previous.RetryAt = nil
+		previous.UpdatedAt = time.Now().UTC()
+		m.states[skill.ID] = previous
+		m.rateLimited = false
+		m.retryAt = nil
+		m.rateLimitMessage = ""
+		m.engineLastError = ""
+		m.publishProgress(policy, started)
+
+		result, scanErr := m.engine.Scan(ctx, archivePath, skill.Name)
+		removeSkillArchive(archivePath)
+		if scanErr != nil {
+			var rateLimited *RateLimitedError
+			if errors.As(scanErr, &rateLimited) {
+				retryAt := rateLimited.RetryAt.UTC()
+				previous.Status = "rate_limited"
+				previous.Error = ""
+				previous.Message = rateLimited.Error()
+				previous.Retryable = true
+				previous.RetryAt = &retryAt
+				previous.UpdatedAt = time.Now().UTC()
+				m.states[skill.ID] = previous
+				m.rateLimited = true
+				m.retryAt = &retryAt
+				m.rateLimitMessage = rateLimited.Error()
+				m.publishProgress(policy, started)
+				return
+			}
+			if ctx.Err() != nil {
+				previous.Status = "unscanned"
+				previous.Error = ""
+				previous.Message = ""
+				previous.Retryable = false
+				previous.RetryAt = nil
+				previous.UpdatedAt = time.Now().UTC()
+				m.states[skill.ID] = previous
+				m.publishProgress(policy, started)
+				return
+			}
+			retryable := false
+			var requestErr *engineRequestError
+			if errors.As(scanErr, &requestErr) {
+				retryable = requestErr.Retryable
+			}
+			previous.Status = "error"
+			previous.Error = scanErr.Error()
+			previous.Message = ""
+			previous.Retryable = retryable
+			previous.RetryAt = nil
+			previous.RequestID = manualScanID
+			previous.UpdatedAt = time.Now().UTC()
+			m.states[skill.ID] = previous
+			m.engineLastError = scanErr.Error()
+			m.publishProgress(policy, started)
+			continue
+		}
+
+		scannedAt := time.Now().UTC()
+		previous.Status = result.Status
+		previous.Engine = engineID
+		previous.ScanID = result.ScanID
+		previous.BranchID = result.BranchID
+		previous.Source = firstNonEmpty(result.Source, safeEngineFilename(skill.Name))
+		previous.CacheHit = result.CacheHit
+		previous.RiskLevel = result.RiskLevel
+		previous.RiskScore = 0
+		previous.Confidence = result.Confidence
+		previous.Summary = firstNonEmpty(result.Conclusion, result.UnitDescription)
+		previous.UnitDescription = result.UnitDescription
+		previous.Alerts = append([]telemetry.SkillScanAlert(nil), result.Alerts...)
+		previous.Stats = result.Stats
+		previous.Error = ""
+		previous.Message = ""
+		previous.Retryable = false
+		previous.RetryAt = nil
+		previous.RequestID = manualScanID
+		previous.ArchiveBytes = size
+		if result.Status == "failed" {
+			previous.Error = firstNonEmpty(result.Conclusion, "第三方扫描引擎未完成扫描")
+			previous.ScannedAt = nil
+		} else {
+			previous.ScannedAt = &scannedAt
+		}
+		previous.UpdatedAt = scannedAt
+		m.states[skill.ID] = previous
+		m.publishProgress(policy, started)
+	}
+	configErr := m.finishManualScanLocked(manualScanID, skills)
+	if configErr != nil {
+		m.lastError = configErr.Error()
+		log.Printf("persist completed Skill manual scan: %v", configErr)
+	}
+	if err := m.saveStates(); err != nil {
+		m.lastError = err.Error()
+		log.Printf("persist skill scan state: %v", err)
+		return
+	}
+	m.lastSync = time.Now().UTC()
+	if configErr == nil {
+		m.lastError = ""
+	}
+	m.publish(policy, time.Since(started))
+}
+
+func (m *Manager) syncThirdPartyInventoryLocked(
+	policy protocol.SkillScanPolicy,
+	engineID string,
+	skills []skillRef,
+	started time.Time,
+) {
+	for _, skill := range skills {
+		previous, found := m.states[skill.ID]
+		if !found || previous.Engine != engineID {
+			previous = State{
+				SkillID: skill.ID, Path: skill.Path,
+				Status: "unscanned", Engine: engineID,
+			}
+		}
+		if previous.Status == "scanning" || previous.Status == "rate_limited" {
+			previous = State{
+				SkillID: skill.ID, Path: skill.Path,
+				Status: "unscanned", Engine: engineID,
+			}
+		}
+		previous.Path = skill.Path
+		previous.UpdatedAt = time.Now().UTC()
+		m.states[skill.ID] = previous
+	}
+	if err := m.saveStates(); err != nil {
+		m.lastError = err.Error()
+		log.Printf("persist manual Skill scan inventory: %v", err)
+		return
+	}
+	m.lastSync = time.Now().UTC()
+	m.lastError = ""
+	m.rateLimited = false
+	m.retryAt = nil
+	m.rateLimitMessage = ""
+	m.publish(policy, time.Since(started))
+}
+
+func (m *Manager) finishManualScanLocked(manualScanID string, skills []skillRef) error {
+	for _, skill := range skills {
+		state, found := m.states[skill.ID]
+		if !found || state.RequestID != manualScanID {
+			return nil
+		}
+	}
+	if m.manualScanID != manualScanID {
+		return nil
+	}
+	m.manualScanID = ""
+	if err := saveEngineConfig(m.engineConfigPath, engineConfig{Endpoint: m.engineEndpoint}); err != nil {
+		m.manualScanID = manualScanID
+		return err
+	}
+	return nil
 }
 
 func retryableSkillError(message string) bool {
@@ -386,6 +847,7 @@ func (m *Manager) reportExistingState(ctx context.Context, state State) {
 		Summary:      state.Summary,
 		Error:        state.Error,
 		ArchiveBytes: state.ArchiveBytes,
+		Findings:     platformProtocolFindings(state.Alerts),
 		ScannedAt:    state.ScannedAt,
 	}
 	fingerprint := skillStateFingerprint(update)
@@ -403,10 +865,11 @@ func skillStateFingerprint(update protocol.SkillScanStatusUpdate) string {
 	if update.ScannedAt != nil {
 		scannedAt = update.ScannedAt.UTC().Format(time.RFC3339Nano)
 	}
+	findings, _ := json.Marshal(update.Findings)
 	return strings.Join([]string{
 		update.Digest, update.Status, update.RiskLevel,
 		fmt.Sprint(update.RiskScore), update.Summary, update.Error,
-		fmt.Sprint(update.ArchiveBytes), scannedAt,
+		fmt.Sprint(update.ArchiveBytes), scannedAt, string(findings),
 	}, "\x00")
 }
 
@@ -511,12 +974,17 @@ func (m *Manager) publish(policy protocol.SkillScanPolicy, duration time.Duratio
 		AutoScan: policy.AutoScan, LastSync: m.lastSync, LastError: m.lastError,
 		LastDuration: duration.Milliseconds(), Items: make([]telemetry.SkillScanItem, 0, len(m.states)),
 	}
+	snapshot.Engine = m.engineSnapshotLocked()
 	for _, state := range m.states {
 		item := telemetry.SkillScanItem{
 			SkillID: state.SkillID, Path: state.Path, Digest: state.Digest,
 			Status: state.Status, RiskLevel: state.RiskLevel, RiskScore: state.RiskScore,
-			Summary: state.Summary, Error: state.Error, UpdatedAt: state.UpdatedAt,
-			ScannedAt: state.ScannedAt,
+			Summary: state.Summary, UnitDescription: state.UnitDescription,
+			Error: state.Error, Message: state.Message, Engine: state.Engine,
+			ScanID: state.ScanID, BranchID: state.BranchID, Source: state.Source,
+			CacheHit: state.CacheHit, Confidence: state.Confidence,
+			Alerts: append([]telemetry.SkillScanAlert(nil), state.Alerts...),
+			Stats:  state.Stats, UpdatedAt: state.UpdatedAt, ScannedAt: state.ScannedAt,
 		}
 		snapshot.Items = append(snapshot.Items, item)
 		snapshot.Total++
@@ -528,7 +996,7 @@ func (m *Manager) publish(policy protocol.SkillScanPolicy, duration time.Duratio
 			snapshot.Partial++
 		case "too_large":
 			snapshot.TooLarge++
-		case "error":
+		case "error", "failed":
 			snapshot.Errors++
 		default:
 			snapshot.Pending++
@@ -536,6 +1004,31 @@ func (m *Manager) publish(policy protocol.SkillScanPolicy, duration time.Duratio
 	}
 	sort.Slice(snapshot.Items, func(i, j int) bool { return snapshot.Items[i].Path < snapshot.Items[j].Path })
 	m.store.SetSkillScanSnapshot(snapshot)
+}
+
+func (m *Manager) managementConfigured() bool {
+	state, ok := m.remote.(interface{ ManagementConfigured() bool })
+	if !ok {
+		return true
+	}
+	return state.ManagementConfigured()
+}
+
+func (m *Manager) engineSnapshotLocked() telemetry.SkillScanEngine {
+	management := m.managementConfigured()
+	engine := telemetry.SkillScanEngine{
+		ManagementConfigured: management,
+		Configured:           !management && m.engine != nil && m.engineEndpoint != "",
+		LastError:            m.engineLastError,
+	}
+	if !management && engine.Configured {
+		engine.Endpoint = m.engineEndpoint
+		engine.ManualScanPending = m.manualScanID != ""
+		engine.RateLimited = m.rateLimited
+		engine.RetryAt = m.retryAt
+		engine.Message = m.rateLimitMessage
+	}
+	return engine
 }
 
 func loadStates(path string) (map[string]State, error) {
@@ -561,6 +1054,89 @@ func loadStates(path string) (map[string]State, error) {
 		}
 	}
 	return states, nil
+}
+
+type engineConfig struct {
+	Endpoint     string `json:"endpoint"`
+	ManualScanID string `json:"manual_scan_id,omitempty"`
+}
+
+func loadEngineConfig(path string) (engineConfig, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return engineConfig{}, nil
+	}
+	if err != nil {
+		return engineConfig{}, fmt.Errorf("读取第三方 Skill 扫描引擎配置: %w", err)
+	}
+	var config engineConfig
+	if err := json.Unmarshal(data, &config); err != nil {
+		return engineConfig{}, fmt.Errorf("解析第三方 Skill 扫描引擎配置: %w", err)
+	}
+	endpoint, err := NormalizeEngineEndpoint(config.Endpoint)
+	if err != nil {
+		return engineConfig{}, err
+	}
+	config.Endpoint = endpoint
+	return config, nil
+}
+
+func saveEngineConfig(path string, config engineConfig) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	body, err := json.MarshalIndent(config, "", "  ")
+	if err != nil {
+		return err
+	}
+	temporary := path + ".tmp"
+	if err := os.WriteFile(temporary, append(body, '\n'), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(temporary, path); err != nil {
+		_ = os.Remove(temporary)
+		return err
+	}
+	return nil
+}
+
+func platformFindings(findings []protocol.SkillScanFinding) []telemetry.SkillScanAlert {
+	if len(findings) == 0 {
+		return nil
+	}
+	alerts := make([]telemetry.SkillScanAlert, 0, len(findings))
+	for _, finding := range findings {
+		alerts = append(alerts, telemetry.SkillScanAlert{
+			Severity:       finding.Severity,
+			Description:    finding.Title,
+			Evidence:       strings.Join(finding.Evidence, "\n"),
+			Recommendation: finding.Recommendation,
+		})
+	}
+	return alerts
+}
+
+func platformProtocolFindings(alerts []telemetry.SkillScanAlert) []protocol.SkillScanFinding {
+	if len(alerts) == 0 {
+		return nil
+	}
+	findings := make([]protocol.SkillScanFinding, 0, len(alerts))
+	for _, alert := range alerts {
+		if alert.Description == "" && alert.Evidence == "" {
+			continue
+		}
+		var evidence []string
+		if alert.Evidence != "" {
+			evidence = strings.Split(alert.Evidence, "\n")
+		}
+		findings = append(findings, protocol.SkillScanFinding{
+			Title:          alert.Description,
+			Severity:       alert.Severity,
+			Evidence:       evidence,
+			Recommendation: alert.Recommendation,
+		})
+	}
+	return findings
 }
 
 func digestSkill(path string) (string, error) {
@@ -721,6 +1297,99 @@ func archiveSkill(skillFile string, limit int64, requestedTempDir ...string) (st
 		return cleanup(err)
 	}
 	if err := gzipWriter.Close(); err != nil {
+		return cleanup(err)
+	}
+	if err := file.Sync(); err != nil {
+		return cleanup(err)
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", 0, "", err
+	}
+	return path, limitWriter.written, hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func archiveSkillZip(skillFile string, limit int64, requestedTempDir ...string) (string, int64, string, error) {
+	root := filepath.Dir(skillFile)
+	tempDir := ""
+	if len(requestedTempDir) > 0 {
+		tempDir = strings.TrimSpace(requestedTempDir[0])
+	}
+	if tempDir == "" {
+		var err error
+		tempDir, err = skillArchiveTempDir()
+		if err != nil {
+			return "", 0, "", err
+		}
+	}
+	if err := os.MkdirAll(tempDir, 0o700); err != nil {
+		return "", 0, "", fmt.Errorf("create skill archive directory: %w", err)
+	}
+	_ = os.Chmod(tempDir, 0o700)
+	file, err := os.CreateTemp(tempDir, "agenticguard-skill-*.zip")
+	if err != nil {
+		return "", 0, "", err
+	}
+	_ = file.Chmod(0o600)
+	path := file.Name()
+	cleanup := func(err error) (string, int64, string, error) {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return "", 0, "", err
+	}
+	limitWriter := &limitedWriter{writer: file, limit: limit}
+	hash := sha256.New()
+	zipWriter := zip.NewWriter(io.MultiWriter(limitWriter, hash))
+	err = filepath.WalkDir(root, func(current string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		relative, err := filepath.Rel(root, current)
+		if err != nil {
+			return err
+		}
+		header, err := zip.FileInfoHeader(info)
+		if err != nil {
+			return err
+		}
+		header.Name = filepath.ToSlash(relative)
+		header.Method = zip.Deflate
+		writer, err := zipWriter.CreateHeader(header)
+		if err != nil {
+			return err
+		}
+		source, err := os.Open(current)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(writer, io.LimitReader(source, info.Size()+1))
+		closeErr := source.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	})
+	if err != nil {
+		_ = zipWriter.Close()
+		if errors.Is(err, ErrArchiveTooLarge) {
+			return cleanup(ErrArchiveTooLarge)
+		}
+		return cleanup(err)
+	}
+	if err := zipWriter.Close(); err != nil {
 		return cleanup(err)
 	}
 	if err := file.Sync(); err != nil {

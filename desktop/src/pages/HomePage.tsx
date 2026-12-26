@@ -123,7 +123,7 @@ export function HomePage({
   const skillRisks = skillFindings.filter(finding => finding.level === "high" || finding.level === "medium").length;
   const skillIncomplete = skillFindings.filter(finding => finding.level === "attention").length;
   const skillPending = Math.max(0, (skillSource?.total || 0) - (skillSource?.checked || 0));
-  const skillAutoScanOff = skillPending > 0 && !snapshot.skill_scan.auto_scan;
+  const skillManualScanPending = skillPending > 0 && !snapshot.skill_scan.auto_scan;
   const markKind = posture.kind === "risk"
     ? "unavailable"
     : posture.kind === "attention"
@@ -319,14 +319,15 @@ export function HomePage({
                 {skillRisks || skillIncomplete
                   ? "有些扩展可以读取文件、执行命令或连接外部服务。请先查看发现的依据，再决定是否继续使用。"
                   : skillPending
-                    ? skillAutoScanOff
-                      ? "这些插件已经找到，但自动检查尚未开启，所以暂时不能判断是否安全。"
+                    ? skillManualScanPending
+                      ? "这些插件已经找到，但还没有手动触发扫描，所以暂时不能判断是否安全。"
                       : "正在后台检查这些扩展；检查完成前不会把“待检查”当作安全。"
                     : "当前检查范围内暂未发现需要确认的插件，这不代表所有外部内容绝对安全。"}
               </p>
             </div>
             <div className="home-skill-actions">
               <button type="button" className="button button-secondary" onClick={onOpenApps}>查看应用中的插件</button>
+              {skillManualScanPending ? <button type="button" className="button button-primary" onClick={onOpenDiagnostics}>查看扫描设置</button> : null}
               {skillRisks || skillIncomplete ? <button type="button" className="button button-primary" onClick={onOpenSecurity}>查看风险详情</button> : null}
             </div>
           </header>

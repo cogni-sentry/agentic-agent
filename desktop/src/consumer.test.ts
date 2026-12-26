@@ -115,6 +115,23 @@ describe("consumer protection model", () => {
     expect(consumerProtectionState(value)).toMatchObject({ kind: "paused", label: "保护已暂停" });
   });
 
+  it("prompts clearly and does not claim protection when Guard cannot trust its MITM root", () => {
+    const value = snapshot({
+      local_mitm: {
+        supported: true,
+        ready: false,
+        certificate_trusted: false,
+        state: "untrusted",
+        message: "终端 MITM 根证书未受系统信任",
+      },
+    });
+    expect(consumerProtectionState(value)).toMatchObject({
+      kind: "incomplete",
+      label: "MITM 证书异常",
+      title: "终端证书未能通过系统信任检查",
+    });
+  });
+
   it("keeps local protection running when the management platform is unavailable", () => {
     const value = snapshot({ heartbeat: { healthy: false } });
     expect(consumerProtectionState(value)).toMatchObject({

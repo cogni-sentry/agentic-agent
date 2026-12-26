@@ -171,19 +171,25 @@ export function securityIssues(
       actionTarget: "apps",
     });
   } else if (snapshot.skill_scan.pending > 0) {
-    const autoScanOff = !snapshot.skill_scan.auto_scan;
+    const manualScan = !snapshot.skill_scan.auto_scan;
     issues.push({
       id: "skill-scan-pending",
       tone: "notice",
       category: "检查进度",
-      title: `还有 ${snapshot.skill_scan.pending} 个 AI 插件等待首次检查`,
-      summary: autoScanOff
-        ? "Guard 已经找到这些插件，但管理平台的自动扫描当前关闭。清单发现不等于风险检查，不能把“尚未检查”当作“已经确认安全”。"
+      title: manualScan
+        ? `还有 ${snapshot.skill_scan.pending} 个 AI 插件等待手动扫描`
+        : `还有 ${snapshot.skill_scan.pending} 个 AI 插件等待首次检查`,
+      summary: manualScan
+        ? "Guard 已经找到这些插件，但 Skill 扫描默认不会自动运行。手动触发前，不能把“尚未检查”当作“已经确认安全”。"
         : "Guard 已经找到这些插件，但检查尚未完成。目前没有扫描错误，也不能把“尚未检查”当作“已经确认安全”。",
-      impact: autoScanOff
-        ? "在开启自动扫描或完成受控检查前，Guard 暂时不能告诉你这些插件声明了哪些工具能力，以及是否存在需要确认的配置。"
+      impact: manualScan
+        ? "请点击“立即扫描”开始检查；如果终端已接入管理平台，则由管理员在平台触发扫描。检查完成前，Guard 暂时不能判断这些插件的能力与配置是否安全。"
         : "在检查完成前，Guard 暂时不能告诉你这些插件声明了哪些工具能力，以及是否存在需要确认的配置。",
-      evidence: [`已识别插件：${snapshot.skill_scan.total} 个`, `已完成：${snapshot.skill_scan.scanned} 个`, `等待检查：${snapshot.skill_scan.pending} 个`],
+      evidence: [
+        `已识别插件：${snapshot.skill_scan.total} 个`,
+        `已完成：${snapshot.skill_scan.scanned} 个`,
+        `${manualScan ? "待手动扫描" : "等待检查"}：${snapshot.skill_scan.pending} 个`,
+      ],
       actionLabel: "查看已发现的插件",
       actionTarget: "apps",
     });

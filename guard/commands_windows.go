@@ -156,7 +156,11 @@ func runInstall(arguments []string) (returnErr error) {
 	clientCert := flags.String("client-cert", `./gateway-pki/guard-client.crt`, "guard mTLS certificate")
 	clientKey := flags.String("client-key", `./gateway-pki/guard-client.key`, "guard mTLS private key")
 	localMITMDirectory := flags.String("local-mitm-dir", "", "per-terminal local MITM CA directory")
-	appID := flags.String("app-id", "", "target application identity used for audit attribution")
+	appID := flags.String(
+		"app-id",
+		"",
+		"AgenticGuard management identity for audit attribution; never used as a process identity fallback",
+	)
 	teamID := flags.String("team-id", "", "target team identifier")
 	processPath := flags.String("process-path", "", "target executable path")
 	var processPrefixes []string

@@ -23,8 +23,31 @@ import (
 	"agentic-agent/internal/plugins"
 	"agentic-agent/internal/reproxy"
 	"agentic-agent/internal/runtimecapture"
+	"agentic-agent/internal/skillscan"
 	"agentic-agent/internal/telemetry"
 )
+
+type fakeSkillScanEngineController struct {
+	view     telemetry.SkillScanEngine
+	endpoint string
+	err      error
+	scanErr  error
+	scans    int
+}
+
+func (controller *fakeSkillScanEngineController) ScanNow() (telemetry.SkillScanEngine, error) {
+	controller.scans++
+	return controller.view, controller.scanErr
+}
+
+func (controller *fakeSkillScanEngineController) EngineView() telemetry.SkillScanEngine {
+	return controller.view
+}
+
+func (controller *fakeSkillScanEngineController) ConfigureEngine(endpoint string) (telemetry.SkillScanEngine, error) {
+	controller.endpoint = endpoint
+	return controller.view, controller.err
+}
 
 func TestSnapshotEndpoint(t *testing.T) {
 	store := telemetry.NewStore(123, time.Now(), "gateway:8443", "gateway", "127.0.0.1:18080", "/tmp/guard.sock", nil)
@@ -74,6 +97,61 @@ func TestSnapshotEndpoint(t *testing.T) {
 	}
 	if !snapshot.Guard.Ready || snapshot.Guard.PID != 123 {
 		t.Fatalf("snapshot = %#v", snapshot.Guard)
+	}
+}
+
+func TestSkillScanEngineConfigurationRequiresControlTokenAndHonorsPlatformLock(t *testing.T) {
+	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
+	controller := &fakeSkillScanEngineController{
+		view: telemetry.SkillScanEngine{Configured: true, Endpoint: "scanner.example:8080"},
+	}
+	server := NewServer(store, 1, nil).SetSkillScanEngine(controller)
+	handler := server.Handler()
+
+	read := httptest.NewRecorder()
+	handler.ServeHTTP(read, httptest.NewRequest(http.MethodGet, "/api/skill-scan-engine", nil))
+	if read.Code != http.StatusOK || !strings.Contains(read.Body.String(), "scanner.example:8080") {
+		t.Fatalf("GET skill scan engine = %d %s", read.Code, read.Body.String())
+	}
+
+	unauthorized := httptest.NewRecorder()
+	handler.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodPut, "/api/skill-scan-engine", strings.NewReader(`{"endpoint":"scanner.example:443"}`)))
+	if unauthorized.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized PUT status = %d", unauthorized.Code)
+	}
+
+	allowed := httptest.NewRequest(http.MethodPut, "/api/skill-scan-engine", strings.NewReader(`{"endpoint":"scanner.example:8080"}`))
+	allowed.Header.Set("X-AgenticGuard-UI-Token", server.token)
+	update := httptest.NewRecorder()
+	handler.ServeHTTP(update, allowed)
+	if update.Code != http.StatusOK || controller.endpoint != "scanner.example:8080" {
+		t.Fatalf("authorized PUT = %d, endpoint=%q body=%s", update.Code, controller.endpoint, update.Body.String())
+	}
+
+	controller.err = skillscan.ErrThirdPartyEngineManaged
+	locked := httptest.NewRequest(http.MethodPut, "/api/skill-scan-engine", strings.NewReader(`{"endpoint":"scanner.example:8080"}`))
+	locked.Header.Set("X-AgenticGuard-UI-Token", server.token)
+	denied := httptest.NewRecorder()
+	handler.ServeHTTP(denied, locked)
+	if denied.Code != http.StatusConflict {
+		t.Fatalf("managed-platform PUT status = %d body=%s", denied.Code, denied.Body.String())
+	}
+
+	scan := httptest.NewRequest(http.MethodPost, "/api/skill-scan-engine/scan", nil)
+	scan.Header.Set("X-AgenticGuard-UI-Token", server.token)
+	controller.err = nil
+	scanned := httptest.NewRecorder()
+	handler.ServeHTTP(scanned, scan)
+	if scanned.Code != http.StatusOK || controller.scans != 1 {
+		t.Fatalf("manual scan = %d, calls=%d body=%s", scanned.Code, controller.scans, scanned.Body.String())
+	}
+	controller.scanErr = skillscan.ErrThirdPartyEngineNotConfigured
+	unconfigured := httptest.NewRequest(http.MethodPost, "/api/skill-scan-engine/scan", nil)
+	unconfigured.Header.Set("X-AgenticGuard-UI-Token", server.token)
+	blocked := httptest.NewRecorder()
+	handler.ServeHTTP(blocked, unconfigured)
+	if blocked.Code != http.StatusConflict {
+		t.Fatalf("unconfigured manual scan = %d body=%s", blocked.Code, blocked.Body.String())
 	}
 }
 

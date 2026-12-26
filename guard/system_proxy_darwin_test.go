@@ -7,7 +7,9 @@ import (
 	"net"
 	"reflect"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestParseDarwinSystemProxyEndpointsFindsLoopbackHTTPProxy(t *testing.T) {
@@ -78,6 +80,49 @@ func TestDarwinProxyRoutePreservesOriginalPath(t *testing.T) {
 }`, "127.0.0.1:7890")
 	if disabled.proxyEnabled {
 		t.Fatal("disabled system proxy must restore the proxy-free route")
+	}
+}
+
+func TestDarwinLocalProxyRouteDisablesStaleUnreachableProxy(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var reachable atomic.Bool
+	reachable.Store(true)
+	useProxy, fallbackAllowed := monitorDarwinLocalProxyRoute(
+		ctx,
+		"127.0.0.1:7890",
+		10*time.Millisecond,
+		func(context.Context) (darwinLocalProxyRouteState, bool) {
+			return darwinLocalProxyRouteState{proxyEnabled: true}, true
+		},
+		func(context.Context, string) bool {
+			return reachable.Load()
+		},
+	)
+	if !useProxy("vpn.example.test", "203.0.113.10:443") ||
+		!fallbackAllowed() {
+		t.Fatal("reachable configured proxy was not selected")
+	}
+
+	reachable.Store(false)
+	deadline := time.Now().Add(time.Second)
+	for useProxy("vpn.example.test", "203.0.113.10:443") ||
+		fallbackAllowed() {
+		if time.Now().After(deadline) {
+			t.Fatal("stale configured proxy remained active after its listener disappeared")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	reachable.Store(true)
+	deadline = time.Now().Add(time.Second)
+	for !useProxy("vpn.example.test", "203.0.113.10:443") ||
+		!fallbackAllowed() {
+		if time.Now().After(deadline) {
+			t.Fatal("restored proxy listener was not selected again")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

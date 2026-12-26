@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -491,6 +492,10 @@ func TestLocalMITMAuditReportsIncrementalSuffixForRequestAndResponse(t *testing.
 	var mu sync.Mutex
 	var reports []protocol.AIAuditReport
 	gateway := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == protocol.PathAIMatchRules {
+			http.NotFound(writer, request)
+			return
+		}
 		var report protocol.AIAuditReport
 		if err := json.NewDecoder(request.Body).Decode(&report); err != nil {
 			t.Errorf("decode report: %v", err)
@@ -508,6 +513,16 @@ func TestLocalMITMAuditReportsIncrementalSuffixForRequestAndResponse(t *testing.
 	proxy.config.Telemetry = telemetry.NewStore(
 		16, time.Now().UTC(), "", "", "", "", nil,
 	)
+	database, err := telemetry.OpenSQLite(
+		filepath.Join(t.TempDir(), "incremental.db"),
+		telemetry.SQLiteOptions{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy.config.Telemetry.AttachSQLite(database); err != nil {
+		t.Fatal(err)
+	}
 	proxy.aiAuditWait.Store(true)
 	proxy.SetReady(true)
 	payloads := []string{
@@ -571,6 +586,42 @@ func TestLocalMITMAuditReportsIncrementalSuffixForRequestAndResponse(t *testing.
 			"local structures must contain baseline then delta messages only: %v",
 			messageCounts,
 		)
+	}
+	stateKey := strings.Join([]string{
+		"session-incremental-e2e",
+		strings.Split(strings.TrimPrefix(origin.URL, "https://"), ":")[0],
+		"/v1/chat/completions",
+		"messages",
+	}, "\x00")
+	requestMessages, err := proxy.config.Telemetry.LoadAIConversationMessages(
+		stateKey, telemetry.AIConversationDirectionRequest,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(requestMessages) != 3 {
+		t.Fatalf("persisted request messages = %#v", requestMessages)
+	}
+	for _, message := range requestMessages {
+		if !message.AnalysisComplete || !message.ReportAcknowledged ||
+			len(message.Content) == 0 {
+			t.Fatalf("incomplete persisted request message = %#v", message)
+		}
+	}
+	responseMessages, err := proxy.config.Telemetry.LoadAIConversationMessages(
+		stateKey, telemetry.AIConversationDirectionResponse,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(responseMessages) != 2 {
+		t.Fatalf("persisted response messages = %#v", responseMessages)
+	}
+	for _, message := range responseMessages {
+		if !message.AnalysisComplete || !message.ReportAcknowledged ||
+			!bytes.Contains(message.Content, []byte("origin answer")) {
+			t.Fatalf("incomplete persisted response message = %#v", message)
+		}
 	}
 }
 

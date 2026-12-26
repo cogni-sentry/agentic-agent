@@ -37,6 +37,14 @@ func TestCPUBudgetWaitsForCumulativeAverage(t *testing.T) {
 	}
 }
 
+func TestCPUBudgetDisabledWhenPercentIsZero(t *testing.T) {
+	budget := NewCPUBudget(0)
+	if budget.targetPercent != 0 {
+		t.Fatalf("zero CPU budget target = %.2f, want disabled", budget.targetPercent)
+	}
+	budget.Pace(context.Background())
+}
+
 func TestCPUBudgetDoesNotResetAfterCooldown(t *testing.T) {
 	now := time.Now()
 	cpu := 5.0

@@ -191,7 +191,9 @@ export function SecurityPage({
         : "已经检查的 AI 内容暂未发现风险"
       : tab === "skill"
         ? pendingSkillCount
-          ? `还有 ${pendingSkillCount} 个 AI 扩展等待检查`
+          ? snapshot.skill_scan.auto_scan
+            ? `还有 ${pendingSkillCount} 个 AI 扩展等待检查`
+            : `还有 ${pendingSkillCount} 个 AI 扩展等待手动扫描`
           : center.stats.skillTotal
             ? "已经检查的 AI 扩展暂未发现需要确认的风险"
           : "尚未发现可检查的 AI 扩展"
@@ -208,7 +210,9 @@ export function SecurityPage({
     : tab === "skill" && pendingSkillCount > 0
     ? snapshot.skill_scan.auto_scan
       ? "已经找到了 AI 扩展，但还没有完成安全检查。名称、位置和所属应用可在“我的 AI 应用”中查看；检查完成前不能视为安全。"
-      : "自动检查当前关闭，因此只找到了 AI 扩展，还没有安全结论。名称、位置和所属应用可在“我的 AI 应用”中查看；完成检查前不能视为安全。"
+      : snapshot.gateway.configured === false
+        ? "Skill 扫描默认不会自动运行，因此目前只找到了 AI 扩展。请在“检查与修复”配置扫描引擎并点击“立即扫描”；检查完成前不能视为安全。"
+        : "Skill 扫描默认不会自动运行，因此目前只找到了 AI 扩展。请在管理平台触发扫描；检查完成前不能视为安全。"
     : "这里只展示有依据的结果。没有结果不等于所有内容都绝对安全，检查范围与未完成项会在上方单独列出。";
 
   const clearFilters = () => {

@@ -138,7 +138,12 @@ func runInstall(arguments []string) error {
 	flags.StringVar(&options.GatewayCA, "gateway-ca", options.GatewayCA, "gateway transport CA certificate")
 	flags.StringVar(&options.ClientCert, "client-cert", options.ClientCert, "guard mTLS certificate")
 	flags.StringVar(&options.ClientKey, "client-key", options.ClientKey, "guard mTLS private key")
-	flags.StringVar(&options.AppID, "app-id", options.AppID, "default application identity")
+	flags.StringVar(
+		&options.AppID,
+		"app-id",
+		options.AppID,
+		"AgenticGuard management identity for audit attribution; never used as a process identity fallback",
+	)
 	flags.StringVar(&options.TeamID, "team-id", options.TeamID, "default application team identity")
 	flags.StringVar(&options.TerminalID, "terminal-id", options.TerminalID, "stable terminal identity")
 	flags.Var(&options.AssetHomes, "asset-home", "user home directory to inventory; repeatable")

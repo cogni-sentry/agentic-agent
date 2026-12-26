@@ -52,6 +52,17 @@ make desktop-e2e
 cd desktop && npm run tauri:build
 ```
 
+Desktop 回归必须覆盖真实 Tauri WebView 与真实本机 Guard 的连接，而不能只依赖
+mock 页面：
+
+- 未授予完全磁盘访问时，后台会话 watcher 不进入受保护的豆包容器目录；
+- watcher 在工作线程执行，同一时刻最多一个检查，不得阻塞窗口主线程；
+- `0001-01-01T00:00:00Z` 等未设置时间显示为“—”或“从未”，不能显示极大天数；
+- `network_intercept.configured=false` 显示“未启用/显式代理”，不能误报为已完整
+  保护或“Guard 未集成”；
+- 中英文模式在空数据和真实资产数据下逐页检查，除语言切换按钮外不得残留中文；
+- 暂停与恢复保护必须从 Desktop 成功写入并回读真实 Guard 状态。
+
 ## 安装包
 
 在目标平台构建安装包。Linux 安装 E2E：

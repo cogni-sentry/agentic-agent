@@ -29,6 +29,11 @@ type InventorySubmission struct {
 	DurationMS         int64                       `json:"duration_ms"`
 	CPUPercent         float64                     `json:"cpu_percent"`
 	CPUMeasured        bool                        `json:"cpu_measured,omitempty"`
+	// CPUBudgetPercent carries the one-shot scanner's actual pacing choice.
+	// nil preserves the manager's continuous-scan default for older Desktop
+	// helpers; an explicit 0 means the user-session scan was intentionally
+	// unlimited.
+	CPUBudgetPercent *float64 `json:"cpu_budget_percent,omitempty"`
 }
 
 // Ingest replaces the filesystem inventory with a user-session scan while
@@ -73,6 +78,15 @@ func (manager *Manager) Ingest(ctx context.Context, submission InventorySubmissi
 	manager.store.SetAssetReport(report.Coverage, report.ReviewQueue)
 	manager.mu.Lock()
 	cpuBudget := manager.cpuBudgetPercent
+	if submission.CPUBudgetPercent != nil {
+		cpuBudget = *submission.CPUBudgetPercent
+		if cpuBudget < 0 {
+			cpuBudget = 0
+		}
+		if cpuBudget > MaximumCPUBudgetPercent {
+			cpuBudget = MaximumCPUBudgetPercent
+		}
+	}
 	nextDelay := manager.fullInterval
 	if processOnly {
 		nextDelay = 0

@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"agentic-agent/internal/plugins"
 	"agentic-agent/internal/reproxy"
 	"agentic-agent/internal/runtimecapture"
+	"agentic-agent/internal/skillscan"
 	"agentic-agent/internal/telemetry"
 )
 
@@ -41,10 +43,17 @@ type Server struct {
 	runtimeSetEnabled func(bool) error
 	pluginSnapshots   func() []plugins.Snapshot
 	pluginSetEnabled  func(string, bool) error
+	skillScanEngine   skillScanEngineController
 	snapshotMu        sync.Mutex
 	snapshotBody      []byte
 	snapshotAt        time.Time
 	snapshotTTL       time.Duration
+}
+
+type skillScanEngineController interface {
+	EngineView() telemetry.SkillScanEngine
+	ConfigureEngine(string) (telemetry.SkillScanEngine, error)
+	ScanNow() (telemetry.SkillScanEngine, error)
 }
 
 // SetAssetIngest receives full filesystem inventory from the app-scoped user
@@ -75,6 +84,11 @@ func (server *Server) SetPlugins(
 ) *Server {
 	server.pluginSnapshots = snapshots
 	server.pluginSetEnabled = setEnabled
+	return server
+}
+
+func (server *Server) SetSkillScanEngine(controller skillScanEngineController) *Server {
+	server.skillScanEngine = controller
 	return server
 }
 
@@ -162,6 +176,8 @@ func (server *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/reproxy", server.handleReproxy)
 	mux.HandleFunc("/api/processes/", server.handleProcessControl)
 	mux.HandleFunc("/api/gateway/check", server.handleGatewayCheck)
+	mux.HandleFunc("/api/skill-scan-engine", server.handleSkillScanEngine)
+	mux.HandleFunc("/api/skill-scan-engine/scan", server.handleSkillScanNow)
 	mux.HandleFunc("/api/runtime-capture", server.handleADR)
 	mux.HandleFunc("/api/adr", server.handleADR)
 	mux.HandleFunc("/api/plugins", server.handlePlugins)
@@ -619,6 +635,71 @@ func (server *Server) handleGatewayCheck(writer http.ResponseWriter, request *ht
 		return
 	}
 	writeControlJSON(writer, map[string]any{"ok": true})
+}
+
+func (server *Server) handleSkillScanEngine(writer http.ResponseWriter, request *http.Request) {
+	if server.skillScanEngine == nil {
+		http.Error(writer, "第三方 Skill 扫描引擎配置不可用", http.StatusNotImplemented)
+		return
+	}
+	switch request.Method {
+	case http.MethodGet:
+		writeControlJSON(writer, server.skillScanEngine.EngineView())
+	case http.MethodPut:
+		if !server.authorized(request) {
+			http.Error(writer, "invalid control token", http.StatusForbidden)
+			return
+		}
+		var body struct {
+			Endpoint string `json:"endpoint"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 4<<10))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&body); err != nil {
+			http.Error(writer, "请求格式无效，只支持 endpoint 字段", http.StatusBadRequest)
+			return
+		}
+		view, err := server.skillScanEngine.ConfigureEngine(body.Endpoint)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, skillscan.ErrThirdPartyEngineManaged) {
+				status = http.StatusConflict
+			}
+			http.Error(writer, err.Error(), status)
+			return
+		}
+		writeControlJSON(writer, view)
+	default:
+		writer.Header().Set("Allow", "GET, PUT")
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (server *Server) handleSkillScanNow(writer http.ResponseWriter, request *http.Request) {
+	if server.skillScanEngine == nil {
+		http.Error(writer, "第三方 Skill 扫描引擎配置不可用", http.StatusNotImplemented)
+		return
+	}
+	if request.Method != http.MethodPost {
+		writer.Header().Set("Allow", http.MethodPost)
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !server.authorized(request) {
+		http.Error(writer, "invalid control token", http.StatusForbidden)
+		return
+	}
+	view, err := server.skillScanEngine.ScanNow()
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, skillscan.ErrThirdPartyEngineManaged) ||
+			errors.Is(err, skillscan.ErrThirdPartyEngineNotConfigured) {
+			status = http.StatusConflict
+		}
+		http.Error(writer, err.Error(), status)
+		return
+	}
+	writeControlJSON(writer, view)
 }
 
 func (server *Server) handleProcessControl(writer http.ResponseWriter, request *http.Request) {

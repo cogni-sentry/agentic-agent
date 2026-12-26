@@ -42,6 +42,7 @@ type platformNetworkInterceptConfig struct {
 	OriginRelayRequired         bool
 	OriginRelayReady            func() bool
 	ActivationReady             func() bool
+	ActivationIssue             func() (string, string)
 	OriginRelayEgressProxy      string
 	NetworkFailureSignals       chan string
 	PFAnchor                    string

@@ -44,12 +44,14 @@ type AIAuditReport struct {
 	RequestTruncated    bool                `json:"request_truncated,omitempty"`
 	RequestIncremental  bool                `json:"request_incremental,omitempty"`
 	RequestMessageCount int                 `json:"request_message_count,omitempty"`
+	RequestMessageIDs   []string            `json:"request_message_ids,omitempty"`
 	RequestCaptureID    string              `json:"request_capture_id,omitempty"`
 	ResponseStatusCode  int                 `json:"response_status_code,omitempty"`
 	ResponseHeaders     map[string][]string `json:"response_headers,omitempty"`
 	ResponseBody        []byte              `json:"response_body,omitempty"`
 	ResponseBodyBytes   int64               `json:"response_body_bytes"`
 	ResponseTruncated   bool                `json:"response_truncated,omitempty"`
+	ResponseMessageIDs  []string            `json:"response_message_ids,omitempty"`
 	ResponseCaptureID   string              `json:"response_capture_id,omitempty"`
 	AIRegexResults      []aimatch.Result    `json:"ai_regex_results,omitempty"`
 
@@ -62,6 +64,8 @@ type AIAuditReport struct {
 	RequestCaptureSHA256  string              `json:"-"`
 	ResponseCaptureSHA256 string              `json:"-"`
 	LocalMetadata         map[string][]string `json:"-"`
+	LocalStateKey         string              `json:"-"`
+	LocalMessageIDs       []string            `json:"-"`
 	OutboxRecovery        bool                `json:"-"`
 }
 

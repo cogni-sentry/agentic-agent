@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -39,21 +40,27 @@ type aiAuditDeltaState struct {
 // be fingerprinted without decoding its message bodies.
 type aiRequestIncrementInspection struct {
 	envelope     map[string]json.RawMessage
+	body         []byte
 	bodyBytes    int
 	sessionID    string
 	messageKey   string
 	stateKey     string
 	messages     []json.RawMessage
 	fingerprints [][sha256.Size]byte
+	messageIDs   []string
 	messageCount int
 }
 
 type aiRequestIncrementPlan struct {
 	body           []byte
+	analysisBody   []byte
 	incremental    bool
+	hasReport      bool
 	messageCount   int
 	stateKey       string
 	classification aitraffic.Result
+	analysisIDs    []string
+	reportIDs      []string
 }
 
 func inspectAIRequestIncrement(
@@ -130,8 +137,13 @@ func inspectDecodedAIRequestIncrementWithIdentity(
 		return nil, false
 	}
 	fingerprints := make([][sha256.Size]byte, len(messages))
+	messageIDs := make([]string, len(messages))
+	occurrences := make(map[[sha256.Size]byte]int, len(messages))
 	for index := range messages {
 		fingerprints[index] = sha256.Sum256(bytes.TrimSpace(messages[index]))
+		occurrences[fingerprints[index]]++
+		messageIDs[index] = hex.EncodeToString(fingerprints[index][:]) +
+			fmt.Sprintf(":%d", occurrences[fingerprints[index]])
 	}
 	stateKey := strings.Join([]string{
 		sessionID,
@@ -140,9 +152,10 @@ func inspectDecodedAIRequestIncrementWithIdentity(
 		messageKey,
 	}, "\x00")
 	return &aiRequestIncrementInspection{
-		envelope: envelope, bodyBytes: len(body),
+		envelope: envelope, body: append([]byte(nil), body...), bodyBytes: len(body),
 		sessionID: sessionID, messageKey: messageKey,
 		stateKey: stateKey, messages: messages, fingerprints: fingerprints,
+		messageIDs:   messageIDs,
 		messageCount: len(messages),
 	}, true
 }
@@ -178,15 +191,34 @@ func (p *Proxy) tryAcquireAIIncrementalRequest(
 		previous.aiClassification.Class != aitraffic.ClassAI {
 		return aiRequestIncrementPlan{}, false
 	}
-	delta, ok := aiIncrementalDeltaMessages(inspection, previous)
-	if !ok {
-		return aiRequestIncrementPlan{}, false
-	}
-	deltaBody, err := buildIncrementalAIAuditBody(
-		inspection.envelope, inspection.messageKey, delta,
+	plan, ok := p.planAIRequestMessageLedger(
+		inspection,
+		previous.aiClassification,
 	)
-	if err != nil || len(deltaBody) >= inspection.bodyBytes {
-		return aiRequestIncrementPlan{}, false
+	if !ok {
+		// Test and embedded proxies without an attached durable store retain
+		// the in-memory prefix algorithm.
+		delta, deltaOK := aiIncrementalDeltaMessages(inspection, previous)
+		if !deltaOK {
+			return aiRequestIncrementPlan{}, false
+		}
+		deltaBody, err := buildIncrementalAIAuditBody(
+			inspection.envelope, inspection.messageKey, delta,
+		)
+		if err != nil || len(deltaBody) >= inspection.bodyBytes {
+			return aiRequestIncrementPlan{}, false
+		}
+		plan = aiRequestIncrementPlan{
+			body:           deltaBody,
+			analysisBody:   deltaBody,
+			incremental:    true,
+			hasReport:      true,
+			messageCount:   inspection.messageCount,
+			stateKey:       inspection.stateKey,
+			classification: previous.aiClassification,
+			analysisIDs:    append([]string(nil), inspection.messageIDs...),
+			reportIDs:      append([]string(nil), inspection.messageIDs...),
+		}
 	}
 	if p.aiAuditDeltaStates == nil {
 		p.aiAuditDeltaStates = make(map[string]aiAuditDeltaState)
@@ -203,12 +235,7 @@ func (p *Proxy) tryAcquireAIIncrementalRequest(
 		aiClassification: previous.aiClassification,
 	}
 	p.pruneAIAuditDeltaStatesLocked(now)
-	return aiRequestIncrementPlan{
-		body: deltaBody, incremental: true,
-		messageCount:   inspection.messageCount,
-		stateKey:       inspection.stateKey,
-		classification: previous.aiClassification,
-	}, true
+	return plan, true
 }
 
 // reserveFullAIAuditBaseline records the full observed request before a

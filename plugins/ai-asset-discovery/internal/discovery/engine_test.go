@@ -51,6 +51,19 @@ func TestCPUPacerUsesBoundedConfiguredBudget(t *testing.T) {
 	}
 }
 
+func TestCPUPacingCanBeDisabledWithoutDisablingLowImpactMode(t *testing.T) {
+	engine := NewEngine()
+	engine.SetLowImpact(true)
+	engine.SetCPUPacingDisabled(true)
+	if engine.cpuPacer() != nil {
+		t.Fatal("disabled CPU pacing returned a pacer")
+	}
+	engine.SetCPUPacingDisabled(false)
+	if engine.cpuPacer() == nil {
+		t.Fatal("low-impact engine lost its default CPU pacing")
+	}
+}
+
 func TestCPUPacerResetsBudgetAfterCooldown(t *testing.T) {
 	now := time.Now()
 	cpu := 10.2

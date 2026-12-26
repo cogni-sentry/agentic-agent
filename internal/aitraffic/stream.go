@@ -14,9 +14,12 @@ const (
 	// limit is exhausted without positive cloud-model evidence, the remainder
 	// of that session is passed through without touching its payload.
 	MaxSessionRequests = 6
-	MaxSessionBytes    = 8 << 20
+	// Recognition retains at most 1 MiB of context. Once positive AI evidence
+	// is found, complete-message analysis and incremental processing happen
+	// outside this bounded recognition window.
+	MaxSessionBytes = 1 << 20
 
-	maxWebSocketFrameBytes = 8 << 20
+	maxWebSocketFrameBytes = 1 << 20
 )
 
 var ErrUnsupportedWebSocketCompression = errors.New("compressed WebSocket messages are not inspectable")

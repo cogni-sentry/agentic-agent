@@ -32,18 +32,12 @@ func (p *Proxy) aiChatSessionIdentity(
 	processPath := ""
 	if p != nil {
 		terminalID = strings.TrimSpace(p.config.TerminalID)
-		appID = strings.TrimSpace(p.config.AppID)
-		processPath = strings.TrimSpace(p.config.ProcessPath)
 	}
 	if terminalID == "" && request != nil {
 		terminalID = strings.TrimSpace(request.Header.Get(protocol.HeaderTerminalID))
 	}
-	if value := strings.TrimSpace(process.AppID); value != "" {
-		appID = value
-	}
-	if value := strings.TrimSpace(process.Executable); value != "" {
-		processPath = value
-	}
+	appID = strings.TrimSpace(process.AppID)
+	processPath = strings.TrimSpace(process.Executable)
 	if appID == "" {
 		appID = strings.TrimSpace(process.Name)
 	}

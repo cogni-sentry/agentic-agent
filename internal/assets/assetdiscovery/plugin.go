@@ -46,6 +46,7 @@ type Plugin struct {
 	lowImpact          bool
 	dedicatedCPUBudget bool
 	cpuBudgetPercent   float64
+	disableCPUPacing   bool
 	cpuPacer           func(context.Context)
 	forcePrivileged    bool
 	deepSeekSessions   map[string][]telemetry.AssetLocalSession
@@ -74,6 +75,14 @@ func (plugin *Plugin) WithDedicatedCPUBudget(enabled bool) *Plugin {
 
 func (plugin *Plugin) WithCPUBudgetPercent(percent float64) *Plugin {
 	plugin.cpuBudgetPercent = percent
+	return plugin
+}
+
+// WithCPUPacingDisabled disables the discovery engine's cooperative CPU pacer
+// without disabling low-impact scanning. The outer pacer is configured
+// separately so a one-shot user scan can omit its optional CPU budget.
+func (plugin *Plugin) WithCPUPacingDisabled(disabled bool) *Plugin {
+	plugin.disableCPUPacing = disabled
 	return plugin
 }
 
@@ -305,6 +314,7 @@ func (plugin *Plugin) Scan(ctx context.Context, mode assets.ScanMode) ([]telemet
 			HomeOnly:           plugin.homeOnly,
 			DedicatedCPUBudget: plugin.dedicatedCPUBudget,
 			CPUBudgetPercent:   plugin.cpuBudgetPercent,
+			DisableCPUPacing:   plugin.disableCPUPacing,
 			ForcePrivileged:    plugin.forcePrivileged,
 		})
 		if err != nil {
@@ -325,6 +335,7 @@ func (plugin *Plugin) Scan(ctx context.Context, mode assets.ScanMode) ([]telemet
 			HomeOnly:           plugin.homeOnly,
 			DedicatedCPUBudget: plugin.dedicatedCPUBudget,
 			CPUBudgetPercent:   plugin.cpuBudgetPercent,
+			DisableCPUPacing:   plugin.disableCPUPacing,
 			ForcePrivileged:    plugin.forcePrivileged,
 		})
 		if err != nil {
@@ -346,6 +357,7 @@ func (plugin *Plugin) Scan(ctx context.Context, mode assets.ScanMode) ([]telemet
 				HomeOnly:           plugin.homeOnly,
 				DedicatedCPUBudget: plugin.dedicatedCPUBudget,
 				CPUBudgetPercent:   plugin.cpuBudgetPercent,
+				DisableCPUPacing:   plugin.disableCPUPacing,
 				ForcePrivileged:    plugin.forcePrivileged,
 			})
 			if err != nil {

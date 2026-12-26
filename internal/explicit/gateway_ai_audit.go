@@ -18,13 +18,15 @@ import (
 	"time"
 
 	"agentic-agent/internal/protocol"
+	"agentic-agent/internal/telemetry"
 )
 
 const (
-	localAIAuditDecisionTimeout = 3 * time.Second
-	localAIAuditDecisionMaxBody = 1 << 20
-	localAIAuditSSEEventMaxBody = 256 << 10
-	localAIAuditAsyncBodyBytes  = localMITMRequestCaptureBytes
+	localAIAuditDecisionTimeout    = 3 * time.Second
+	localAIAuditAsyncReportTimeout = 30 * time.Second
+	localAIAuditDecisionMaxBody    = 1 << 20
+	localAIAuditSSEEventMaxBody    = 1 << 20
+	localAIAuditAsyncBodyBytes     = localMITMRequestCaptureBytes
 	// Large request bodies are transported through the verified capture
 	// endpoint instead of being copied and Base64-expanded inside every
 	// request/response audit JSON document.
@@ -86,6 +88,7 @@ func (p *Proxy) queueLocalAIAudit(
 		started := time.Now()
 		outcome := p.submitLocalAIAudit(context.Background(), detached, report)
 		p.finishIncrementalAIAudit(stateKey, outcome.delivered())
+		p.acknowledgeAIAuditMessages(report, outcome.delivered())
 		if outcome.TransportErr != nil && !outcome.TimedOut {
 			log.Printf(
 				"async AI audit report phase=%s flow=%q failed after %s: %v; traffic already passed locally",
@@ -168,6 +171,7 @@ func (p *Proxy) queueLocalAIAudit(
 func cloneLocalAIAuditReport(report protocol.AIAuditReport) protocol.AIAuditReport {
 	report.RequestBody = append([]byte(nil), report.RequestBody...)
 	report.ResponseBody = append([]byte(nil), report.ResponseBody...)
+	report.LocalMessageIDs = append([]string(nil), report.LocalMessageIDs...)
 	if report.RequestHeaders != nil {
 		headers := make(map[string][]string, len(report.RequestHeaders))
 		for name, values := range report.RequestHeaders {
@@ -524,6 +528,28 @@ func (p *Proxy) submitLocalAIAudit(
 	return outcome
 }
 
+func (p *Proxy) acknowledgeAIAuditMessages(
+	report protocol.AIAuditReport,
+	delivered bool,
+) {
+	if p == nil || p.config.Telemetry == nil || !delivered ||
+		strings.TrimSpace(report.LocalStateKey) == "" ||
+		len(report.LocalMessageIDs) == 0 {
+		return
+	}
+	direction := telemetry.AIConversationDirectionRequest
+	if strings.EqualFold(strings.TrimSpace(report.Phase), protocol.AIAuditPhaseResponse) {
+		direction = telemetry.AIConversationDirectionResponse
+	}
+	if err := p.config.Telemetry.MarkAIConversationMessagesAcknowledged(
+		report.LocalStateKey,
+		direction,
+		report.LocalMessageIDs,
+	); err != nil {
+		log.Printf("acknowledge persisted AI messages report=%q: %v", report.ReportID, err)
+	}
+}
+
 func aiAuditMetadataMap(header http.Header) map[string][]string {
 	if len(header) == 0 {
 		return nil
@@ -607,7 +633,12 @@ func (p *Proxy) submitLocalAIAuditOnce(
 		}
 	}
 	if !p.localAIAuditWaitEnabled() {
-		decisionContext, cancel = context.WithTimeout(ctx, localAIAuditDecisionTimeout)
+		// Asynchronous reporting is already off the business traffic path.
+		// Platform auditing can legitimately queue behind model/sandbox work,
+		// so a three-second deadline only creates duplicate jobs and an
+		// unbounded recovery loop. Keep the three-second bound for traffic
+		// that actively waits for a policy decision.
+		decisionContext, cancel = context.WithTimeout(ctx, localAIAuditAsyncReportTimeout)
 	}
 	defer cancel()
 	auditURL, err := p.gatewayAIAuditURL()
@@ -764,9 +795,23 @@ func (p *Proxy) uploadLocalAICapture(
 	if err != nil {
 		return fmt.Errorf("stat AI capture: %w", err)
 	}
-	if info.Size() != total {
-		return errors.New("AI capture file length changed before upload")
+	// The immutable capture file is the transport source of truth. Some
+	// reports carry the decoded body length from a different representation
+	// (for example a compressed request reused by its response report), so a
+	// heuristic metadata total must not reject an otherwise intact capture.
+	// The SHA-256 receipt still verifies that the uploaded bytes are exactly
+	// the captured bytes.
+	actualTotal := info.Size()
+	if actualTotal <= 0 {
+		return errors.New("AI capture file is empty")
 	}
+	if total > 0 && total != actualTotal {
+		log.Printf(
+			"AI capture length metadata corrected capture_id=%q direction=%q declared=%d actual=%d",
+			captureID, direction, total, actualTotal,
+		)
+	}
+	total = actualTotal
 	uploadURL, err := p.gatewayProtocolURL(protocol.PathAICapture)
 	if err != nil {
 		return err

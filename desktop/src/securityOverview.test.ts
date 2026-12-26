@@ -124,7 +124,7 @@ describe("ordinary-user security overview", () => {
     expect(reviewSignalLabel("host application not observed")).toBe("当前没有观察到使用该工作目录的宿主应用正在运行");
   });
 
-  it("does not claim pending skills are being scanned when automatic scan is disabled", () => {
+  it("describes pending skills as manual work and does not claim they are scanning", () => {
     const value = snapshot({
       assets: [claude(true)],
       processes: [{ name: "Claude", policy_id: "app-claude", proxy_enabled: true, running: true, observed: true }],
@@ -134,8 +134,9 @@ describe("ordinary-user security overview", () => {
     });
     const issues = securityIssues(value);
     const issue = issues.find(item => item.id === "skill-scan-pending");
-    expect(issue?.summary).toContain("自动扫描当前关闭");
-    expect(issue?.impact).toContain("开启自动扫描");
+    expect(issue?.title).toContain("等待手动扫描");
+    expect(issue?.summary).toContain("不会自动运行");
+    expect(issue?.impact).toContain("点击“立即扫描”");
     expect(issues).toHaveLength(1);
     expect(securityNavigationCount(value)).toBe(0);
   });

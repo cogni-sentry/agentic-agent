@@ -30,6 +30,8 @@ var socks5MethodNoAuth = []byte{socks5Version, socks5NoAuth}
 type localProxyRequest struct {
 	bypassReader   *bufio.Reader
 	liveReader     *bufio.Reader
+	proxyEndpoint  string
+	requestBytes   []byte
 	target         string
 	host           string
 	connect        bool
@@ -66,7 +68,7 @@ func normalizeLocalProxyEndpoints(values []string) (map[string]struct{}, error) 
 }
 
 func (bridge *Bridge) isLocalProxy(target string) bool {
-	if bridge == nil || len(bridge.localProxies) == 0 {
+	if bridge == nil || bridge.localProxyMatcher == nil {
 		return false
 	}
 	host, port, err := net.SplitHostPort(strings.TrimSpace(target))
@@ -77,8 +79,10 @@ func (bridge *Bridge) isLocalProxy(target string) bool {
 	if host == "localhost" {
 		host = "127.0.0.1"
 	}
-	_, ok := bridge.localProxies[net.JoinHostPort(host, port)]
-	return ok
+	if host != "127.0.0.1" {
+		return false
+	}
+	return bridge.localProxyMatcher(net.JoinHostPort(host, port))
 }
 
 func peekLocalProxyRequest(
@@ -119,6 +123,7 @@ func peekLocalProxyRequest(
 		}
 	}
 	request.bypassReader = prependBuffered(header.Bytes(), reader)
+	request.requestBytes = append([]byte(nil), header.Bytes()...)
 	if header.Len() >= maxHTTPHeaderBytes {
 		return request, fmt.Errorf("local proxy HTTP headers exceed %d bytes", maxHTTPHeaderBytes)
 	}

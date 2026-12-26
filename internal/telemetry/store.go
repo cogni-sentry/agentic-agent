@@ -111,7 +111,19 @@ type Snapshot struct {
 	PlatformAudit PlatformAuditSnapshot    `json:"platform_audit"`
 	Domains       []DomainSummary          `json:"domains"`
 	Network       NetworkInterceptSnapshot `json:"network_intercept"`
+	LocalMITM     LocalMITMHealthSnapshot  `json:"local_mitm"`
 	Analytics     AnalyticsSnapshot        `json:"analytics"`
+}
+
+type LocalMITMHealthSnapshot struct {
+	Supported          bool      `json:"supported"`
+	Ready              bool      `json:"ready"`
+	CertificateTrusted bool      `json:"certificate_trusted"`
+	State              string    `json:"state,omitempty"`
+	Message            string    `json:"message,omitempty"`
+	FingerprintSHA256  string    `json:"fingerprint_sha256,omitempty"`
+	LastError          string    `json:"last_error,omitempty"`
+	CheckedAt          time.Time `json:"checked_at,omitempty"`
 }
 
 type NetworkInterceptSnapshot struct {
@@ -358,19 +370,69 @@ type SkillScanSnapshot struct {
 	Errors       int             `json:"errors"`
 	LastDuration int64           `json:"last_duration_ms"`
 	Items        []SkillScanItem `json:"items,omitempty"`
+	Engine       SkillScanEngine `json:"engine"`
+}
+
+type SkillScanEngine struct {
+	ManagementConfigured bool       `json:"management_configured"`
+	Configured           bool       `json:"configured"`
+	Endpoint             string     `json:"endpoint,omitempty"`
+	RateLimited          bool       `json:"rate_limited"`
+	ManualScanPending    bool       `json:"manual_scan_pending"`
+	RetryAt              *time.Time `json:"retry_at,omitempty"`
+	Message              string     `json:"message,omitempty"`
+	LastError            string     `json:"last_error,omitempty"`
+}
+
+type SkillScanAlert struct {
+	ID             string  `json:"id,omitempty"`
+	Severity       string  `json:"severity"`
+	Category       string  `json:"category,omitempty"`
+	Stage          string  `json:"stage,omitempty"`
+	File           string  `json:"file,omitempty"`
+	Line           int     `json:"line,omitempty"`
+	Column         int     `json:"column,omitempty"`
+	Description    string  `json:"description"`
+	Evidence       string  `json:"evidence,omitempty"`
+	Recommendation string  `json:"recommendation,omitempty"`
+	Confidence     float64 `json:"confidence,omitempty"`
+}
+
+type SkillScanStats struct {
+	DiscoveredUnits     int   `json:"discovered_units,omitempty"`
+	ScannedUnits        int   `json:"scanned_units,omitempty"`
+	RiskUnits           int   `json:"risk_units,omitempty"`
+	SkippedUnits        int   `json:"skipped_units,omitempty"`
+	Files               int   `json:"files,omitempty"`
+	Bytes               int64 `json:"bytes,omitempty"`
+	IOCs                int   `json:"iocs,omitempty"`
+	LLMRequests         int   `json:"llm_requests,omitempty"`
+	Segments            int   `json:"segments,omitempty"`
+	SecondaryReviews    int   `json:"secondary_reviews,omitempty"`
+	SecondaryAgentSteps int   `json:"secondary_agent_steps,omitempty"`
 }
 
 type SkillScanItem struct {
-	SkillID   string     `json:"skill_id"`
-	Path      string     `json:"path"`
-	Digest    string     `json:"digest,omitempty"`
-	Status    string     `json:"status"`
-	RiskLevel string     `json:"risk_level,omitempty"`
-	RiskScore int        `json:"risk_score"`
-	Summary   string     `json:"summary,omitempty"`
-	Error     string     `json:"error,omitempty"`
-	UpdatedAt time.Time  `json:"updated_at"`
-	ScannedAt *time.Time `json:"scanned_at,omitempty"`
+	SkillID         string           `json:"skill_id"`
+	Path            string           `json:"path"`
+	Digest          string           `json:"digest,omitempty"`
+	Status          string           `json:"status"`
+	RiskLevel       string           `json:"risk_level,omitempty"`
+	RiskScore       int              `json:"risk_score"`
+	Summary         string           `json:"summary,omitempty"`
+	UnitDescription string           `json:"unit_description,omitempty"`
+	Error           string           `json:"error,omitempty"`
+	Message         string           `json:"message,omitempty"`
+	Engine          string           `json:"engine,omitempty"`
+	ScanID          string           `json:"scan_id,omitempty"`
+	BranchID        string           `json:"branch_id,omitempty"`
+	Source          string           `json:"source,omitempty"`
+	CacheHit        bool             `json:"cache_hit,omitempty"`
+	Confidence      *float64         `json:"primary_confidence,omitempty"`
+	Alerts          []SkillScanAlert `json:"alerts,omitempty"`
+	Stats           *SkillScanStats  `json:"stats,omitempty"`
+	UpdatedAt       time.Time        `json:"updated_at"`
+	ScannedAt       *time.Time       `json:"scanned_at,omitempty"`
 }
 
 type GuardSnapshot struct {
@@ -518,6 +580,7 @@ type Store struct {
 	gatewayPolicy         *proxypolicy.Policy
 	learnedFlows          map[string]learnedFlowEntry
 	networkIntercept      NetworkInterceptSnapshot
+	localMITM             LocalMITMHealthSnapshot
 }
 
 const processObservationRefreshInterval = 30 * time.Second
@@ -2397,6 +2460,15 @@ func (store *Store) SetNetworkIntercept(snapshot NetworkInterceptSnapshot) {
 	store.mu.Unlock()
 }
 
+func (store *Store) SetLocalMITMHealth(snapshot LocalMITMHealthSnapshot) {
+	if store == nil {
+		return
+	}
+	store.mu.Lock()
+	store.localMITM = snapshot
+	store.mu.Unlock()
+}
+
 func (store *Store) GatewayPolicyRevision() string {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
@@ -3196,6 +3268,7 @@ func (store *Store) Snapshot(resources ResourceSnapshot) Snapshot {
 		Heartbeat: store.heartbeat,
 		Resources: resources,
 		Network:   store.networkIntercept,
+		LocalMITM: store.localMITM,
 		Sessions:  make([]Session, 0, len(store.sessions)),
 		Assets:    make([]AssetSummary, 0, len(store.assets)),
 		Domains:   make([]DomainSummary, 0),

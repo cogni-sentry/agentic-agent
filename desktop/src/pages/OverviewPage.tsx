@@ -52,12 +52,16 @@ export function OverviewPage({
   const cpuQuotaPercent = snapshot.resources.cpu_percent / TERMINAL_CPU_LIMIT_PERCENT * 100;
   const standalone = snapshot.gateway.configured === false;
   const platformIssue = !standalone && !snapshot.heartbeat.healthy;
+  const localMITMTrustIssue = Boolean(snapshot.local_mitm?.supported && !snapshot.local_mitm.ready);
   const systemProtectionReady = readiness.ready && snapshot.guard.proxy_enabled;
   const captureRolledBack = snapshot.network_intercept?.configured === false && snapshot.guard.proxy_enabled;
-  const summaryTone = captureRolledBack ? "warn" : platformIssue ? "warn" : (standalone || readiness.ready) && snapshot.guard.proxy_enabled ? "good" : "neutral";
+  const summaryTone = localMITMTrustIssue ? "warn" : captureRolledBack ? "warn" : platformIssue ? "warn" : (standalone || readiness.ready) && snapshot.guard.proxy_enabled ? "good" : "neutral";
   let summaryTitle = "等待本机保护就绪";
   let summaryDetail = "识别到的 AI 应用会自动进入保护；也可以由你主动停止或恢复。";
-  if (captureRolledBack) {
+  if (localMITMTrustIssue) {
+    summaryTitle = "MITM 证书信任异常";
+    summaryDetail = "为避免浏览器出现证书风险，透明流量接管已暂停并保持业务直连。请修复 AgenticGuard MITM Root CA 的系统信任。";
+  } else if (captureRolledBack) {
     summaryTitle = "系统级保护未就绪";
     summaryDetail = "流量接管已安全回退为直连，其他应用目前不会经过 Guard；本机代理仍可用，但请勿把当前状态当作完整保护。";
   } else if (standalone) {
@@ -100,9 +104,9 @@ export function OverviewPage({
         <button
           type="button"
           className="button button-primary"
-          onClick={captureRolledBack || platformIssue ? onOpenDiagnostics : onOpenPolicy}
+          onClick={localMITMTrustIssue || captureRolledBack || platformIssue ? onOpenDiagnostics : onOpenPolicy}
         >
-          {captureRolledBack ? "查看原因" : platformIssue ? "检查连接" : readiness.ready ? "管理保护" : "开始保护"}
+          {localMITMTrustIssue || captureRolledBack ? "查看原因" : platformIssue ? "检查连接" : readiness.ready ? "管理保护" : "开始保护"}
         </button>
       </div>
 

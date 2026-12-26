@@ -254,6 +254,7 @@ type Proxy struct {
 	originRelayReady         atomic.Bool
 	aiAuditWait              atomic.Bool
 	aiAuditOutboxRunning     atomic.Bool
+	aiAuditOutboxTriggered   atomic.Int64
 	aiRulesRefreshRunning    atomic.Bool
 	aiRulesRefreshAt         atomic.Int64
 	aiRulesBundleDigest      atomic.Value
@@ -445,7 +446,10 @@ func NewProxy(config Config) (*Proxy, error) {
 		originRelayAllPorts: config.OriginRelayAllPorts,
 		originRelayNetworks: originRelayNetworks,
 		originRelayLookupIP: originRelayLookupIP,
-		aiAuditSlots:        make(chan struct{}, 64),
+		// Bound asynchronous report concurrency. Sixty-four simultaneous
+		// decisions saturated the management auditor's durable job queue and
+		// converted normal queueing latency into client timeouts and retries.
+		aiAuditSlots:        make(chan struct{}, 8),
 		passThroughTCPPorts: tcpPortSet(config.PassThroughTCPPorts),
 		processProofSigner:  processProofSigner,
 	}
@@ -633,8 +637,26 @@ func (p *Proxy) onHeartbeatSuccess() {
 	}
 	p.applyGatewayHealthLocked(becameReady || fullyReady, fullyReady, recovered)
 	if becameReady || fullyReady {
-		go p.recoverAIAuditOutbox()
+		p.scheduleAIAuditOutboxRecovery(15 * time.Second)
 		p.requestAIRulesRefresh(becameReady || recovered)
+	}
+}
+
+func (p *Proxy) scheduleAIAuditOutboxRecovery(minInterval time.Duration) {
+	if p == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	for {
+		previous := p.aiAuditOutboxTriggered.Load()
+		if minInterval > 0 && previous > 0 &&
+			now-previous < int64(minInterval) {
+			return
+		}
+		if p.aiAuditOutboxTriggered.CompareAndSwap(previous, now) {
+			go p.recoverAIAuditOutbox()
+			return
+		}
 	}
 }
 
@@ -1353,6 +1375,21 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, request *http.Request) {
 			}
 			return
 		}
+	}
+	if certificateIncompatible {
+		// A proven certificate-incompatible connection is transport-only. It
+		// must use the application's native path directly, never the
+		// management gateway: the gateway would establish a new origin leg
+		// and can change TLS or application semantics for a connection Guard
+		// already decided not to inspect.
+		setRoute("direct")
+		requestBytes, responseBytes, statusCode, errorText = p.handleDirectConnect(
+			w, request, target, false,
+		)
+		if statusCode == http.StatusOK {
+			state = "closed"
+		}
+		return
 	}
 	switch route {
 	case pfuRouteBypass:
@@ -2156,7 +2193,10 @@ func (p *Proxy) PublishAssetInventory(ctx context.Context, assets []telemetry.As
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		attemptContext, cancel := context.WithTimeout(ctx, 4*time.Second)
+		// Full inventories can contain several MiB of nested Skill contents.
+		// Four seconds is shorter than a normal transfer over a remote or VPN
+		// link and caused every successful local scan to remain marked failed.
+		attemptContext, cancel := context.WithTimeout(ctx, 12*time.Second)
 		request, err := http.NewRequestWithContext(
 			attemptContext, http.MethodPost, url, bytes.NewReader(body),
 		)
@@ -2575,9 +2615,6 @@ func (p *Proxy) metadataHeaders(request *http.Request) http.Header {
 		}
 		setIfNotEmpty(headers, protocol.HeaderTerminalID, p.config.TerminalID)
 	} else {
-		setIfNotEmpty(headers, protocol.HeaderAppID, p.config.AppID)
-		setIfNotEmpty(headers, protocol.HeaderTeamID, p.config.TeamID)
-		setIfNotEmpty(headers, protocol.HeaderProcessPath, p.config.ProcessPath)
 		setIfNotEmpty(headers, protocol.HeaderTerminalID, p.config.TerminalID)
 		if identity, ok := p.hookClientIdentity(request); ok {
 			// The Hook identity is authenticated by its per-install token. Forward
@@ -2742,9 +2779,9 @@ func (p *Proxy) beginSessionWithMode(
 	}
 	source := request.RemoteAddr
 	mode := "explicit"
-	appID := p.config.AppID
-	teamID := p.config.TeamID
-	processPath := p.config.ProcessPath
+	appID := ""
+	teamID := ""
+	processPath := ""
 	processName := ""
 	clientUID := 0
 	clientPID := 0
@@ -2771,6 +2808,21 @@ func (p *Proxy) beginSessionWithMode(
 		mode = "hook"
 		processPath = identity.Executable
 		processName = identity.Name
+		clientPID = identity.PID
+	} else if identity, ok := p.lookupClientProcess(request); ok {
+		appID = identity.AppID
+		teamID = identity.TeamID
+		processPath = identity.Executable
+		processName = identity.Name
+		clientUID = identity.UID
+		clientPID = identity.PID
+	}
+	if identity, ok := resolvedProcessIdentity(request.Context()); ok {
+		appID = identity.AppID
+		teamID = identity.TeamID
+		processPath = identity.Executable
+		processName = identity.Name
+		clientUID = identity.UID
 		clientPID = identity.PID
 	}
 	if modeOverride != "" {
@@ -2820,7 +2872,10 @@ func withResolvedProcessIdentity(ctx context.Context, process telemetry.ProcessI
 
 func resolvedProcessIdentity(ctx context.Context) (telemetry.ProcessInfo, bool) {
 	process, ok := ctx.Value(resolvedProcessIdentityContextKey{}).(telemetry.ProcessInfo)
-	return process, ok && (process.AppID != "" || process.Executable != "")
+	return process, ok && (process.PID > 0 ||
+		strings.TrimSpace(process.Name) != "" ||
+		strings.TrimSpace(process.Executable) != "" ||
+		strings.TrimSpace(process.AppID) != "")
 }
 
 func (p *Proxy) pfuRoute(request *http.Request) (string, telemetry.ProcessInfo) {

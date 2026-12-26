@@ -52,6 +52,9 @@ do next.
   configuration, and local conversation history. Native MCP servers, skills, hooks,
   commands, subagents, instructions and plugins are attributed to their owning client;
   mirrored copies and same-name variants share a deployment lineage.
+- Scan discovered Skills through a management-platform policy or an explicitly
+  configured standalone DeepSkills endpoint, preserving file locations, findings,
+  engine identifiers, and incomplete/rate-limited states.
 - Inspect AI connections on-device, understand requests, responses, tool calls, and
   tool results, and fall back immediately for non-AI or unrecognized traffic. The
   protocol analysis identifies OpenAI Chat, OpenAI Responses, Anthropic Messages,

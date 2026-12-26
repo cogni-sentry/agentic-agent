@@ -1,6 +1,7 @@
 import {
   applicationsShareFamily,
   assetKind,
+  localMITMTrustReady,
   proxyReadiness,
   selectedAssetDomains,
 } from "./lib";
@@ -142,6 +143,14 @@ export function consumerProtectionState(snapshot: Snapshot): ConsumerProtectionS
       label: "保护已暂停",
       title: "本机保护已暂停",
       detail: "AI 应用仍然可以联网，但新的连接不再接受检查。需要时可以从这里重新开启。",
+    };
+  }
+  if (!localMITMTrustReady(snapshot)) {
+    return {
+      kind: "incomplete",
+      label: "MITM 证书异常",
+      title: "终端证书未能通过系统信任检查",
+      detail: "为避免浏览器出现证书风险，Guard 已暂停透明流量接管并保持业务网络直连。请先修复 AgenticGuard MITM Root CA 的系统信任。",
     };
   }
   if (network?.configured && (!network.enabled || network.state === "error" || !network.ready)) {
@@ -633,7 +642,7 @@ export function skillNeedsAttention(
 }
 
 export function skillScanPending(skill: Pick<ConsumerApp["skills"][number], "scanStatus">): boolean {
-  return ["", "unscanned", "pending", "queued", "scanning"].includes(normalized(skill.scanStatus));
+  return ["", "unscanned", "pending", "queued", "scanning", "rate_limited"].includes(normalized(skill.scanStatus));
 }
 
 export function skillScanStatusLabel(status?: string): string {
@@ -644,6 +653,7 @@ export function skillScanStatusLabel(status?: string): string {
     error: "检查异常",
     too_large: "超过检查上限",
     scanning: "正在检查",
+    rate_limited: "限速等待",
     queued: "等待检查",
     pending: "等待检查",
     unscanned: "待检查",

@@ -57,6 +57,7 @@ type Options struct {
 	LowImpact          bool
 	DedicatedCPUBudget bool
 	CPUBudgetPercent   float64
+	DisableCPUPacing   bool
 	ForcePrivileged    bool
 	HomeOnly           bool
 }
@@ -241,6 +242,7 @@ func (plugin *Plugin) DiscoverWithOptions(ctx context.Context, rules []byte, opt
 	plugin.engine.SetLowImpact(options.LowImpact)
 	plugin.engine.SetDedicatedCPUBudget(options.DedicatedCPUBudget)
 	plugin.engine.SetCPUBudgetPercent(options.CPUBudgetPercent)
+	plugin.engine.SetCPUPacingDisabled(options.DisableCPUPacing)
 	homeDirs := append([]string(nil), options.HomeDirs...)
 	if options.HomeDir != "" {
 		homeDirs = append(homeDirs, options.HomeDir)

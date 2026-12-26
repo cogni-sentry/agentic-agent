@@ -133,7 +133,11 @@ func runDaemon(arguments []string) error {
 		envOrDefault("AGENTICGUARD_LOCAL_MITM_DIR", ""),
 		"directory for the terminal-specific local MITM CA; empty disables local TLS termination",
 	)
-	appID := flags.String("app-id", "", "target application signing identifier")
+	appID := flags.String(
+		"app-id",
+		"",
+		"AgenticGuard management identity for audit attribution; never used as a process identity fallback",
+	)
 	teamID := flags.String("team-id", "", "target application team identifier")
 	environment := flags.String("environment", envOrDefault("AGENTICGUARD_ENVIRONMENT", "production"), "deployment environment used by access policy conditions")
 	processPath := flags.String("process-path", "", "optional target executable path")
@@ -539,8 +543,18 @@ func runDaemon(arguments []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	certificateBypassFingerprint := ""
+	var localMITMTrust *localMITMTrustMonitor
 	if localAuthority != nil {
 		certificateBypassFingerprint = pki.CertificateSHA256(localAuthority.Certificate)
+		localMITMTrust = newPlatformLocalMITMTrustMonitor(
+			localAuthority.CertPath,
+			certificateBypassFingerprint,
+			telemetryStore.SetLocalMITMHealth,
+		)
+		// Verify before installing PF rules. A trusted local CA is a runtime
+		// prerequisite for MITM, not merely a package-install assumption.
+		localMITMTrust.Refresh(ctx)
+		go localMITMTrust.Run(ctx)
 	}
 	runtimeCollectorManager, err := runtimeplugin.NewManager(runtimeplugin.Options{
 		Enabled:      managementConfigured,
@@ -810,8 +824,9 @@ func runDaemon(arguments []string) error {
 		// instead of waiting for Desktop to complete another scan.
 		assetManager.Start(ctx)
 	}
+	var skillManager *skillscan.Manager
 	if *skillScanEnabled {
-		skillManager, err := skillscan.NewManager(
+		skillManager, err = skillscan.NewManager(
 			telemetryStore,
 			proxy,
 			*terminalID,
@@ -880,6 +895,9 @@ func runDaemon(arguments []string) error {
 		requestShutdown()
 	}).SetRuntimeCapture(runtimeCapture.Snapshot, runtimeCapture.SetEnabled)
 	uiHandler.SetPlugins(pluginManager.Snapshots, pluginManager.SetEnabled)
+	if skillManager != nil {
+		uiHandler.SetSkillScanEngine(skillManager)
+	}
 	if assetManager != nil {
 		uiHandler.SetAssetIngest(assetManager.Ingest)
 	}
@@ -923,6 +941,9 @@ func runDaemon(arguments []string) error {
 	}()
 	var proxyAccepting atomic.Bool
 	proxyActivationReady := func() bool {
+		if !localMITMTrust.Ready() {
+			return false
+		}
 		if proxyAccepting.Load() {
 			return proxy.LocalActivationReady()
 		}
@@ -996,6 +1017,7 @@ func runDaemon(arguments []string) error {
 			OriginRelayRequired:         false,
 			OriginRelayReady:            proxy.OriginRelayReady,
 			ActivationReady:             proxyActivationReady,
+			ActivationIssue:             localMITMTrust.Issue,
 			OriginRelayEgressProxy:      *originRelayEgressProxy,
 			NetworkFailureSignals:       networkSafetyFailures,
 			PFAnchor:                    pfAnchor,

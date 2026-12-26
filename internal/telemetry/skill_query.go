@@ -9,25 +9,35 @@ import (
 )
 
 type SkillSummary struct {
-	ID          string           `json:"id"`
-	AgentID     string           `json:"agent_id"`
-	AgentName   string           `json:"agent_name"`
-	Name        string           `json:"name"`
-	Description string           `json:"description,omitempty"`
-	FilePath    string           `json:"file_path"`
-	Tools       []string         `json:"tools,omitempty"`
-	Content     string           `json:"content,omitempty"`
-	Identity    string           `json:"identity,omitempty"`
-	HostAssetID string           `json:"host_asset_id,omitempty"`
-	HostName    string           `json:"host_name,omitempty"`
-	Files       []AssetSkillFile `json:"files,omitempty"`
-	ScanStatus  string           `json:"scan_status"`
-	RiskLevel   string           `json:"risk_level,omitempty"`
-	RiskScore   int              `json:"risk_score"`
-	ScanSummary string           `json:"scan_summary,omitempty"`
-	ScanError   string           `json:"scan_error,omitempty"`
-	ScannedAt   *time.Time       `json:"scanned_at,omitempty"`
-	AutoScan    bool             `json:"auto_scan"`
+	ID              string           `json:"id"`
+	AgentID         string           `json:"agent_id"`
+	AgentName       string           `json:"agent_name"`
+	Name            string           `json:"name"`
+	Description     string           `json:"description,omitempty"`
+	FilePath        string           `json:"file_path"`
+	Tools           []string         `json:"tools,omitempty"`
+	Content         string           `json:"content,omitempty"`
+	Identity        string           `json:"identity,omitempty"`
+	HostAssetID     string           `json:"host_asset_id,omitempty"`
+	HostName        string           `json:"host_name,omitempty"`
+	Files           []AssetSkillFile `json:"files,omitempty"`
+	ScanStatus      string           `json:"scan_status"`
+	RiskLevel       string           `json:"risk_level,omitempty"`
+	RiskScore       int              `json:"risk_score"`
+	ScanSummary     string           `json:"scan_summary,omitempty"`
+	ScanError       string           `json:"scan_error,omitempty"`
+	ScannedAt       *time.Time       `json:"scanned_at,omitempty"`
+	AutoScan        bool             `json:"auto_scan"`
+	Engine          string           `json:"engine,omitempty"`
+	ScanID          string           `json:"scan_id,omitempty"`
+	BranchID        string           `json:"branch_id,omitempty"`
+	Source          string           `json:"source,omitempty"`
+	CacheHit        bool             `json:"cache_hit,omitempty"`
+	Confidence      *float64         `json:"primary_confidence,omitempty"`
+	Alerts          []SkillScanAlert `json:"alerts,omitempty"`
+	Stats           *SkillScanStats  `json:"stats,omitempty"`
+	Message         string           `json:"scan_message,omitempty"`
+	ScanDescription string           `json:"scan_description,omitempty"`
 }
 
 type SkillQuery struct {
@@ -89,6 +99,16 @@ func (store *Store) QuerySkills(query SkillQuery) SkillPage {
 				item.ScanSummary = scan.Summary
 				item.ScanError = scan.Error
 				item.ScannedAt = scan.ScannedAt
+				item.Engine = scan.Engine
+				item.ScanID = scan.ScanID
+				item.BranchID = scan.BranchID
+				item.Source = scan.Source
+				item.CacheHit = scan.CacheHit
+				item.Confidence = scan.Confidence
+				item.Alerts = append([]SkillScanAlert(nil), scan.Alerts...)
+				item.Stats = scan.Stats
+				item.Message = scan.Message
+				item.ScanDescription = scan.UnitDescription
 			}
 			if existing, ok := candidates[key]; !ok || preferSkillSummary(item, existing) {
 				candidates[key] = item
@@ -257,6 +277,16 @@ func (store *Store) Skill(id string) (SkillSummary, bool) {
 						item.ScanSummary = scan.Summary
 						item.ScanError = scan.Error
 						item.ScannedAt = scan.ScannedAt
+						item.Engine = scan.Engine
+						item.ScanID = scan.ScanID
+						item.BranchID = scan.BranchID
+						item.Source = scan.Source
+						item.CacheHit = scan.CacheHit
+						item.Confidence = scan.Confidence
+						item.Alerts = append([]SkillScanAlert(nil), scan.Alerts...)
+						item.Stats = scan.Stats
+						item.Message = scan.Message
+						item.ScanDescription = scan.UnitDescription
 						break
 					}
 				}

@@ -105,7 +105,7 @@ func TestDerivedAIChatSessionIDSurvivesTruncatedBody(t *testing.T) {
 		"input":[
 			{"role":"user","content":"inspect the deployment workspace"},
 			{"role":"tool","content":"`)
-	// Simulate an 8 MiB sampler ending inside a later tool-result object.
+	// Simulate a recognition-context sampler ending inside a later tool-result object.
 	prefix = append(prefix, bytes.Repeat([]byte("x"), 4096)...)
 	request := httptest.NewRequest(
 		http.MethodPost,
@@ -159,7 +159,11 @@ func TestInspectAIRequestIncrementDerivesStableTerminalSession(t *testing.T) {
 	}}
 	identity := proxy.aiChatSessionIdentity(
 		httptest.NewRequest(http.MethodPost, "https://api.example.test", nil),
-		telemetry.ProcessInfo{},
+		telemetry.ProcessInfo{
+			Name:       "codex",
+			AppID:      "com.openai.codex",
+			Executable: "/usr/local/bin/codex",
+		},
 	)
 	firstBody := []byte(`{"input":[
 		{"role":"developer","content":"policy"},
@@ -193,6 +197,30 @@ func TestInspectAIRequestIncrementDerivesStableTerminalSession(t *testing.T) {
 			"derived incremental identity first=%q second=%q firstKey=%q secondKey=%q",
 			first.sessionID, second.sessionID, first.stateKey, second.stateKey,
 		)
+	}
+}
+
+func TestAIChatSessionIdentityDoesNotUseGuardIdentityAsProcessFallback(t *testing.T) {
+	proxy := &Proxy{config: Config{
+		TerminalID:  "terminal-a",
+		AppID:       "com.openai.codex",
+		ProcessPath: "/Applications/AgenticGuard.app/Contents/MacOS/AgenticGuard",
+	}}
+	request := httptest.NewRequest(http.MethodPost, "https://api.example.test", nil)
+	unknown := proxy.aiChatSessionIdentity(request, telemetry.ProcessInfo{})
+	if unknown != "terminal-a\x00\x00" {
+		t.Fatalf("unknown process identity = %q", unknown)
+	}
+	partial := proxy.aiChatSessionIdentity(request, telemetry.ProcessInfo{
+		PID:  4242,
+		Name: "mystery-helper",
+	})
+	if partial != "terminal-a\x00mystery-helper\x00" {
+		t.Fatalf("partial process identity = %q", partial)
+	}
+	if strings.Contains(partial, proxy.config.AppID) ||
+		strings.Contains(partial, proxy.config.ProcessPath) {
+		t.Fatalf("Guard identity leaked into process identity: %q", partial)
 	}
 }
 

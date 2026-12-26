@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { guardAllPages, guardRequest } from "../api";
 import { aiDomainsForAsset, browserAIUsage } from "../consumer";
 import { assetKind, assetKindCounts, assetTypeLabel, formatBytes, inventoryAssetCount, paginateItems, relativeTime, sortBy, type SortDirection } from "../lib";
 import type { Asset, AssetKind, PageResult, SkillSummary, Snapshot } from "../types";
 import { AssetDonut, CoverageMeters } from "../components/AnalyticsCharts";
 import { AssetInspector } from "../components/AssetInspector";
-import { Badge, EmptyState, Pagination, Section, Segmented, SortableHeader, Spinner } from "../components/Primitives";
+import { Badge, EmptyState, Pagination, Section, Segmented, SortableHeader, Spinner, type Tone } from "../components/Primitives";
 import { SkillPreviewDialog } from "../components/SkillPreviewDialog";
 
 type AssetFilter = "all" | Exclude<AssetKind, "skill"> | "skill";
@@ -50,6 +50,12 @@ export function AssetsPage({
       aiDomainsForAsset(snapshot, asset, browserUses),
     ]));
   }, [snapshot]);
+  const skillScanRevision = useMemo(
+    () => (snapshot.skill_scan.items || [])
+      .map(item => `${item.skill_id}:${item.status}:${item.updated_at}`)
+      .join("|"),
+    [snapshot.skill_scan.items],
+  );
   const counts = useMemo(() => {
     const result = assetKindCounts(snapshot.assets);
     result.skill = Math.max(result.skill, snapshot.skill_scan.total);
@@ -122,7 +128,7 @@ export function AssetsPage({
       .catch(cause => mounted && setSkillError(cause instanceof Error ? cause.message : String(cause)))
       .finally(() => mounted && setSkillLoading(false));
     return () => { mounted = false; };
-  }, [filter, query, skillPage, skillPageSize, skillSort]);
+  }, [filter, query, skillPage, skillPageSize, skillSort, skillScanRevision]);
 
   const filteredAssets = countedAssets.filter(asset => {
     if (filter !== "all" && filter !== "skill" && assetKind(asset) !== filter) return false;
@@ -350,11 +356,13 @@ function SkillTable({
   sort: { key: string; direction: SortDirection };
   onSort: (key: string, direction: SortDirection) => void;
 }) {
+  const [expandedId, setExpandedId] = useState("");
+  const tableWrap = useRef<HTMLDivElement>(null);
   if (loading) return <div className="panel-loading"><Spinner label="读取 Skill 清点" /></div>;
   if (error) return <div className="inline-error">{error}</div>;
   if (!skills.length) return <EmptyState title="尚未发现 Skill" detail="Agent 配置目录中的 SKILL.md 会在完整清点后显示。" />;
   return (
-    <div className="table-wrap">
+    <div className="table-wrap" ref={tableWrap}>
       <table>
         <thead>
           <tr>
@@ -367,18 +375,106 @@ function SkillTable({
           </tr>
         </thead>
         <tbody>
-          {skills.map(skill => (
-            <tr key={skill.id} data-testid="skill-row">
-              <td><div className="cell-primary">{skill.name}</div><span className="cell-sub truncate">{skill.file_path}</span></td>
-              <td>{skill.agent_name || skill.host_name || "—"}</td>
-              <td><Badge tone={skill.scan_status === "completed" ? "good" : skill.scan_status === "partial" ? "warn" : ["failed", "error", "too_large"].includes(skill.scan_status) ? "bad" : "neutral"}>{scanLabel(skill.scan_status)}</Badge></td>
-              <td><Badge tone={skill.risk_level === "high" ? "bad" : skill.risk_level === "medium" ? "warn" : skill.risk_level ? "info" : "good"}>{skill.risk_level || "无"}</Badge></td>
-              <td><span className="truncate">{skill.tools?.join(" · ") || "—"}</span></td>
-              <td><button className="text-button" type="button" onClick={() => onPreview(skill.id)}>预览</button></td>
-            </tr>
-          ))}
+          {skills.map(skill => {
+            const expanded = expandedId === skill.id;
+            const hasResult = Boolean(skill.scan_id || skill.scan_description || skill.scan_summary || skill.scan_error || skill.primary_confidence !== undefined || skill.alerts?.length);
+            return (
+              <Fragment key={skill.id}>
+                <tr data-testid="skill-row">
+                  <td><div className="cell-primary">{skill.name}</div><span className="cell-sub truncate">{skill.file_path}</span></td>
+                  <td>{skill.agent_name || skill.host_name || "—"}</td>
+                  <td>
+                    <Badge tone={scanTone(skill.scan_status)}>{scanLabel(skill.scan_status)}</Badge>
+                    {skill.scan_message ? <span className="cell-sub skill-scan-note">{skill.scan_message}</span> : null}
+                  </td>
+                  <td><Badge tone={riskTone(skill.risk_level)}>{riskLabel(skill.risk_level)}</Badge></td>
+                  <td><span className="truncate">{skill.tools?.join(" · ") || "—"}</span></td>
+                  <td className="skill-row-actions">
+                    {hasResult ? (
+                      <button
+                        className="text-button"
+                        type="button"
+                        aria-expanded={expanded}
+                        onClick={() => {
+                          const next = expanded ? "" : skill.id;
+                          setExpandedId(next);
+                          if (next) {
+                            requestAnimationFrame(() => tableWrap.current?.scrollTo({ left: 0, behavior: "smooth" }));
+                          }
+                        }}
+                      >
+                        {expanded ? "收起结果" : "查看结果"}
+                      </button>
+                    ) : null}
+                    <button className="text-button" type="button" onClick={() => onPreview(skill.id)}>预览</button>
+                  </td>
+                </tr>
+                {expanded ? (
+                  <tr className="skill-result-row" data-testid="skill-scan-result">
+                    <td colSpan={6}><SkillScanResult skill={skill} /></td>
+                  </tr>
+                ) : null}
+              </Fragment>
+            );
+          })}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+export function SkillScanResult({ skill }: { skill: SkillSummary }) {
+  const stats = skill.stats;
+  return (
+    <div className="skill-result">
+      <div className="skill-result-head">
+        <div>
+          <span className="eyebrow">扫描结论</span>
+          <strong>{skill.scan_summary || skill.scan_error || "扫描引擎未返回文字结论"}</strong>
+          {skill.scan_description && skill.scan_description !== skill.scan_summary ? <p>{skill.scan_description}</p> : null}
+        </div>
+        <div className="skill-result-badges">
+          <Badge tone={riskTone(skill.risk_level)}>{riskLabel(skill.risk_level)}</Badge>
+          {skill.primary_confidence !== undefined ? <Badge tone="info">置信度 {formatConfidence(skill.primary_confidence)}</Badge> : null}
+          {skill.cache_hit ? <Badge tone="neutral">引擎缓存命中</Badge> : null}
+        </div>
+      </div>
+      <dl className="skill-result-meta">
+        <div><dt>执行引擎</dt><dd>{skill.engine === "management_platform" ? "管理平台" : skill.engine ? "第三方引擎" : "本地记录"}</dd></div>
+        <div><dt>扫描时间</dt><dd>{relativeTime(skill.scanned_at)}</dd></div>
+        {skill.scan_id ? <div><dt>扫描 ID</dt><dd className="mono">{skill.scan_id}</dd></div> : null}
+        {skill.source ? <div><dt>上传文件</dt><dd className="mono">{skill.source}</dd></div> : null}
+      </dl>
+      {stats ? (
+        <div className="skill-scan-stats">
+          {typeof stats.files === "number" ? <span><strong>{stats.files}</strong>文件</span> : null}
+          {typeof stats.iocs === "number" ? <span><strong>{stats.iocs}</strong>IOC</span> : null}
+          {typeof stats.llm_requests === "number" ? <span><strong>{stats.llm_requests}</strong>模型请求</span> : null}
+          {typeof stats.segments === "number" ? <span><strong>{stats.segments}</strong>内容分段</span> : null}
+          {typeof stats.discovered_units === "number" ? <span><strong>{stats.scanned_units ?? stats.discovered_units}/{stats.discovered_units}</strong>已扫描单元</span> : null}
+          {typeof stats.risk_units === "number" ? <span><strong>{stats.risk_units}</strong>风险单元</span> : null}
+        </div>
+      ) : null}
+      <div className="skill-alert-list">
+        <div className="skill-alert-heading">
+          <strong>风险告警</strong>
+          <span>{skill.alerts?.length ? `${skill.alerts.length} 项` : "未发现需要展示的告警"}</span>
+        </div>
+        {skill.alerts?.length ? skill.alerts.map((alert, index) => (
+          <article key={`${alert.id || alert.file || "alert"}-${alert.line || index}`} className={`skill-alert severity-${alert.severity || "unknown"}`}>
+            <div className="skill-alert-top">
+              <Badge tone={alertTone(alert.severity)}>{severityLabel(alert.severity)}</Badge>
+              <strong>{alert.description}</strong>
+            </div>
+            <div className="skill-alert-location">
+              <span>{alert.stage || "扫描分析"}</span>
+              {alert.file ? <code>{alert.file}{alert.line ? `:${alert.line}` : ""}</code> : null}
+            </div>
+            {alert.evidence ? <pre>{alert.evidence}</pre> : null}
+            {alert.recommendation ? <p>{alert.recommendation}</p> : null}
+          </article>
+        )) : <p className="muted">本次结果没有附加告警详情。</p>}
+      </div>
     </div>
   );
 }
@@ -388,7 +484,43 @@ function filterLabel(filter: AssetFilter): string {
 }
 
 function scanLabel(status: string): string {
-  return ({ completed: "已完成", queued: "排队中", scanning: "扫描中", partial: "部分完成", too_large: "超过限制", failed: "失败", error: "异常", unscanned: "未扫描" } as Record<string, string>)[status] || status || "未扫描";
+  return ({ completed: "已完成", queued: "排队中", scanning: "扫描中", rate_limited: "限速等待", partial: "部分完成", too_large: "超过限制", failed: "失败", error: "异常", unscanned: "未扫描" } as Record<string, string>)[status] || status || "未扫描";
+}
+
+function scanTone(status: string): Tone {
+  if (status === "completed") return "good";
+  if (status === "partial") return "warn";
+  if (["failed", "error", "too_large"].includes(status)) return "bad";
+  if (status === "rate_limited") return "info";
+  return "neutral";
+}
+
+function riskLabel(level?: string): string {
+  return ({ normal: "正常", low: "低风险", suspicious: "可疑", medium: "中风险", malicious: "恶意", high: "高风险", unknown: "未知" } as Record<string, string>)[level || ""] || level || "待扫描";
+}
+
+function riskTone(level?: string): Tone {
+  if (["malicious", "high"].includes(level || "")) return "bad";
+  if (["suspicious", "medium"].includes(level || "")) return "warn";
+  if (level === "normal") return "good";
+  if (["low", "unknown"].includes(level || "")) return "info";
+  return "neutral";
+}
+
+function formatConfidence(value: number): string {
+  const normalized = value <= 1 ? value * 100 : value;
+  return `${Math.round(normalized)}%`;
+}
+
+function alertTone(severity?: string): Tone {
+  if (["critical", "high"].includes(severity || "")) return "bad";
+  if (severity === "medium") return "warn";
+  if (severity === "low") return "info";
+  return "neutral";
+}
+
+function severityLabel(severity?: string): string {
+  return ({ critical: "严重", high: "高", medium: "中", low: "低", info: "提示" } as Record<string, string>)[severity || ""] || severity || "提示";
 }
 
 function assetSortValue(asset: Asset, key: string): string | number | boolean | undefined {
@@ -407,8 +539,8 @@ function skillSortValue(skill: SkillSummary, key: string): string | number | und
   switch (key) {
     case "name": return skill.name;
     case "agent": return skill.agent_name || skill.host_name;
-    case "scan": return ({ completed: 0, partial: 1, unscanned: 2, queued: 3, scanning: 4, too_large: 5, failed: 6, error: 7 } as Record<string, number>)[skill.scan_status] ?? 8;
-    case "risk": return ({ high: 3, medium: 2, low: 1 } as Record<string, number>)[skill.risk_level || ""] || 0;
+    case "scan": return ({ completed: 0, partial: 1, unscanned: 2, queued: 3, rate_limited: 4, scanning: 5, too_large: 6, failed: 7, error: 8 } as Record<string, number>)[skill.scan_status] ?? 9;
+    case "risk": return ({ malicious: 5, high: 5, suspicious: 4, medium: 4, low: 2, normal: 1, unknown: 3 } as Record<string, number>)[skill.risk_level || ""] || 0;
     case "tools": return skill.tools?.length || 0;
     default: return undefined;
   }

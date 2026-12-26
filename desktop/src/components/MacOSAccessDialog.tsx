@@ -39,8 +39,8 @@ export function MacOSAccessDialog({
             <span className="eyebrow">一次系统授权</span>
             <h2 id="macos-access-title">发现全部本机 AI 资产</h2>
             <p id="macos-access-description">
-              开启“完全磁盘访问”后，AgenticGuard 才能读取受保护目录中的 AI 配置与 Skill。
-              标准目录扫描和网络保护不会因此暂停。
+              <span>开启“完全磁盘访问”后，AgenticGuard 才能读取受保护目录中的 AI 配置与 Skill。</span>{" "}
+              <span>标准目录扫描和网络保护不会因此暂停。</span>
             </p>
           </div>
           <span className="access-shield" aria-hidden="true">⌘</span>

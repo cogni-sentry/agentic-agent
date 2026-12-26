@@ -84,7 +84,8 @@ func TestExplicitProxyUsesPersistedCertificateBypassDecision(t *testing.T) {
 		t.Fatalf("certificate bypass process = %#v, want executable %q", bypass.process, resolved.Executable)
 	}
 	sessions := store.Snapshot(telemetry.ResourceSnapshot{}).Sessions
-	if len(sessions) != 1 || sessions[0].Mode != "certificate_bypass" {
+	if len(sessions) != 1 || sessions[0].Mode != "certificate_bypass" ||
+		sessions[0].Route != "direct" {
 		t.Fatalf("certificate-bypass sessions = %#v", sessions)
 	}
 }

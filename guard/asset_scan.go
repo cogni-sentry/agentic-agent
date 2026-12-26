@@ -19,7 +19,7 @@ func runUserAssetScan(arguments []string) error {
 	flags := flag.NewFlagSet("guard asset-scan", flag.ContinueOnError)
 	timeout := flags.Duration("timeout", assets.DefaultAssetScanTimeout, "maximum duration of the user-session asset scan")
 	modeValue := flags.String("mode", string(assets.ScanFull), "inventory scan mode: full or processes")
-	cpuBudget := flags.Float64("cpu-budget", 0, "optional CPU pacing budget percentage (maximum 3)")
+	cpuBudget := flags.Float64("cpu-budget", 0, "optional CPU pacing budget percentage (maximum 10)")
 	parentPID := flags.Int("parent-pid", 0, "exit when the owning Desktop process is no longer the parent")
 	var homes directoryListFlag
 	flags.Var(&homes, "asset-home", "user home directory to inventory; repeatable")
@@ -36,8 +36,8 @@ func runUserAssetScan(arguments []string) error {
 	if *parentPID < 0 {
 		return fmt.Errorf("parent pid must not be negative")
 	}
-	if *cpuBudget < 0 || *cpuBudget > 3 {
-		return fmt.Errorf("asset scan CPU budget must be between 0 and 3 percent")
+	if err := validateAssetScanCPUBudget(*cpuBudget); err != nil {
+		return err
 	}
 	mode := assets.ScanMode(*modeValue)
 	if mode != assets.ScanFull && mode != assets.ScanProcesses {
@@ -65,6 +65,7 @@ func runUserAssetScan(arguments []string) error {
 		WithLowImpact(true).
 		WithDedicatedCPUBudget(dedicatedCPUBudget).
 		WithCPUBudgetPercent(*cpuBudget).
+		WithCPUPacingDisabled(*cpuBudget <= 0).
 		WithCPUPacer(budget.Pace)
 	if len(homeDirectories) > 0 {
 		discovery = discovery.WithHomeDirectories(homeDirectories)
@@ -91,6 +92,7 @@ func runUserAssetScan(arguments []string) error {
 		cpuPercent = (cpuAfter - cpuBefore) / duration.Seconds() * 100
 	}
 	report := discovery.LastReport()
+	cpuBudgetPercent := *cpuBudget
 	submission := assets.InventorySubmission{
 		Mode:               mode,
 		Assets:             discovered,
@@ -103,10 +105,21 @@ func runUserAssetScan(arguments []string) error {
 		DurationMS:         duration.Milliseconds(),
 		CPUPercent:         cpuPercent,
 		CPUMeasured:        cpuMeasured,
+		CPUBudgetPercent:   &cpuBudgetPercent,
 	}
 	encoder := json.NewEncoder(os.Stdout)
 	encoder.SetEscapeHTML(false)
 	return encoder.Encode(submission)
+}
+
+func validateAssetScanCPUBudget(percent float64) error {
+	if percent < 0 || percent > assets.MaximumCPUBudgetPercent {
+		return fmt.Errorf(
+			"asset scan CPU budget must be between 0 and %.0f percent",
+			assets.MaximumCPUBudgetPercent,
+		)
+	}
+	return nil
 }
 
 func watchAssetScanParent(

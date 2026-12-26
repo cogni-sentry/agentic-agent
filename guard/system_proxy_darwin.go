@@ -40,22 +40,50 @@ func platformLocalProxyRouteMatcher(
 	if configuredEndpoint == "" {
 		return nil, nil
 	}
-	var mu sync.RWMutex
-	state, ok := detectDarwinLocalProxyRouteState(ctx, configuredEndpoint)
-	if !ok {
-		state = darwinLocalProxyRouteState{}
+	return monitorDarwinLocalProxyRoute(
+		ctx,
+		configuredEndpoint,
+		2*time.Second,
+		func(probeContext context.Context) (darwinLocalProxyRouteState, bool) {
+			return detectDarwinLocalProxyRouteState(probeContext, configuredEndpoint)
+		},
+		darwinProxyEndpointReachable,
+	)
+}
+
+// monitorDarwinLocalProxyRoute combines the operating-system proxy choice
+// with live listener reachability. A stopped local VPN/proxy can leave stale
+// system proxy settings behind. Continuing to dial that dead loopback endpoint
+// turns a working intercepted connection into a local 502 until Guard is
+// disabled. Keep the configured route only while its proxy listener is
+// reachable; when it disappears, fall back to the original direct/VPN route.
+func monitorDarwinLocalProxyRoute(
+	ctx context.Context,
+	configuredEndpoint string,
+	interval time.Duration,
+	detect func(context.Context) (darwinLocalProxyRouteState, bool),
+	reachable func(context.Context, string) bool,
+) (func(string, string) bool, func() bool) {
+	if interval <= 0 {
+		interval = 2 * time.Second
 	}
+	var mu sync.RWMutex
+	var state darwinLocalProxyRouteState
 	update := func() {
-		next, detected := detectDarwinLocalProxyRouteState(ctx, configuredEndpoint)
+		next, detected := detect(ctx)
 		if !detected {
 			return
 		}
+		next.proxyEnabled = next.proxyEnabled &&
+			reachable != nil &&
+			reachable(ctx, configuredEndpoint)
 		mu.Lock()
 		state = next
 		mu.Unlock()
 	}
+	update()
 	go func() {
-		ticker := time.NewTicker(2 * time.Second)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -327,9 +355,10 @@ func parseLsofListeningPIDs(output string) map[int]struct{} {
 
 func darwinLocalProxyProcessMatcher(
 	ctx context.Context,
-	endpoints []string,
+	currentEndpoints func() []string,
 ) func(telemetry.ProcessInfo) bool {
 	var mu sync.RWMutex
+	endpoints := currentDarwinLocalProxyEndpoints(currentEndpoints)
 	pids := detectDarwinLocalProxyProcessIDs(ctx, endpoints)
 	observed := time.Now()
 	return func(process telemetry.ProcessInfo) bool {
@@ -337,7 +366,10 @@ func darwinLocalProxyProcessMatcher(
 			return false
 		}
 		mu.Lock()
-		if time.Since(observed) >= 2*time.Second {
+		nextEndpoints := currentDarwinLocalProxyEndpoints(currentEndpoints)
+		if time.Since(observed) >= 2*time.Second ||
+			!slices.Equal(endpoints, nextEndpoints) {
+			endpoints = nextEndpoints
 			pids = detectDarwinLocalProxyProcessIDs(ctx, endpoints)
 			observed = time.Now()
 		}
@@ -349,9 +381,10 @@ func darwinLocalProxyProcessMatcher(
 
 func darwinLocalProxyConnectionMatcher(
 	ctx context.Context,
-	endpoints []string,
+	currentEndpoints func() []string,
 ) func(string) bool {
 	var mu sync.RWMutex
+	endpoints := currentDarwinLocalProxyEndpoints(currentEndpoints)
 	pids := detectDarwinLocalProxyProcessIDs(ctx, endpoints)
 	observed := time.Now()
 	return func(sourceEndpoint string) bool {
@@ -360,7 +393,10 @@ func darwinLocalProxyConnectionMatcher(
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if time.Since(observed) >= 2*time.Second {
+		nextEndpoints := currentDarwinLocalProxyEndpoints(currentEndpoints)
+		if time.Since(observed) >= 2*time.Second ||
+			!slices.Equal(endpoints, nextEndpoints) {
+			endpoints = nextEndpoints
 			pids = detectDarwinLocalProxyProcessIDs(ctx, endpoints)
 			observed = time.Now()
 		}
@@ -389,6 +425,13 @@ func darwinLocalProxyConnectionMatcher(
 		}
 		return lsofOutputContainsEndpoint(string(output), sourceEndpoint)
 	}
+}
+
+func currentDarwinLocalProxyEndpoints(provider func() []string) []string {
+	if provider == nil {
+		return nil
+	}
+	return canonicalDarwinLocalProxyEndpoints(provider())
 }
 
 func lsofOutputContainsEndpoint(output, endpoint string) bool {

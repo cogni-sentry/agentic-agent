@@ -432,10 +432,12 @@ export function AppsPage({
           <div>
             <strong>{scan.auto_scan
               ? `后台正在检查 ${Math.max(scan.pending, skillPendingCount)} 个 AI 技能`
-              : `${Math.max(scan.pending, skillPendingCount)} 个 AI 技能等待检查`}</strong>
+              : `${Math.max(scan.pending, skillPendingCount)} 个 AI 技能等待手动扫描`}</strong>
             <span>{scan.auto_scan
               ? "插件和技能已显示在所属应用中；能力与风险结论会在扫描完成后补充。"
-              : "自动检查当前关闭。已经找到这些 AI 扩展，但尚未完成安全检查。"}</span>
+              : snapshot.gateway.configured === false
+                ? "Skill 扫描默认不会自动运行。请在“检查与修复”配置扫描引擎后点击“立即扫描”。"
+                : "Skill 扫描默认不会自动运行。请在管理平台选择需要检查的 Skill 并触发扫描。"}</span>
           </div>
         </div>
       ) : null}

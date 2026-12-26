@@ -198,6 +198,7 @@ export default function App() {
     let lastScanCompletedAt = 0;
     let lastWatchScanAt = 0;
     let watchPending = false;
+    let watchCheckRunning = false;
     let previousWatchToken = "";
     const debounceDelay = LOCAL_CONVERSATION_DEBOUNCE_MS;
 
@@ -274,7 +275,8 @@ export default function App() {
     };
 
     const checkForLocalConversationChanges = async () => {
-      if (!active) return;
+      if (!active || watchCheckRunning) return;
+      watchCheckRunning = true;
       try {
         const token = await localConversationWatchState();
         if (!token) return;
@@ -291,6 +293,8 @@ export default function App() {
         scheduleWatchScan();
       } catch (cause) {
         console.error("local conversation watch failed", cause);
+      } finally {
+        watchCheckRunning = false;
       }
     };
 
@@ -453,6 +457,20 @@ export default function App() {
     await runMutation(() => configureUpstream(gateway, serverName), "管理平台连接已更新");
   };
 
+  const updateSkillScanEngine = async (endpoint: string) => {
+    await runMutation(
+      () => guardRequest("/api/skill-scan-engine", "PUT", { endpoint }),
+      endpoint ? "第三方 Skill 扫描引擎已保存，尚未开始扫描" : "第三方 Skill 扫描引擎已停用",
+    );
+  };
+
+  const scanSkillsNow = async () => {
+    await runMutation(
+      () => guardRequest("/api/skill-scan-engine/scan", "POST"),
+      "已开始扫描本机 Skill",
+    );
+  };
+
   const openAccessSettings = async () => {
     setMacOSAccessBusy(true);
     setMacOSAccessError("");
@@ -492,6 +510,7 @@ export default function App() {
   const consumerState = visibleSnapshot ? consumerProtectionState(visibleSnapshot) : null;
   const securityIssueCount = visibleSnapshot ? securityNavigationCount(visibleSnapshot) : 0;
   const currentTitle = pageTitle(area, consumerPage, advancedPage);
+  const localMITMTrustIssue = Boolean(snapshot?.local_mitm?.supported && !snapshot.local_mitm.ready);
 
   return (
     <div className={`app-shell ${area === "consumer" ? "app-shell-consumer" : "app-shell-advanced"}`}>
@@ -612,6 +631,13 @@ export default function App() {
           <div className="connection-banner" role="status">
             <strong>本机安全服务暂时不可达</strong>
             <span>当前显示的是 {relativeTime(lastUpdated?.toISOString())} 的数据，不能视为最新保护状态。</span>
+          </div>
+        ) : null}
+        {snapshot && localMITMTrustIssue ? (
+          <div className="connection-banner certificate-banner" role="alert" data-testid="local-mitm-trust-banner">
+            <strong>MITM 证书信任异常，流量接管已暂停</strong>
+            <span>{snapshot.local_mitm?.message || "终端 MITM 根证书未能通过系统信任检查。"} 业务网络保持直连，修复后 Guard 会自动恢复接管。</span>
+            <button type="button" className="button button-primary" onClick={() => navigateAdvanced("diagnostics")}>查看处理方法</button>
           </div>
         ) : null}
         {snapshot && area === "advanced" && snapshot.gateway.configured !== false && !snapshot.heartbeat.healthy ? (
@@ -738,6 +764,8 @@ export default function App() {
               busy={busy}
               onADRToggle={toggleADR}
               onConfigureUpstream={updateUpstream}
+              onConfigureSkillScanEngine={updateSkillScanEngine}
+              onScanSkillsNow={scanSkillsNow}
               onCredentialsImported={() => refresh()}
             />
           ) : null}

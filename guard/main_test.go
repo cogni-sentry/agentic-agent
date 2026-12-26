@@ -123,8 +123,8 @@ func TestPassThroughTCPPortsAreRestrictedToSSHAndRDP(t *testing.T) {
 
 func TestMITMRejectionIsVisibleInLocalSessions(t *testing.T) {
 	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
-	recordMITMRejection(store, "drive.weixin.qq.com:443", telemetry.ProcessInfo{
-		Name: "WeChat", Executable: "/Applications/WeChat.app/Contents/MacOS/WeChat",
+	recordMITMRejection(store, "drive.example.test:443", telemetry.ProcessInfo{
+		Name: "ExampleApp", Executable: "/Applications/ExampleApp.app/Contents/MacOS/ExampleApp",
 	})
 	sessions := store.Snapshot(telemetry.ResourceSnapshot{}).Sessions
 	if len(sessions) != 1 {
@@ -143,7 +143,7 @@ func TestMITMRejectionIsVisibleInLocalSessions(t *testing.T) {
 
 func TestOriginTLSIncompatibilityIsVisibleInLocalSessions(t *testing.T) {
 	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
-	recordOriginTLSIncompatible(store, "vpn.guanjia.tcent.cn", telemetry.ProcessInfo{
+	recordOriginTLSIncompatible(store, "vpn.example.test", telemetry.ProcessInfo{
 		Name: "example-agent", Executable: "/Applications/ExampleAgent.app/Contents/Resources/bin/agent/example-agent",
 	})
 	sessions := store.Snapshot(telemetry.ResourceSnapshot{}).Sessions

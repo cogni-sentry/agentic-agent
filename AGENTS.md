@@ -19,6 +19,24 @@ asset discovery, session persistence, analytics, and Desktop presentation.
    - Traffic that cannot be inspected because of certificate pinning, a
      rejected local CA, unsupported encryption, or an incompatible transport
      must use the original TLS/TCP network path directly.
+   - Guard's terminal-local MITM is a proxy, not an origin PKI enforcer. The
+     client-to-Guard leg must keep presenting the trusted terminal-local
+     certificate, while the origin leg keeps TLS, SNI, ALPN, and application
+     bytes without rejecting legacy, mismatched, privately issued, or
+     otherwise locally trusted origin certificates.
+   - Upstream alerts or errors proving that the origin requires TLS client
+     authentication or otherwise rejects the proxy's origin handshake
+     (`bad certificate`, `certificate required`, `unknown certificate
+     authority`, `unknown CA`, or equivalent certificate-verification
+     failures) are certificate-incompatibility evidence. Record them
+     immediately.
+   - Certificate-incompatibility evidence must be scoped to the canonical
+     application identity and target host. While that evidence is valid, every
+     later connection from that application to the target across different
+     ports must use the original raw TLS/TCP path directly. Those connections
+     must never be sent through the management gateway, because a new
+     proxy-side TLS leg cannot preserve an application's mTLS client identity
+     or protocol semantics.
    - Certificate incompatibility is remembered only with the narrowest safe
      process/application and target scope required to avoid reconnect loops.
    - Classification or telemetry failures must not block business traffic.
@@ -79,3 +97,18 @@ asset discovery, session persistence, analytics, and Desktop presentation.
      hash and rule bundle fingerprint. A rule expansion or false-positive fix
      must keep black samples matching and white samples non-matching on both
      sides; do not weaken the rule merely to satisfy a test.
+8. **Repository hygiene and sensitive data.**
+   - Tracked source, tests, scripts, and documentation must not contain real
+     usernames, home-directory paths, internal addresses or hostnames,
+     production terminal IDs, passwords, cookies, API tokens, private keys, or
+     copied production conversations.
+   - Use reserved example domains, documentation address ranges, and clearly
+     synthetic credentials in tests. Detection corpora may keep the required
+     attack shape, but never copy a usable production secret.
+   - Build outputs, dependency trees, package artifacts, logs, temporary
+     databases, and `test-results/` are generated files. Keep them ignored,
+     do not commit them, and remove only verified generated paths during cleanup.
+   - Documentation and validation instructions must match the current commands,
+     ignored paths, security boundaries, and release gates. Delete one-off
+     internal plans or diagnostic records rather than publishing real
+     environment details.

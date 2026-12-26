@@ -59,9 +59,9 @@ func TestLocalMITMSourceUsesTrustedBridgeClientEndpoint(t *testing.T) {
 	}
 }
 
-func TestAIContentCaptureLimitIsEightMiB(t *testing.T) {
-	const want = 8 << 20
-	if localMITMRequestCaptureBytes != want ||
+func TestAIIdentificationContextLimitIsOneMiB(t *testing.T) {
+	const want = 1 << 20
+	if localMITMSampleBytes != want ||
 		localMITMResponseSampleBytes != want ||
 		localMITMResponseDecodeBytes != want ||
 		localWebSocketRelayFrameBytes != want {
@@ -81,8 +81,8 @@ func TestOriginTLSVerificationFailureRecordsAdaptiveBypass(t *testing.T) {
 		PID:        42,
 		Name:       "example-agent",
 		Executable: "/Applications/ExampleAgent.app/Contents/Resources/bin/agent/example-agent",
-		AppID:      "com.tongcheng.tcmanager",
-		TeamID:     "XTYSY36UHS",
+		AppID:      "com.example.control",
+		TeamID:     "EXAMPLETEAM",
 	}
 	bypass := transparent.NewCertificateBypass(time.Hour)
 	handlerCalls := 0
@@ -107,8 +107,8 @@ func TestOriginTLSVerificationFailureRecordsAdaptiveBypass(t *testing.T) {
 	}
 
 	target := "203.0.113.10:44401"
-	request := httptest.NewRequest(http.MethodPost, "https://vpn.guanjia.tcent.cn:44401/model.Agent/Login", nil)
-	request.Host = "vpn.guanjia.tcent.cn"
+	request := httptest.NewRequest(http.MethodPost, "https://vpn.example.test:44401/control/login", nil)
+	request.Host = "vpn.example.test"
 	response, _, err := proxy.forwardLocalMITMRequest(
 		request,
 		"https",
@@ -122,19 +122,159 @@ func TestOriginTLSVerificationFailureRecordsAdaptiveBypass(t *testing.T) {
 	if err == nil || !isOriginTLSCompatibilityFailure(err) {
 		t.Fatalf("origin error = %v, want TLS certificate verification failure", err)
 	}
-	if handlerCalls != 1 || handlerHost != "vpn.guanjia.tcent.cn" ||
+	if handlerCalls != 1 || handlerHost != "vpn.example.test" ||
 		handlerProcess.AppID != process.AppID || handlerProcess.TeamID != process.TeamID ||
 		handlerProcess.Executable != process.Executable {
 		t.Fatalf("bypass handler calls=%d host=%q process=%#v", handlerCalls, handlerHost, handlerProcess)
 	}
-	if proxy.bypassLocalMITM("vpn.guanjia.tcent.cn:44401", process, true) != true {
+	if proxy.bypassLocalMITM("vpn.example.test:44401", process, true) != true {
 		t.Fatal("compatible retry was not moved to raw TLS passthrough")
 	}
-	if !bypass.ShouldBypass(process, "vpn.guanjia.tcent.cn") {
+	if proxy.bypassLocalMITM("vpn.example.test:443", process, true) != true {
+		t.Fatal("compatible control-port retry was not moved to raw TLS passthrough")
+	}
+	if !bypass.ShouldBypass(process, "vpn.example.test") {
 		t.Fatal("origin incompatibility evidence did not survive a retry by the same application")
 	}
-	if bypass.ShouldBypass(telemetry.ProcessInfo{}, "vpn.guanjia.tcent.cn") {
+	if bypass.ShouldBypass(telemetry.ProcessInfo{}, "vpn.example.test") {
 		t.Fatal("origin incompatibility evidence leaked to an unidentified retry")
+	}
+}
+
+func TestOriginClientCertificateRejectionRecordsAdaptiveBypass(t *testing.T) {
+	process := telemetry.ProcessInfo{
+		PID: 42, Name: "example-agent", AppID: "com.example.control",
+		TeamID:     "EXAMPLETEAM",
+		Executable: "/Applications/ExampleAgent.app/Contents/Resources/bin/agent/example-agent",
+	}
+	bypass := transparent.NewCertificateBypass(time.Hour)
+	handlerCalls := 0
+	transport := newLocalOriginTransport()
+	transport.DialTLSContext = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("remote error: tls: bad certificate")
+	}
+	proxy := &Proxy{
+		config: Config{
+			CertificateBypass: bypass,
+			OriginTLSIncompatibleHandler: func(string, telemetry.ProcessInfo) {
+				handlerCalls++
+				bypass.Record(process, "vpn.example.test")
+			},
+		},
+		directHTTPTransport: transport,
+	}
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"https://vpn.example.test:44401/control/login",
+		nil,
+	)
+	request.Host = "vpn.example.test"
+	response, _, err := proxy.forwardLocalMITMRequest(
+		request,
+		"https",
+		localMITMConnection{
+			target: "203.0.113.10:44401", destination: "203.0.113.10:44401",
+			process: process,
+		},
+	)
+	if response != nil {
+		_ = response.Body.Close()
+		t.Fatalf("unexpected origin response %q (err=%v)", response.Status, err)
+	}
+	if err == nil || !isOriginTLSCompatibilityFailure(err) || handlerCalls != 1 {
+		t.Fatalf("origin error=%v handlerCalls=%d", err, handlerCalls)
+	}
+	for _, port := range []string{"44401", "443"} {
+		if !proxy.bypassLocalMITM("vpn.example.test:"+port, process, true) {
+			t.Fatalf("mTLS-incompatible control port %s was not moved to raw TLS passthrough", port)
+		}
+	}
+}
+
+func TestOriginTLSCompatibilityFailureRecognizesClientCertificateErrors(t *testing.T) {
+	for _, err := range []error{
+		errors.New("remote error: tls: bad certificate"),
+		errors.New("remote error: tls: certificate required"),
+		errors.New("tls: unknown CA"),
+		errors.New("unknown certificate authority"),
+		errors.New("certificate verify failed"),
+	} {
+		if !isOriginTLSCompatibilityFailure(err) {
+			t.Errorf("origin error %q was not recognized as TLS incompatibility", err)
+		}
+	}
+	for _, err := range []error{
+		nil,
+		errors.New("connection reset by peer"),
+		errors.New("i/o timeout"),
+	} {
+		if isOriginTLSCompatibilityFailure(err) {
+			t.Errorf("unrelated origin error %q was recognized as TLS incompatibility", err)
+		}
+	}
+}
+
+func TestLocalOriginTransportForwardsWithoutOriginCertificateTrust(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Host != "vpn.example.test:44401" {
+			t.Errorf("origin Host = %q", request.Host)
+		}
+		writer.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(writer, "origin-ok")
+	}))
+	defer origin.Close()
+	originURL, err := url.Parse(origin.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, originPort, err := net.SplitHostPort(originURL.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originURL.Host = net.JoinHostPort("localhost", originPort)
+	process := telemetry.ProcessInfo{
+		PID: 42, Name: "example-agent", AppID: "com.example.control",
+		TeamID:     "EXAMPLETEAM",
+		Executable: "/Applications/ExampleAgent.app/Contents/Resources/bin/agent/example-agent",
+	}
+	bypass := transparent.NewCertificateBypass(time.Hour)
+	incompatibleCalls := 0
+	proxy := &Proxy{
+		config: Config{
+			CertificateBypass: bypass,
+			OriginTLSIncompatibleHandler: func(string, telemetry.ProcessInfo) {
+				incompatibleCalls++
+			},
+		},
+		directHTTPTransport: newLocalOriginTransport(),
+	}
+	request := &http.Request{
+		Method: http.MethodPost,
+		URL:    &url.URL{Scheme: "https", Host: originURL.Host, Path: "/control/login"},
+		Host:   "vpn.example.test:44401",
+		Header: make(http.Header),
+	}
+	response, _, err := proxy.forwardLocalMITMRequest(
+		request,
+		"https",
+		localMITMConnection{
+			target: originURL.Host, destination: originURL.Host,
+			process: process,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusServiceUnavailable || string(body) != "origin-ok" {
+		t.Fatalf("response status=%d body=%q", response.StatusCode, body)
+	}
+	if incompatibleCalls != 0 || bypass.ShouldBypass(process, "vpn.example.test") {
+		t.Fatalf("compatible proxy path recorded incompatibility calls=%d", incompatibleCalls)
 	}
 }
 
@@ -1140,7 +1280,7 @@ func TestReachableGatewayWithoutOriginRelayKeepsCaptureAndForwardsLocally(t *tes
 
 func TestForwardLocalMITMFallbackPreservesLargeRequestBody(t *testing.T) {
 	if raceInstrumentationEnabled {
-		t.Skip("8 MiB request-body preservation throughput is validated without race instrumentation")
+		t.Skip("large request-body preservation throughput is validated without race instrumentation")
 	}
 	payload := append(
 		[]byte(`{"model":"gpt-4.1-mini","input":"`),
@@ -1408,7 +1548,7 @@ func (reader *boundedChunkReadCloser) Read(buffer []byte) (int, error) {
 
 func (reader *boundedChunkReadCloser) Close() error { return nil }
 
-func TestSampleLocalMITMRequestEnforces8MiBBudget(t *testing.T) {
+func TestSampleLocalMITMRequestEnforcesOneMiBRecognitionBudget(t *testing.T) {
 	payload := bytes.Repeat([]byte("b"), localMITMSampleBytes+(64<<10))
 	reader := &boundedChunkReadCloser{
 		reader: bytes.NewReader(payload),

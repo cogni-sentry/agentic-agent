@@ -99,7 +99,7 @@ func TestLocalMITMCapturesDeepSeekWebTurnsAndConversationID(t *testing.T) {
 	}
 }
 
-func TestLocalMITMSSEResponseDoesNotClassifyAIOrEnterGateway(t *testing.T) {
+func TestLocalMITMSSENonAIRequestDoesNotDisableLaterAIRecognition(t *testing.T) {
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(
 		writer http.ResponseWriter,
 		_ *http.Request,
@@ -212,7 +212,7 @@ func TestLocalMITMSSEResponseDoesNotClassifyAIOrEnterGateway(t *testing.T) {
 	}
 	_, _ = io.ReadAll(response.Body)
 	_ = response.Body.Close()
-	if gatewayCalls.Load() != 0 {
-		t.Fatalf("later AI-shaped request was inspected after first non-AI decision: Gateway calls=%d", gatewayCalls.Load())
+	if gatewayCalls.Load() == 0 {
+		t.Fatal("later AI-shaped request was skipped after the earlier non-AI request")
 	}
 }

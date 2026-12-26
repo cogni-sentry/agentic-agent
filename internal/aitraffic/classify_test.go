@@ -387,8 +387,8 @@ func TestReadWebSocketFrameAndReconstructFragmentedMessage(t *testing.T) {
 	}
 }
 
-func TestWebSocketFrameBudgetIsEightMiB(t *testing.T) {
-	const want = 8 << 20
+func TestWebSocketRecognitionContextIsOneMiB(t *testing.T) {
+	const want = 1 << 20
 	if maxWebSocketFrameBytes != want {
 		t.Fatalf("maxWebSocketFrameBytes = %d, want %d", maxWebSocketFrameBytes, want)
 	}
@@ -404,7 +404,7 @@ func TestWebSocketFrameRejectsOversizedPayloadBeforeAllocation(t *testing.T) {
 	}
 }
 
-func TestWebSocketReconstructionCapsInspectionAt8MiB(t *testing.T) {
+func TestWebSocketReconstructionCapsRecognitionAtOneMiB(t *testing.T) {
 	payload := append(
 		[]byte(`{"model":"local-model","messages":[{"role":"user","content":"`),
 		bytes.Repeat([]byte("x"), MaxSessionBytes+4096)...,
@@ -443,7 +443,7 @@ func TestWebSocketReconstructionStopsAtBoundedPrefix(t *testing.T) {
 		}
 	}
 	if !reconstructor.InspectionBudgetExhausted() {
-		t.Fatal("message exceeding 8 MiB did not exhaust the inspection prefix")
+		t.Fatal("message exceeding 1 MiB did not exhaust the recognition prefix")
 	}
 	if prefix := reconstructor.InspectionPrefix(); len(prefix) != MaxSessionBytes {
 		t.Fatalf("prefix length = %d, want %d", len(prefix), MaxSessionBytes)

@@ -129,6 +129,23 @@ func TestAIOutboxDiscardsReportWhoseCaptureWasAlreadyPruned(t *testing.T) {
 	}
 }
 
+func TestScheduledAIOutboxRecoveryIsRateLimited(t *testing.T) {
+	proxy := &Proxy{}
+	recent := time.Now().Add(-time.Second).UnixNano()
+	proxy.aiAuditOutboxTriggered.Store(recent)
+
+	proxy.scheduleAIAuditOutboxRecovery(15 * time.Second)
+	if got := proxy.aiAuditOutboxTriggered.Load(); got != recent {
+		t.Fatalf("outbox recovery was scheduled again within cooldown: got %d want %d", got, recent)
+	}
+
+	proxy.aiAuditOutboxTriggered.Store(0)
+	proxy.scheduleAIAuditOutboxRecovery(15 * time.Second)
+	if got := proxy.aiAuditOutboxTriggered.Load(); got == 0 {
+		t.Fatal("outbox recovery was not scheduled after the cooldown")
+	}
+}
+
 func TestAIAuditOutboxPersistsCaptureLengthSeparatelyFromFullBodyLength(t *testing.T) {
 	store, err := aicapture.New(t.TempDir())
 	if err != nil {

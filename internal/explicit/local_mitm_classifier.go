@@ -17,9 +17,10 @@ const (
 	localMITMDirect
 )
 
-// localMITMSessionClassifier makes the first inspected client request final
-// for the connection/subject. A confirmed non-AI request is relayed without
-// inspecting later requests; a confirmed AI request keeps the session audited.
+// localMITMSessionClassifier allocates one independent 1 MiB recognition
+// context for every request. A non-AI result is not cached across later
+// requests: the same endpoint may carry ordinary control traffic and a model
+// call at different times.
 type localMITMSessionClassifier struct {
 	mu       sync.Mutex
 	requests int
@@ -81,39 +82,10 @@ func (classifier *localMITMSessionClassifier) beginRequest() (
 	}
 	classifier.mu.Lock()
 	defer classifier.mu.Unlock()
-	switch classifier.decision {
-	case localMITMAI:
-		return localMITMInspectionReservation{}, classifier.ai, false
-	case localMITMDirect:
-		return localMITMInspectionReservation{},
-			classifier.budgetExhaustedResult(), false
-	}
-	if classifier.active {
-		// Another HTTP/2 stream owns the remaining shared byte allowance.
-		// Keep this concurrent request on the direct path without deciding the
-		// session from an uninspected payload; the active request will decide.
-		return localMITMInspectionReservation{}, aitraffic.Result{
-			Class:      aitraffic.ClassNonAI,
-			Confidence: aitraffic.ConfidenceConfirmed,
-			Reason:     "concurrent request remains outside the shared session inspection budget",
-		}, false
-	}
-	if classifier.requests >= aitraffic.MaxSessionRequests ||
-		classifier.bytes >= aitraffic.MaxSessionBytes {
-		classifier.decision = localMITMDirect
-		return localMITMInspectionReservation{},
-			classifier.budgetExhaustedResult(), false
-	}
 	classifier.requests++
-	classifier.active = true
-	remaining := aitraffic.MaxSessionBytes - classifier.bytes
-	// Reserve the whole remaining allowance. finish() refunds the unused part
-	// once the body read completes. A concurrent HTTP/2 stream therefore sees
-	// the conservative limit and can never inspect beyond 8 MiB in aggregate.
-	classifier.bytes = aitraffic.MaxSessionBytes
 	return localMITMInspectionReservation{
 		classifier: classifier,
-		reserved:   remaining,
+		reserved:   localMITMSampleBytes,
 		active:     true,
 	}, aitraffic.Result{}, true
 }
@@ -163,26 +135,14 @@ func (reservation *localMITMInspectionReservation) complete(
 	classifier := reservation.classifier
 	classifier.mu.Lock()
 	defer classifier.mu.Unlock()
-	classifier.active = false
 	if result.Class == aitraffic.ClassAI {
 		if result.Provider == "" {
 			result.Provider = host
 		}
-		classifier.decision = localMITMAI
-		classifier.ai = result
 		return result
 	}
-	classifier.bytes -= reservation.reserved - inspected
-	if classifier.bytes < 0 {
-		classifier.bytes = 0
-	}
-	// AI classification is request-driven and final on the first inspected
-	// request. Once the request decision is confirmed non-AI, later
-	// requests on this connection/subject are relayed without further content
-	// inspection. They cannot change the session back to AI.
-	if finalizeNonAI {
-		classifier.decision = localMITMDirect
-	}
+	_ = inspected
+	_ = finalizeNonAI
 	return result
 }
 
@@ -215,7 +175,7 @@ func (classifier *localMITMSessionClassifier) streamInspectionPending() bool {
 	}
 	classifier.mu.Lock()
 	defer classifier.mu.Unlock()
-	return classifier.decision == localMITMUndecided
+	return true
 }
 
 func (classifier *localMITMSessionClassifier) budgetExhaustedResult() aitraffic.Result {

@@ -53,6 +53,52 @@ describe("desktop localization", () => {
       .toBe("protected apps · master switch ");
   });
 
+  it("translates empty, onboarding, and diagnostics states without mixed Chinese", () => {
+    const messages = [
+      "检查未开启",
+      "检查范围",
+      "从未",
+      "未启用",
+      "共 61 个 Skill",
+      "独立 Skill 清点",
+      "还有 61 个 AI 插件等待首次检查",
+      "安全检查发现 6 条需要确认的线索",
+      "Doubao的本机会话已纳入本地安全检查",
+      "DeepSeek Harness（deepseek-harness 进程）",
+      "插件 · 来自 Codex · 1 个技能 · 1 项待检查",
+      "chatgpt-desktop outgoing content matched the “索取隐藏指令” rule",
+      " · 属于 Codex",
+      " · 来自 Codex · 1 个技能 · 1 项待检查",
+      "ChatGPT Desktop、DeepSeek Harness、WorkBuddy、豆包",
+      "0  请求 ·  Observed",
+      "1  个 AI 域名",
+      " · 1 个技能",
+      " · 1 项待检查",
+      "请求 ·",
+      "AI 自动检查暂时没开启",
+      "继续正常使用 AI 应用。检测到活动后会显示在这里。",
+      "目前没有需要你处理的安全线索",
+      "完整清点尚未完成，当前显示 0 不代表本机没有 AI 应用。清点结束后结果会自动更新。",
+      "流量接管已安全回退为直连，其他应用目前不会经过 Guard；本机代理仍可用，但请勿把当前状态当作完整保护。",
+      "尚未发现正在使用的 AI",
+      "本机网络层接管未启用；当前仅使用显式代理路径。",
+      "Skill 扫描引擎",
+      "立即扫描",
+      "手动扫描",
+      "当前为手动模式。保存地址或发现新 Skill 都不会自动上传，只有点击“立即扫描”才会开始。",
+      "扫描引擎正在限速，这不是扫描异常",
+      "由管理平台统一扫描",
+      "风险告警",
+      "这些插件已经找到，但还没有手动触发扫描，所以暂时不能判断是否安全。",
+      "Skill 扫描默认不会自动运行。请在“检查与修复”配置扫描引擎后点击“立即扫描”。",
+      "0 ms后",
+      "预算 ≤ 10%，Guard 进程平均值",
+    ];
+    for (const message of messages) {
+      expect(translateText(message, "en-US"), message).not.toMatch(/[\u3400-\u9fff]/);
+    }
+  });
+
   it("switches and persists the selected language", () => {
     expect(readLocale()).toBe("zh-CN");
     setLocale("en-US");

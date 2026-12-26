@@ -89,6 +89,7 @@ type Engine struct {
 	lowImpact          bool
 	dedicatedCPUBudget bool
 	cpuBudgetPercent   float64
+	disableCPUPacing   bool
 }
 
 func (e *Engine) SetLowImpact(enabled bool) {
@@ -117,6 +118,26 @@ func (e *Engine) SetCPUBudgetPercent(percent float64) {
 	if e != nil {
 		e.cpuBudgetPercent = percent
 	}
+}
+
+// SetCPUPacingDisabled disables cooperative CPU pacing without disabling
+// low-impact scanner behavior. One-shot user scans use this when no optional
+// CPU budget was requested.
+func (e *Engine) SetCPUPacingDisabled(disabled bool) {
+	if e != nil {
+		e.disableCPUPacing = disabled
+	}
+}
+
+func (e *Engine) cpuPacer() *cpuPacer {
+	if e == nil {
+		return nil
+	}
+	return newCPUPacer(
+		e.lowImpact && !e.disableCPUPacing,
+		e.dedicatedCPUBudget,
+		e.cpuBudgetPercent,
+	)
 }
 
 // SetExecutionPolicy configures search directories, target home metadata scope,
@@ -282,7 +303,7 @@ func (e *Engine) Run() (*Result, error) {
 // RunContext executes a full discovery pass and stops starting new scan
 // phases once the caller's timeout or cancellation takes effect.
 func (e *Engine) RunContext(ctx context.Context) (*Result, error) {
-	pacer := newCPUPacer(e.lowImpact, e.dedicatedCPUBudget, e.cpuBudgetPercent)
+	pacer := e.cpuPacer()
 	e.fileScanner.SetCPUPacer(func(ctx context.Context) { pacer.pace(ctx, 0) })
 	e.processScanner.SetCPUPacer(func(ctx context.Context) { pacer.pace(ctx, 0) })
 	defer e.fileScanner.SetCPUPacer(nil)
@@ -596,7 +617,7 @@ func (e *Engine) RunProcessOnlyContext(ctx context.Context, base *Result) (*Resu
 		return e.Run()
 	}
 	started := time.Now()
-	pacer := newCPUPacer(e.lowImpact, e.dedicatedCPUBudget, e.cpuBudgetPercent)
+	pacer := e.cpuPacer()
 	e.processScanner.SetCPUPacer(func(ctx context.Context) { pacer.pace(ctx, 0) })
 	defer e.processScanner.SetCPUPacer(nil)
 
@@ -773,7 +794,7 @@ func (e *Engine) RunBootstrapProcessesContext(ctx context.Context) (*Result, err
 	// refresh. Put that pass under the same cumulative CPU pacer; otherwise
 	// low-impact mode still produces a one-minute startup CPU spike before
 	// RunProcessOnlyContext installs its own pacer.
-	pacer := newCPUPacer(e.lowImpact, e.dedicatedCPUBudget, e.cpuBudgetPercent)
+	pacer := e.cpuPacer()
 	e.fileScanner.SetCPUPacer(func(ctx context.Context) { pacer.pace(ctx, 0) })
 	defer e.fileScanner.SetCPUPacer(nil)
 	fileAgents, fileIssues := e.fileScanner.ScanQuickWithDiagnostics(ctx, e.rules.Agents)

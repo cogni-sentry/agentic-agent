@@ -2,6 +2,7 @@ package explicit
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -165,13 +166,58 @@ func writeTestCaptureChunk(
 	})
 }
 
+func TestUploadAICaptureUsesImmutableFileLength(t *testing.T) {
+	body := []byte("complete-capture-content")
+	sum := sha256.Sum256(body)
+	path := filepath.Join(t.TempDir(), "capture.bin")
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var uploadedTotal string
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != protocol.PathAICapture {
+			http.NotFound(writer, request)
+			return
+		}
+		data, err := io.ReadAll(request.Body)
+		if err != nil {
+			t.Errorf("read capture: %v", err)
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		uploadedTotal = request.Header.Get(protocol.HeaderAICaptureTotal)
+		captured := map[string][]byte{}
+		writeTestCaptureChunk(t, writer, request, data, &sync.Mutex{}, captured)
+	}))
+	defer gateway.Close()
+
+	proxy := newAIAuditTestProxyUnready(t, gateway, gateway)
+	if err := proxy.uploadLocalAICapture(
+		context.Background(),
+		http.Header{},
+		"capture-id",
+		protocol.AIAuditPhaseRequest,
+		path,
+		hex.EncodeToString(sum[:]),
+		// The response report previously reused the compressed wire length
+		// here while pointing at the decoded immutable request capture.
+		int64(len(body)-7),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if uploadedTotal != strconv.Itoa(len(body)) {
+		t.Fatalf("uploaded capture total = %q, want immutable file length %d",
+			uploadedTotal, len(body))
+	}
+}
+
 func TestLargeInlineDecisionUploadsCompleteResponseBeforeAudit(t *testing.T) {
 	if raceInstrumentationEnabled {
 		t.Skip("large capture throughput is validated without race instrumentation")
 	}
 	responseBody := `{"model":"large-model","choices":[{"message":{"role":"assistant","content":"` +
 		strings.Repeat("complete-response-text ", 450_000) +
-		`sk-proj-abcdefghijklmnop1234"}}]}`
+		`sk-TESTFIXTURE00000000000000"}}]}`
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(writer, responseBody)
@@ -271,7 +317,7 @@ func TestLargeRequestIsStoredBeforeForwardAndReportedByCapture(t *testing.T) {
 	}
 	payload := `{"model":"large-model","messages":[{"role":"user","content":"` +
 		strings.Repeat("complete-request-text ", 450_000) +
-		`sk-proj-abcdefghijklmnop1234"}]}`
+		`sk-TESTFIXTURE00000000000000"}]}`
 	var deliveredToOrigin string
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		body, err := io.ReadAll(request.Body)
@@ -352,7 +398,7 @@ func TestLargeRequestIsStoredBeforeForwardAndReportedByCapture(t *testing.T) {
 }
 
 func TestLocalRequestRegexMatchesReportedTextBeforePreviewRedaction(t *testing.T) {
-	const secret = "sk-proj-abcdefghijklmnop1234"
+	const secret = "sk-TESTFIXTURE00000000000000"
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(writer, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)

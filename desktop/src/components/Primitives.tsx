@@ -183,7 +183,7 @@ export function Pagination({
     : `第 ${safePage} / ${safePages} 页`;
   return (
     <div className="pagination" data-testid={testId}>
-      <span className="pagination-total" data-i18n-skip>
+      <span className="pagination-total">
         {totalLabel}
       </span>
       <label>

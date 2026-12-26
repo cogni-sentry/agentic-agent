@@ -80,7 +80,7 @@ func TestLocalMITMStopsInspectingAfterSixRequests(t *testing.T) {
 	}
 }
 
-func TestLocalMITMDoesNotInspectPast8MiBBodyPrefix(t *testing.T) {
+func TestLocalMITMDoesNotRecognizePastOneMiBBodyPrefix(t *testing.T) {
 	lateBody := append(
 		[]byte(`{"operation":"upload","padding":"`),
 		bytes.Repeat([]byte("x"), aitraffic.MaxSessionBytes)...,
@@ -141,13 +141,13 @@ func TestLocalMITMDoesNotInspectPast8MiBBodyPrefix(t *testing.T) {
 		t.Fatalf("direct body length = %d, want %d", len(directBody), len(lateBody))
 	}
 	if gatewayCalls.Load() != 0 {
-		t.Fatalf("Gateway received %d requests whose AI schema was past 8 MiB", gatewayCalls.Load())
+		t.Fatalf("Gateway received %d requests whose AI schema was past the 1 MiB recognition context", gatewayCalls.Load())
 	}
 }
 
-func TestLocalMITMProxiesLargeMessageWhenSchemaIsInsideFirst8MiB(t *testing.T) {
+func TestLocalMITMProxiesLargeMessageWhenSchemaIsInsideRecognitionContext(t *testing.T) {
 	if raceInstrumentationEnabled {
-		t.Skip("8 MiB regex throughput is validated without race instrumentation")
+		t.Skip("large regex throughput is validated without race instrumentation")
 	}
 	largeBody := append(
 		[]byte(`{"model":"deepseek-chat","messages":[{"role":"user","content":"`),
@@ -233,9 +233,9 @@ func TestLocalMITMProxiesLargeMessageWhenSchemaIsInsideFirst8MiB(t *testing.T) {
 	}
 }
 
-func TestAIPairCaptureUsesBoundedRequestAfterClassification(t *testing.T) {
+func TestAIPairCaptureIncludesMessagesBeyondRecognitionContext(t *testing.T) {
 	if raceInstrumentationEnabled {
-		t.Skip("8 MiB bounded capture throughput is validated without race instrumentation")
+		t.Skip("large complete-message capture throughput is validated without race instrumentation")
 	}
 	var body bytes.Buffer
 	body.WriteString(`{"model":"deepseek-chat","stream":true,"messages":[{"role":"developer","content":"`)
@@ -326,8 +326,8 @@ func TestAIPairCaptureUsesBoundedRequestAfterClassification(t *testing.T) {
 		t.Fatal("captured request messages are empty")
 	}
 	last := messages[len(messages)-1]
-	if last.Role != "developer" || strings.Contains(last.Content, "最后一条真实用户消息") {
-		t.Fatalf("payload beyond the 8 MiB classification boundary leaked into preview = %#v", last)
+	if last.Role != "user" || !strings.Contains(last.Content, "最后一条真实用户消息") {
+		t.Fatalf("complete AI analysis omitted content beyond the 1 MiB recognition context = %#v", last)
 	}
 	responseText := content.ResponseStructure.Messages
 	if len(responseText) != 1 || responseText[0].Content != "完整响应" {

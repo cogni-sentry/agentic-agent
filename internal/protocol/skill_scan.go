@@ -79,17 +79,18 @@ type SkillScanResult struct {
 }
 
 type SkillScanStatusUpdate struct {
-	TerminalID   string     `json:"terminal_id"`
-	SkillID      string     `json:"skill_id"`
-	Digest       string     `json:"digest,omitempty"`
-	Status       string     `json:"status"`
-	RiskLevel    string     `json:"risk_level,omitempty"`
-	RiskScore    int        `json:"risk_score,omitempty"`
-	Summary      string     `json:"summary,omitempty"`
-	Error        string     `json:"error,omitempty"`
-	Message      string     `json:"message,omitempty"`
-	ArchiveBytes int64      `json:"archive_bytes,omitempty"`
-	ScannedAt    *time.Time `json:"scanned_at,omitempty"`
+	TerminalID   string             `json:"terminal_id"`
+	SkillID      string             `json:"skill_id"`
+	Digest       string             `json:"digest,omitempty"`
+	Status       string             `json:"status"`
+	RiskLevel    string             `json:"risk_level,omitempty"`
+	RiskScore    int                `json:"risk_score,omitempty"`
+	Summary      string             `json:"summary,omitempty"`
+	Error        string             `json:"error,omitempty"`
+	Message      string             `json:"message,omitempty"`
+	ArchiveBytes int64              `json:"archive_bytes,omitempty"`
+	Findings     []SkillScanFinding `json:"findings,omitempty"`
+	ScannedAt    *time.Time         `json:"scanned_at,omitempty"`
 }
 
 func SkillID(terminalID, agentID, path string) string {

@@ -197,6 +197,17 @@ _agenticguard_check_certs_present() {
     done
 }
 
+_agenticguard_check_certs_trusted() {
+    local keychain="$1"
+    shift 2
+    local cert_file
+
+    for cert_file in "$@"; do
+        "$AGENTICGUARD_SECURITY_BIN" verify-cert \
+            -c "$cert_file" -p ssl -l -L -k "$keychain" >/dev/null 2>&1 || return 1
+    done
+}
+
 agenticguard_certificate_fingerprints() {
     local certificate="$1"
     local directory certificate_file
@@ -237,7 +248,7 @@ _agenticguard_install_resolved_certs() {
     local system="$3"
     local added_record_file="$4"
     shift 5
-    local existing cert_file sha256 sha1
+    local existing cert_file sha256 sha1 present
     local added_sha1s=()
     local arguments=(
         add-trusted-cert
@@ -254,22 +265,33 @@ _agenticguard_install_resolved_certs() {
             agenticguard_delete_certificate_sha1s "$keychain" ${added_sha1s[@]+"${added_sha1s[@]}"}
             return 1
         fi
+        present=false
         if agenticguard_sha256_in_keychain_output "$sha256" "$existing"; then
-            continue
+            present=true
+            if _agenticguard_check_certs_trusted "$keychain" -- "$cert_file"; then
+                continue
+            fi
         fi
         if ! sha1="$(agenticguard_certificate_sha1 "$cert_file")"; then
             agenticguard_delete_certificate_sha1s "$keychain" ${added_sha1s[@]+"${added_sha1s[@]}"}
             return 1
         fi
         if "$AGENTICGUARD_SECURITY_BIN" "${arguments[@]}" -k "$keychain" "$cert_file"; then
-            added_sha1s+=("$sha1")
+            # An existing certificate may have been imported by an interrupted
+            # install without its trust settings. Repair that state by running
+            # add-trusted-cert again, but never remove a pre-existing item as
+            # rollback for this invocation.
+            if [[ "$present" == "false" ]]; then
+                added_sha1s+=("$sha1")
+            fi
         else
             local status=$?
             agenticguard_delete_certificate_sha1s "$keychain" ${added_sha1s[@]+"${added_sha1s[@]}"}
             return "$status"
         fi
     done
-    if ! _agenticguard_check_certs_present "$name" "$keychain" -- "$@"; then
+    if ! _agenticguard_check_certs_present "$name" "$keychain" -- "$@" ||
+        ! _agenticguard_check_certs_trusted "$keychain" -- "$@"; then
         agenticguard_delete_certificate_sha1s "$keychain" ${added_sha1s[@]+"${added_sha1s[@]}"}
         return 1
     fi

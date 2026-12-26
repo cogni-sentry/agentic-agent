@@ -109,7 +109,11 @@ func runInstall(arguments []string) (returnErr error) {
 	installCA := flags.Bool("install-ca", true, "install the MITM CA into the macOS trust store")
 	caScope := flags.String("ca-scope", "auto", "MITM CA trust scope: auto, system, or user")
 	caKeychain := flags.String("ca-keychain", "", "custom keychain for MITM CA trust installation")
-	appID := flags.String("app-id", "", "target application signing identifier")
+	appID := flags.String(
+		"app-id",
+		"",
+		"AgenticGuard management identity for audit attribution; never used as a process identity fallback",
+	)
 	teamID := flags.String("team-id", "", "target application team identifier")
 	processPath := flags.String("process-path", "", "target executable path")
 	terminalID := flags.String("terminal-id", "", "stable terminal identity used by gateway management")

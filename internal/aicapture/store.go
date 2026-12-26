@@ -112,11 +112,15 @@ func (store *Store) Write(id string, source io.Reader) (Capture, error) {
 		}
 		return existingCapture, nil
 	}
+	// Reclaim expired/orphaned captures before publishing this complete body.
+	// Pruning after publication can delete the just-written, not-yet-referenced
+	// capture when older outbox-referenced captures already exceed the soft
+	// cache limit, breaking complete-message inspection and reporting.
+	store.pruneCaptures(time.Now().UTC())
 	if err := os.Rename(partPath, capture.Path); err != nil {
 		return Capture{}, fmt.Errorf("publish AI capture: %w", err)
 	}
 	cleanup = false
-	store.pruneCaptures(time.Now().UTC())
 	return capture, nil
 }
 

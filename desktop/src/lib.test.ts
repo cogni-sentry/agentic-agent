@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { aggregateActivity, assetKind, assetKindCounts, formatBytes, formatDuration, guardLabel, inventoryAssetCount, networkCoverage, paginateItems, policySimulation, processLabel, proxyReadiness, relativeTime, sessionActorLabel, sessionClassLabel, sessionModeLabel, sessionRequest, sessionRouteLabel, sessionTarget, sortBy } from "./lib";
+import { aggregateActivity, assetKind, assetKindCounts, formatBytes, formatClock, formatDuration, formatTime, guardLabel, inventoryAssetCount, localMITMTrustReady, networkCoverage, paginateItems, policySimulation, processLabel, proxyReadiness, relativeTime, sessionActorLabel, sessionClassLabel, sessionModeLabel, sessionRequest, sessionRouteLabel, sessionTarget, sortBy } from "./lib";
 import type { Asset, Session, Snapshot } from "./types";
 
 const asset = (category: string, assetClass: string): Asset => ({
@@ -82,6 +82,9 @@ describe("desktop view model", () => {
   it("keeps locale-sensitive display values in canonical Chinese for reversible localization", () => {
     expect(formatDuration(3_725_000)).toBe("1 时 2 分");
     expect(relativeTime(new Date(Date.now() - 16_000).toISOString())).toBe("16 秒前");
+    expect(relativeTime("0001-01-01T00:00:00Z")).toBe("从未");
+    expect(formatTime("0001-01-01T00:00:00Z")).toBe("—");
+    expect(formatClock("0001-01-01T00:00:00Z")).toBe("—");
   });
 
   it("uses a readable process name when the display name is missing", () => {
@@ -147,6 +150,38 @@ describe("desktop view model", () => {
       network_intercept: { configured: true, enabled: true, running: false, ready: false, state: "degraded", ipv6: false },
     } as unknown as Snapshot;
     expect(guardLabel(snapshot)).toEqual({ label: "正在接管流量", tone: "warn" });
+  });
+
+  it("blocks readiness and surfaces an explicit error when the MITM root is not trusted", () => {
+    const snapshot = {
+      guard: { proxy_enabled: true, ready: true },
+      gateway: { configured: false },
+      network_intercept: { configured: true, enabled: true, ready: true, state: "ready" },
+      local_mitm: {
+        supported: true,
+        ready: false,
+        certificate_trusted: false,
+        state: "untrusted",
+        message: "终端 MITM 根证书未受系统信任",
+      },
+      processes: [{ proxy_enabled: true, observed: true, running: true }],
+      domains: [],
+    } as unknown as Snapshot;
+    expect(localMITMTrustReady(snapshot)).toBe(false);
+    expect(proxyReadiness(snapshot)).toMatchObject({ ready: false });
+    expect(guardLabel(snapshot)).toEqual({ label: "MITM 证书异常", tone: "bad" });
+  });
+
+  it("keeps older snapshots compatible when MITM trust status is absent", () => {
+    const snapshot = {
+      guard: { proxy_enabled: true, ready: true },
+      gateway: { configured: false },
+      network_intercept: { configured: true, enabled: true, ready: true, state: "ready" },
+      processes: [{ proxy_enabled: true, observed: true, running: true }],
+      domains: [],
+    } as unknown as Snapshot;
+    expect(localMITMTrustReady(snapshot)).toBe(true);
+    expect(guardLabel(snapshot)).toEqual({ label: "独立模式 · 本地保护", tone: "good" });
   });
 
   it("does not call the Guard loopback proxy a working system-wide protection after PF rolls back", () => {

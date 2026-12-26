@@ -699,7 +699,7 @@ func (manager *Manager) publishWorker(request publishRequest) {
 			manager.publishMu.Unlock()
 			continue
 		}
-		syncContext, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		syncContext, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		err := manager.publisher.PublishAssetInventory(syncContext, request.assets, request.scannedAt)
 		cancel()
 		if err != nil {

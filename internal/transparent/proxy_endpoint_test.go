@@ -6,7 +6,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -145,6 +147,41 @@ func TestNormalizeLocalProxyEndpointsRejectsOriginAddresses(t *testing.T) {
 	}
 	if _, ok := endpoints["127.0.0.1:7890"]; !ok {
 		t.Fatalf("normalized endpoints = %v", endpoints)
+	}
+}
+
+func TestBridgeUsesDynamicLocalProxyEndpointMatcher(t *testing.T) {
+	const dynamicEndpoint = "127.0.0.1:7891"
+	var enabled atomic.Bool
+	var calls atomic.Int32
+	bridge, err := NewBridge(BridgeConfig{
+		GuardSocket: filepath.Join(t.TempDir(), "unused.sock"),
+		Resolver:    staticResolver{target: dynamicEndpoint},
+		IsLocalProxyEndpoint: func(endpoint string) bool {
+			calls.Add(1)
+			return enabled.Load() && endpoint == dynamicEndpoint
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bridge.isLocalProxy("localhost:7891") {
+		t.Fatal("disabled dynamic endpoint was treated as a local proxy")
+	}
+	enabled.Store(true)
+	if !bridge.isLocalProxy("localhost:7891") {
+		t.Fatal("newly enabled dynamic endpoint was not recognized")
+	}
+	enabled.Store(false)
+	if bridge.isLocalProxy("127.0.0.1:7891") {
+		t.Fatal("removed dynamic endpoint remained active")
+	}
+	before := calls.Load()
+	if bridge.isLocalProxy("10.0.0.8:7891") {
+		t.Fatal("non-loopback address was treated as a local proxy")
+	}
+	if calls.Load() != before {
+		t.Fatal("dynamic matcher received a non-loopback target")
 	}
 }
 

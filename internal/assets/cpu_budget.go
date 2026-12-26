@@ -25,14 +25,13 @@ type CPUBudget struct {
 }
 
 func NewCPUBudget(percent float64) *CPUBudget {
-	if percent <= 0 {
-		percent = DefaultCPUBudgetPercent
-	}
 	budget := &CPUBudget{
-		targetPercent: percent * cpuBudgetSafetyFactor,
-		readCPU:       ProcessCPUSeconds,
-		now:           time.Now,
-		wait:          waitCPUContext,
+		readCPU: ProcessCPUSeconds,
+		now:     time.Now,
+		wait:    waitCPUContext,
+	}
+	if percent > 0 {
+		budget.targetPercent = percent * cpuBudgetSafetyFactor
 	}
 	budget.Reset()
 	return budget

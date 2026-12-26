@@ -6,6 +6,19 @@ import (
 	"time"
 )
 
+func TestValidateAssetScanCPUBudgetMatchesGuardCeiling(t *testing.T) {
+	for _, percent := range []float64{0, 3, 10} {
+		if err := validateAssetScanCPUBudget(percent); err != nil {
+			t.Fatalf("CPU budget %.1f rejected: %v", percent, err)
+		}
+	}
+	for _, percent := range []float64{-0.1, 10.1} {
+		if err := validateAssetScanCPUBudget(percent); err == nil {
+			t.Fatalf("CPU budget %.1f was accepted", percent)
+		}
+	}
+}
+
 func TestWatchAssetScanParentCancelsWhenDesktopExits(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

@@ -41,14 +41,13 @@ const (
 	// aitraffic. This smaller limit only stops broken readers that repeatedly
 	// return (0, nil) without making data progress.
 	localMITMSampleNoProgressReads = 6
-	localMITMSampleBytes           = 8 << 20
-	localMITMRequestCaptureBytes   = 8 << 20
-	// Large provider histories are captured to disk first. Inspecting up to
-	// this bounded size recovers the stable session and an incremental delta
-	// without keeping the original multi-megabyte request in memory.
-	localAIAuditPostCaptureInspectBytes = 32 << 20
-	localMITMResponseSampleBytes        = 8 << 20
-	localMITMResponseDecodeBytes        = 8 << 20
+	// AI recognition uses at most 1 MiB. Larger AI bodies continue through
+	// complete capture, local persistence, rule checking and incremental
+	// reporting after classification; this value is never an analysis cap.
+	localMITMSampleBytes         = 1 << 20
+	localMITMRequestCaptureBytes = 8 << 20
+	localMITMResponseSampleBytes = 1 << 20
+	localMITMResponseDecodeBytes = 1 << 20
 	// A loopback VPN/enterprise proxy can accept an HTTP request and then stop
 	// responding. Bound only idempotent requests so a stuck local route can
 	// fall back to a directly reachable origin instead of leaving pages loading.
@@ -159,7 +158,14 @@ func newLocalOriginTransport() *http.Transport {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 0,
 		TLSClientConfig: &tls.Config{
-			MinVersion:         tls.VersionTLS12,
+			MinVersion: tls.VersionTLS12,
+			// Guard is a privacy-preserving proxy, not an origin PKI
+			// authority. The client still validates the terminal-local MITM
+			// certificate, while the origin leg preserves TLS, SNI, ALPN and
+			// application bytes without rejecting legacy or mismatched origin
+			// certificates. Enforcing origin trust here turns working
+			// enterprise connections into synthetic 502 responses.
+			InsecureSkipVerify: true,
 			ClientSessionCache: tls.NewLRUClientSessionCache(256),
 		},
 	}
@@ -467,8 +473,26 @@ func isClientMITMRejection(err error) bool {
 // working connection into a synthetic 502. Record the evidence through the
 // adaptive bypass handler and preserve raw TLS for later retry connections.
 func isOriginTLSCompatibilityFailure(err error) bool {
+	if err == nil {
+		return false
+	}
 	var verificationError *tls.CertificateVerificationError
-	return errors.As(err, &verificationError)
+	if errors.As(err, &verificationError) {
+		return true
+	}
+	var alert tls.AlertError
+	if errors.As(err, &alert) {
+		switch uint8(alert) {
+		case 42, 48, 49, 116: // bad certificate, unknown CA, access denied, certificate required
+			return true
+		}
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "remote error: tls: bad certificate") ||
+		strings.Contains(message, "unknown ca") ||
+		strings.Contains(message, "unknown certificate authority") ||
+		strings.Contains(message, "certificate required") ||
+		strings.Contains(message, "certificate verify failed")
 }
 
 func (p *Proxy) serveLocalMITMHTTP1(
@@ -1014,7 +1038,7 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		if incrementPlan != nil {
 			// Incremental plans replace the full request with only the
 			// messages appended to the baseline.
-			requestAnalysisBody = requestAuditBody
+			requestAnalysisBody = incrementPlan.analysisBody
 			requestAnalysisTruncated = requestAuditTruncated
 			requestAnalysisDecoded = true
 		}
@@ -1108,6 +1132,31 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				request.Header.Set(protocol.HeaderChatSessionID, sessionID)
 			}
 		}
+		if incrementPlan == nil && incrementInspection != nil {
+			if plan, ok := p.acquireAIRequestLedgerPlan(
+				incrementInspection, classification,
+			); ok {
+				incrementPlan = &plan
+				incrementPending = true
+				incrementStateKey = plan.stateKey
+				requestAuditBody = plan.body
+				requestAuditIncremental = plan.incremental
+				requestAuditMessageCount = plan.messageCount
+				requestAuditDeltaStateKey = plan.stateKey
+				requestAuditTruncated = false
+				requestAnalysisBody = plan.analysisBody
+				requestAnalysisTruncated = false
+				requestAnalysisDecoded = true
+				if strings.TrimSpace(
+					request.Header.Get(protocol.HeaderChatSessionID),
+				) == "" && incrementInspection.sessionID != "" {
+					request.Header.Set(
+						protocol.HeaderChatSessionID,
+						incrementInspection.sessionID,
+					)
+				}
+			}
+		}
 		reason := ""
 		if captureErr != nil {
 			reason = "request_capture_error"
@@ -1115,26 +1164,34 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 			reason = "request_capture_truncated"
 		}
 		requestMatchHeaders := localAIAuditHeaders(request.Header)
-		requestMatchBody, requestDecodeErr := decodeLocalAIReportBody(
-			requestAuditBody, requestMatchHeaders,
-		)
-		if requestDecodeErr != nil {
-			reason = "request_decode_unavailable"
-		}
-		requestMatchComplete := !requestAuditTruncated &&
-			captureErr == nil && requestDecodeErr == nil
-		requestMatchSHA256 := ""
-		if requestMatchComplete {
-			requestMatchSHA256 = localContentSHA256(requestMatchBody)
-		}
-		result := localAIReportRegexResult(
-			flowID+":request", aimatch.DirectionRequest, aiProtocol,
-			requestMatchBody, nil, requestMatchHeaders, nil, 0,
-			requestMatchComplete, reason, requestMatchSHA256,
-		)
-		requestRegexResult = &result
-		if p.config.Telemetry != nil {
-			p.config.Telemetry.SetAIRequestMatch(flowID, &result)
+		analysisRequired := incrementPlan == nil ||
+			len(incrementPlan.analysisIDs) > 0
+		if analysisRequired {
+			requestMatchBody, requestDecodeErr := decodeLocalAIReportBody(
+				requestAnalysisBody, requestMatchHeaders,
+			)
+			if requestDecodeErr != nil {
+				reason = "request_decode_unavailable"
+			}
+			requestMatchComplete := !requestAuditTruncated &&
+				captureErr == nil && requestDecodeErr == nil
+			requestMatchSHA256 := ""
+			if requestMatchComplete {
+				requestMatchSHA256 = localContentSHA256(requestMatchBody)
+			}
+			result := localAIReportRegexResult(
+				flowID+":request", aimatch.DirectionRequest, aiProtocol,
+				requestMatchBody, nil, requestMatchHeaders, nil, 0,
+				requestMatchComplete, reason, requestMatchSHA256,
+			)
+			requestRegexResult = &result
+			if p.config.Telemetry != nil {
+				p.config.Telemetry.SetAIRequestMatch(flowID, &result)
+			}
+			if incrementPlan != nil &&
+				result.Status == aimatch.CoverageComplete {
+				p.markAIRequestMessagesAnalyzed(*incrementPlan)
+			}
 		}
 		if requestAuditTruncated && captureErr == nil {
 			restoredBody, capturedRequest, captured, captureErr :=
@@ -1157,46 +1214,57 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				requestAuditCaptureID = capturedRequest.ID
 				requestAuditCaptureFile = capturedRequest.Path
 				requestAuditCaptureSHA256 = capturedRequest.SHA256
-				if capturedRequest.Bytes <= localAIAuditPostCaptureInspectBytes {
-					inspectedBody, readErr := os.ReadFile(capturedRequest.Path)
-					if readErr != nil {
-						log.Printf(
-							"read captured AI request for inspection flow=%q: %v",
-							flowID, readErr,
-						)
-					} else {
-						if incrementInspection == nil {
-							incrementInspection, _ =
-								inspectDecodedAIRequestIncrementWithIdentity(
-									request, host, inspectedBody, sessionIdentity,
-								)
+				inspectedBody, readErr := os.ReadFile(capturedRequest.Path)
+				if readErr != nil {
+					log.Printf(
+						"read captured AI request for inspection flow=%q: %v",
+						flowID, readErr,
+					)
+				} else {
+					if incrementInspection == nil {
+						incrementInspection, _ =
+							inspectDecodedAIRequestIncrementWithIdentity(
+								request, host, inspectedBody, sessionIdentity,
+							)
+					}
+					if chatSessionID == "" {
+						if incrementInspection != nil {
+							chatSessionID = incrementInspection.sessionID
 						}
 						if chatSessionID == "" {
-							if incrementInspection != nil {
-								chatSessionID = incrementInspection.sessionID
-							}
-							if chatSessionID == "" {
-								chatSessionID = deriveAIChatSessionID(
-									request, host, inspectedBody, sessionIdentity,
-								)
-							}
+							chatSessionID = deriveAIChatSessionID(
+								request, host, inspectedBody, sessionIdentity,
+							)
 						}
-						if !incrementPending && incrementInspection != nil {
-							if plan, ok := p.tryAcquireAIIncrementalRequest(
-								incrementInspection,
-							); ok {
-								incrementPlan = &plan
-								incrementPending = true
-								incrementStateKey = plan.stateKey
-								requestAuditBody = plan.body
-								requestAuditIncremental = plan.incremental
-								requestAuditMessageCount = plan.messageCount
-								requestAuditDeltaStateKey = plan.stateKey
-								requestAuditTruncated = false
+					}
+					if !incrementPending && incrementInspection != nil {
+						if plan, ok := p.acquireAIRequestLedgerPlan(
+							incrementInspection, classification,
+						); ok {
+							incrementPlan = &plan
+							incrementPending = true
+							incrementStateKey = plan.stateKey
+							requestAuditIncremental = plan.incremental
+							requestAuditMessageCount = plan.messageCount
+							requestAuditDeltaStateKey = plan.stateKey
+							requestAuditTruncated = false
+							if !plan.hasReport || plan.incremental {
+								_ = os.Remove(capturedRequest.Path)
 								requestAuditCaptureID = ""
 								requestAuditCaptureFile = ""
 								requestAuditCaptureSHA256 = ""
+								requestAuditCaptureBytes = 0
+								requestAuditBody = plan.body
+							} else {
+								// The complete request is already retained as the
+								// report capture. Sending both the capture identity
+								// and an inline copy is rejected by the platform and
+								// needlessly duplicates a large payload.
+								requestAuditBody = nil
 							}
+							requestAnalysisBody = plan.analysisBody
+							requestAnalysisTruncated = false
+							requestAnalysisDecoded = true
 						}
 					}
 				}
@@ -1223,21 +1291,41 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 						)
 					}
 				}
-				capture := aimatch.Capture{
-					ID: flowID + ":request", Direction: aimatch.DirectionRequest,
-					Protocol: aiProtocol, ContentType: request.Header.Get("Content-Type"),
-					Complete:      true,
-					ContentSHA256: capturedRequest.SHA256,
-				}
-				if result, matchErr := analyzeLocalAICaptureRegex(
-					capturedRequest.Path, capture, requestMatchHeaders, nil, 0,
-				); matchErr == nil {
-					if p.config.Telemetry != nil {
-						p.config.Telemetry.SetAIRequestMatch(flowID, &result)
+				if incrementPlan != nil {
+					if len(incrementPlan.analysisIDs) > 0 {
+						analysisHeaders := localAIAuditHeaders(request.Header)
+						delete(analysisHeaders, "Content-Encoding")
+						delete(analysisHeaders, "Content-Length")
+						result := localAIReportRegexResult(
+							flowID+":request", aimatch.DirectionRequest, aiProtocol,
+							incrementPlan.analysisBody, nil, analysisHeaders,
+							nil, 0, true, "", localContentSHA256(incrementPlan.analysisBody),
+						)
+						if p.config.Telemetry != nil {
+							p.config.Telemetry.SetAIRequestMatch(flowID, &result)
+						}
+						requestRegexResult = &result
+						if result.Status == aimatch.CoverageComplete {
+							p.markAIRequestMessagesAnalyzed(*incrementPlan)
+						}
 					}
-					requestRegexResult = &result
 				} else {
-					log.Printf("stream complete AI request for local match flow=%q failed: %v", flowID, matchErr)
+					capture := aimatch.Capture{
+						ID: flowID + ":request", Direction: aimatch.DirectionRequest,
+						Protocol: aiProtocol, ContentType: request.Header.Get("Content-Type"),
+						Complete:      true,
+						ContentSHA256: capturedRequest.SHA256,
+					}
+					if result, matchErr := analyzeLocalAICaptureRegex(
+						capturedRequest.Path, capture, requestMatchHeaders, nil, 0,
+					); matchErr == nil {
+						if p.config.Telemetry != nil {
+							p.config.Telemetry.SetAIRequestMatch(flowID, &result)
+						}
+						requestRegexResult = &result
+					} else {
+						log.Printf("stream complete AI request for local match flow=%q failed: %v", flowID, matchErr)
+					}
 				}
 			}
 		}
@@ -1246,12 +1334,28 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 			requestAuditTruncated = true
 		}
 		if !incrementPending && incrementInspection != nil {
-			incrementStateKey, requestAuditMessageCount =
-				p.reserveFullAIAuditBaseline(incrementInspection, classification)
-			if incrementStateKey != "" {
+			if plan, ok := p.acquireAIRequestLedgerPlan(
+				incrementInspection, classification,
+			); ok {
+				incrementPlan = &plan
 				incrementPending = true
-				requestAuditDeltaStateKey = incrementStateKey
-				requestAuditIncremental = false
+				incrementStateKey = plan.stateKey
+				requestAuditBody = plan.body
+				requestAuditIncremental = plan.incremental
+				requestAuditMessageCount = plan.messageCount
+				requestAuditDeltaStateKey = plan.stateKey
+				requestAuditTruncated = false
+				requestAnalysisBody = plan.analysisBody
+				requestAnalysisDecoded = true
+				requestAnalysisTruncated = false
+			} else {
+				incrementStateKey, requestAuditMessageCount =
+					p.reserveFullAIAuditBaseline(incrementInspection, classification)
+				if incrementStateKey != "" {
+					incrementPending = true
+					requestAuditDeltaStateKey = incrementStateKey
+					requestAuditIncremental = false
+				}
 			}
 		}
 		if requestAuditCaptureID == "" &&
@@ -1302,9 +1406,22 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		}
 		report.RequestIncremental = requestAuditIncremental
 		report.RequestMessageCount = requestAuditMessageCount
-		if p.localAIAuditWaitEnabled() && p.localGatewayPathAvailable() {
+		if incrementPlan != nil {
+			report.LocalStateKey = incrementPlan.stateKey
+			report.LocalMessageIDs = append(
+				[]string(nil), incrementPlan.reportIDs...,
+			)
+			report.RequestMessageIDs = append(
+				[]string(nil), incrementPlan.reportIDs...,
+			)
+		}
+		if incrementPlan != nil && !incrementPlan.hasReport {
+			p.finishIncrementalAIAudit(requestAuditDeltaStateKey, true)
+			incrementSubmitted = true
+		} else if p.localAIAuditWaitEnabled() && p.localGatewayPathAvailable() {
 			outcome := p.submitLocalAIAudit(request.Context(), request, report)
 			p.finishIncrementalAIAudit(requestAuditDeltaStateKey, outcome.delivered())
+			p.acknowledgeAIAuditMessages(report, outcome.delivered())
 			incrementSubmitted = true
 			if outcome.blocked() {
 				if p.config.Telemetry != nil {
@@ -1448,6 +1565,7 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		report.RequestCaptureID = requestAuditCaptureID
 		report.RequestCaptureFile = requestAuditCaptureFile
 		report.RequestCaptureSHA256 = requestAuditCaptureSHA256
+		report.RequestCaptureBytes = requestAuditCaptureBytes
 		report.ResponseCaptureID = responseCaptureID
 		report.ResponseCaptureFile = responseCaptureFile
 		report.ResponseCaptureSHA256 = responseCaptureSHA256
@@ -1478,9 +1596,32 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		analysisFile := ""
 		analysisComplete := decodedResponse && !responseTruncated && captureErr == nil
 		if responseCaptured {
-			analysisFile = responseCapture.Path
+			if responseCaptureID != "" {
+				analysisFile = responseCapture.Path
+			}
 			analysisComplete = true
 			reason = ""
+		}
+		var responseLedgerMessages []telemetry.AIConversationMessage
+		if decodedResponse && incrementInspection != nil {
+			ledgerBody := append([]byte(nil), responseAuditBody...)
+			if analysisFile != "" {
+				if fullBody, readErr := os.ReadFile(analysisFile); readErr == nil {
+					ledgerBody = fullBody
+				} else {
+					log.Printf(
+						"read complete AI response for local message ledger flow=%q: %v",
+						flowID, readErr,
+					)
+				}
+			}
+			responseLedgerMessages = p.storeAIResponseLedgerMessages(
+				incrementInspection.stateKey,
+				flowID+":response",
+				ledgerBody,
+				response.Header.Get("Content-Type"),
+				response.StatusCode,
+			)
 		}
 		var result aimatch.Result
 		if analysisFile != "" {
@@ -1516,6 +1657,10 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				analysisComplete, reason, responseMatchSHA256,
 			)
 		}
+		if len(responseLedgerMessages) > 0 &&
+			result.Status == aimatch.CoverageComplete {
+			p.markAIResponseMessagesAnalyzed(responseLedgerMessages)
+		}
 		if p.config.Telemetry != nil {
 			p.config.Telemetry.SetAIResponseMatch(flowID, &result)
 		}
@@ -1528,7 +1673,20 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		}
 		report.ResponseBodyBytes = responseAuditBytes
 		report.ResponseTruncated = responseTruncated
+		if len(responseLedgerMessages) > 0 {
+			report.LocalStateKey = responseLedgerMessages[0].StateKey
+			for _, message := range responseLedgerMessages {
+				if message.ID() == "" {
+					continue
+				}
+				report.LocalMessageIDs = append(report.LocalMessageIDs, message.ID())
+				report.ResponseMessageIDs = append(
+					report.ResponseMessageIDs, message.ID(),
+				)
+			}
+		}
 		outcome := p.submitLocalAIAudit(request.Context(), request, report)
+		p.acknowledgeAIAuditMessages(report, outcome.delivered())
 		if outcome.blocked() {
 			_ = response.Body.Close()
 			if p.config.Telemetry != nil {
@@ -1604,6 +1762,27 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				} else if rawCapturePath != "" {
 					_ = os.Remove(rawCapturePath)
 				}
+				var responseLedgerMessages []telemetry.AIConversationMessage
+				if captureComplete && decoded && incrementInspection != nil {
+					ledgerBody := append([]byte(nil), body...)
+					if analysisFile != "" {
+						if fullBody, readErr := os.ReadFile(analysisFile); readErr == nil {
+							ledgerBody = fullBody
+						} else {
+							log.Printf(
+								"read complete AI response for local message ledger flow=%q: %v",
+								flowID, readErr,
+							)
+						}
+					}
+					responseLedgerMessages = p.storeAIResponseLedgerMessages(
+						incrementInspection.stateKey,
+						flowID+":response",
+						ledgerBody,
+						response.Header.Get("Content-Type"),
+						response.StatusCode,
+					)
+				}
 				var responseRegexResult *aimatch.Result
 				if p.config.Telemetry != nil {
 					preview, _ := telemetry.ResponseContentPreview(body)
@@ -1673,6 +1852,10 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 					)
 				}
 				responseRegexResult = &result
+				if len(responseLedgerMessages) > 0 &&
+					result.Status == aimatch.CoverageComplete {
+					p.markAIResponseMessagesAnalyzed(responseLedgerMessages)
+				}
 				if p.config.Telemetry != nil {
 					p.config.Telemetry.SetAIResponseMatch(flowID, &result)
 				}
@@ -1699,6 +1882,7 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				report.RequestCaptureID = requestAuditCaptureID
 				report.RequestCaptureFile = requestAuditCaptureFile
 				report.RequestCaptureSHA256 = requestAuditCaptureSHA256
+				report.RequestCaptureBytes = requestAuditCaptureBytes
 				if responseRegexResult != nil && responseRegexResult.ContentSHA256 != "" {
 					report.AIRegexResults = append(report.AIRegexResults, *responseRegexResult)
 				}
@@ -1731,6 +1915,20 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				}
 				report.ResponseBodyBytes = totalBytes
 				report.ResponseTruncated = truncated
+				if len(responseLedgerMessages) > 0 {
+					report.LocalStateKey = responseLedgerMessages[0].StateKey
+					for _, message := range responseLedgerMessages {
+						if message.ID() == "" {
+							continue
+						}
+						report.LocalMessageIDs = append(
+							report.LocalMessageIDs, message.ID(),
+						)
+						report.ResponseMessageIDs = append(
+							report.ResponseMessageIDs, message.ID(),
+						)
+					}
+				}
 				p.queueLocalAIAudit(request, report)
 			},
 		)

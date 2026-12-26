@@ -45,14 +45,14 @@ export function formatDuration(ms = 0): string {
 export function formatTime(value?: string): string {
   if (!value) return "—";
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "—";
+  if (!Number.isFinite(date.getTime()) || date.getTime() <= 0) return "—";
   return date.toLocaleString(currentLocale(), { hour12: false });
 }
 
 export function formatClock(value?: string): string {
   if (!value) return "—";
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "—";
+  if (!Number.isFinite(date.getTime()) || date.getTime() <= 0) return "—";
   return date.toLocaleTimeString(currentLocale(), { hour12: false });
 }
 
@@ -60,6 +60,10 @@ export function relativeTime(value?: string): string {
   if (!value) return "从未";
   const time = new Date(value).getTime();
   if (!Number.isFinite(time)) return "未知";
+  // Go JSON encodes an unset time.Time as year 0001 rather than an omitted
+  // field. Treat that sentinel like a missing timestamp instead of rendering
+  // it as hundreds of thousands of days ago.
+  if (time <= 0) return "从未";
   const seconds = Math.max(0, Math.round((Date.now() - time) / 1000));
   if (seconds < 10) return "刚刚";
   if (seconds < 60) return `${seconds} 秒前`;
@@ -296,7 +300,10 @@ export function proxyReadiness(snapshot: Snapshot | null): {
       && network.enabled
       && network.ready
       && network.state !== "error");
-  const ready = appCount > 0 && snapshot?.guard.proxy_enabled === true && networkReady;
+  const ready = appCount > 0
+    && snapshot?.guard.proxy_enabled === true
+    && networkReady
+    && localMITMTrustReady(snapshot);
   return {
     appCount,
     domainCount,
@@ -305,9 +312,15 @@ export function proxyReadiness(snapshot: Snapshot | null): {
   };
 }
 
+export function localMITMTrustReady(snapshot: Snapshot | null): boolean {
+  const status = snapshot?.local_mitm;
+  return !status?.supported || status.ready;
+}
+
 export function guardLabel(snapshot: Snapshot | null): { label: string; tone: "good" | "warn" | "bad" | "neutral" } {
   if (!snapshot) return { label: "正在连接", tone: "neutral" };
   if (!snapshot.guard.proxy_enabled) return { label: "保护已暂停", tone: "warn" };
+  if (!localMITMTrustReady(snapshot)) return { label: "MITM 证书异常", tone: "bad" };
   const network = snapshot.network_intercept;
   if (network !== undefined && !network.configured) {
     return { label: "系统级保护未就绪", tone: "warn" };

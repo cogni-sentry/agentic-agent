@@ -67,12 +67,17 @@ const (
 )
 
 type BridgeConfig struct {
-	GuardSocket            string
-	AppID                  string
-	TeamID                 string
-	ProcessPath            string
-	ClientUID              int
-	LocalProxyEndpoints    []string
+	GuardSocket         string
+	AppID               string
+	TeamID              string
+	ProcessPath         string
+	ClientUID           int
+	LocalProxyEndpoints []string
+	// IsLocalProxyEndpoint supplies the live set of loopback proxy endpoints.
+	// The matcher receives a normalized IPv4 loopback "host:port" value and
+	// must be safe for concurrent calls. Static LocalProxyEndpoints remain
+	// supported for callers whose proxy topology does not change at runtime.
+	IsLocalProxyEndpoint   func(string) bool
 	SessionTTL             time.Duration
 	Resolver               DestinationResolver
 	ProcessResolver        telemetry.ProcessResolver
@@ -104,7 +109,7 @@ type BridgeConfig struct {
 
 type Bridge struct {
 	config             BridgeConfig
-	localProxies       map[string]struct{}
+	localProxyMatcher  func(string) bool
 	activeMu           sync.Mutex
 	active             map[net.Conn]struct{}
 	directFailureMu    sync.Mutex
@@ -200,9 +205,20 @@ func NewBridge(config BridgeConfig) (*Bridge, error) {
 	if err != nil {
 		return nil, err
 	}
+	localProxyMatcher := config.IsLocalProxyEndpoint
+	if len(localProxies) > 0 {
+		staticLocalProxyMatcher := localProxyMatcher
+		localProxyMatcher = func(endpoint string) bool {
+			if _, ok := localProxies[endpoint]; ok {
+				return true
+			}
+			return staticLocalProxyMatcher != nil &&
+				staticLocalProxyMatcher(endpoint)
+		}
+	}
 	return &Bridge{
 		config:             config,
-		localProxies:       localProxies,
+		localProxyMatcher:  localProxyMatcher,
 		active:             make(map[net.Conn]struct{}),
 		directFailures:     make(map[string]directFailure),
 		sessions:           newBridgeSessionTracker(config.SessionTTL),
@@ -340,6 +356,7 @@ func (bridge *Bridge) handleConnection(ctx context.Context, client net.Conn) {
 			proxyConnect = true
 			bypassReader = proxyRequest.bypassReader
 			localProxySuccess = append([]byte(nil), proxyRequest.successReply...)
+			proxyRequest.proxyEndpoint = originalTarget
 			localProxy = &proxyRequest
 			originalProxy = originalTarget
 		}
@@ -483,6 +500,7 @@ func (bridge *Bridge) handleConnection(ctx context.Context, client net.Conn) {
 			clientReader = proxyRequest.liveReader
 			bypassReader = proxyRequest.bypassReader
 			localProxySuccess = append([]byte(nil), proxyRequest.successReply...)
+			proxyRequest.proxyEndpoint = originalTarget
 			localProxy = &proxyRequest
 			originalProxy = originalTarget
 			scheme, err = bridge.config.SchemeForTarget(target)
@@ -526,6 +544,7 @@ func (bridge *Bridge) handleConnection(ctx context.Context, client net.Conn) {
 				clientReader = proxyRequest.bypassReader
 				bypassReader = proxyRequest.bypassReader
 				originalProxy = originalTarget
+				proxyRequest.proxyEndpoint = originalTarget
 				localProxy = &proxyRequest
 				proxyHTTP = true
 				scheme = proxyRequest.scheme
@@ -737,22 +756,15 @@ func (bridge *Bridge) handleConnection(ctx context.Context, client net.Conn) {
 			"tls",
 			"应用拒绝本地 MITM 证书；TLS 内容不可检查，连接已沿原网络路径直接回源",
 		)
-		if proxyConnect {
-			bridge.connectDirectAfterProxyCONNECTObserved(
-				ctx, client, clientReader, target, localProxySuccess,
-				finishObservation,
-			)
-		} else {
-			bridge.bypassDirectWithTimeoutObserved(
-				ctx,
-				client,
-				bypassReader,
-				originalTarget,
-				flowID,
-				bridge.config.FlowTimeout,
-				finishObservation,
-			)
-		}
+		bridge.bypassProxyRequestObserved(
+			ctx,
+			client,
+			clientReader,
+			target,
+			localProxy,
+			flowID,
+			finishObservation,
+		)
 		return
 	}
 	startSession()
@@ -978,6 +990,12 @@ func (bridge *Bridge) bypassProxyRequestObserved(
 		)
 		return
 	}
+	if localProxy != nil && (localProxy.connect || localProxy.proxyHTTP) {
+		bridge.bypassHTTPProxyRequestObserved(
+			ctx, client, clientReader, localProxy, sessionID, observation,
+		)
+		return
+	}
 	bridge.bypassDirectWithTimeoutObserved(
 		ctx,
 		client,
@@ -987,6 +1005,108 @@ func (bridge *Bridge) bypassProxyRequestObserved(
 		bridge.config.FlowTimeout,
 		observation,
 	)
+}
+
+// bypassHTTPProxyRequestObserved replays an intercepted HTTP proxy request
+// through the same local proxy that supplied it. This is required after a
+// certificate-pinning rejection on networks where only that proxy has a
+// working route to the origin; dialing the origin directly would silently
+// discard the user's original egress path.
+func (bridge *Bridge) bypassHTTPProxyRequestObserved(
+	ctx context.Context,
+	client net.Conn,
+	clientReader *bufio.Reader,
+	request *localProxyRequest,
+	sessionID string,
+	observation terminalDirectObservation,
+) {
+	if request == nil || strings.TrimSpace(request.proxyEndpoint) == "" {
+		if observation != nil {
+			observation(0, 0, errors.New("HTTP proxy fallback endpoint is unavailable"))
+		}
+		return
+	}
+	dialContext, cancel := context.WithTimeout(ctx, bridge.config.FlowTimeout)
+	proxyConnection, err := bridge.dialDirect(dialContext, request.proxyEndpoint)
+	cancel()
+	if err != nil {
+		bridge.recordDirectFailure(request.proxyEndpoint)
+		bridge.config.Logf(
+			"transparent bridge: HTTP proxy fallback dial %s: %v",
+			request.proxyEndpoint,
+			err,
+		)
+		if observation != nil {
+			observation(0, 0, err)
+		}
+		return
+	}
+	bridge.clearDirectFailure(request.proxyEndpoint)
+	defer proxyConnection.Close()
+	bridge.track(proxyConnection)
+	defer bridge.untrack(proxyConnection)
+	bridge.sessions.add(sessionID, proxyConnection)
+
+	proxyReader := bufio.NewReader(proxyConnection)
+	relayReader := clientReader
+	if request.connect {
+		// The original CONNECT header was consumed while preserving the live
+		// reader. Replay that header to the proxy, then relay only the tunnel
+		// payload; using bypassReader here would send a second CONNECT header
+		// into the established tunnel.
+		relayReader = request.liveReader
+		if len(request.requestBytes) == 0 {
+			if observation != nil {
+				observation(0, 0, errors.New("HTTP CONNECT fallback request is incomplete"))
+			}
+			return
+		}
+		if _, err := proxyConnection.Write(request.requestBytes); err != nil {
+			bridge.config.Logf("transparent bridge: HTTP proxy fallback CONNECT: %v", err)
+			if observation != nil {
+				observation(0, 0, err)
+			}
+			return
+		}
+		response, err := http.ReadResponse(
+			proxyReader,
+			&http.Request{Method: http.MethodConnect},
+		)
+		if err != nil {
+			bridge.config.Logf("transparent bridge: read HTTP proxy fallback CONNECT response: %v", err)
+			if observation != nil {
+				observation(0, 0, err)
+			}
+			return
+		}
+		if response.StatusCode != http.StatusOK {
+			_ = response.Body.Close()
+			err := fmt.Errorf("HTTP proxy fallback CONNECT returned %s", response.Status)
+			bridge.config.Logf("transparent bridge: %v", err)
+			if observation != nil {
+				observation(0, 0, err)
+			}
+			return
+		}
+		if _, err := client.Write(request.successReply); err != nil {
+			bridge.config.Logf("transparent bridge: acknowledge HTTP proxy fallback: %v", err)
+			if observation != nil {
+				observation(0, 0, err)
+			}
+			return
+		}
+		proxyConnection = streamio.NewBufferedConn(proxyConnection, proxyReader)
+	} else if request.proxyHTTP {
+		// Plain HTTP proxy requests need their absolute-URI header replayed as
+		// part of the request stream.
+		relayReader = request.bypassReader
+	}
+
+	clientBuffered := streamio.NewBufferedConn(client, relayReader)
+	requestBytes, responseBytes := streamio.Relay(clientBuffered, proxyConnection)
+	if observation != nil {
+		observation(requestBytes, responseBytes, nil)
+	}
 }
 
 // bypassSOCKS5ThroughLocalProxy returns an intercepted no-auth SOCKS5
