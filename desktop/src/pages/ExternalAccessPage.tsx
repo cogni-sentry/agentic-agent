@@ -191,9 +191,15 @@ export function ExternalAccessPage({
       const method = domainOnly ? "" : network.method;
       const apiPath = domainOnly ? "" : network.apiPath;
       const key = RuleKey(agentID, network.host, method, apiPath);
-      nextRules = nextRules.filter(rule =>
-        RuleKey(rule.agent_id, rule.host, rule.method || "", rule.api_path || "") !== key,
-      );
+      nextRules = nextRules.filter(rule => {
+        if (scope === "domain") {
+          return !(
+            rule.agent_id.toLowerCase() === agentID.toLowerCase() &&
+            rule.host.toLowerCase() === network.host.toLowerCase()
+          );
+        }
+        return RuleKey(rule.agent_id, rule.host, rule.method || "", rule.api_path || "") !== key;
+      });
       nextRules.push({
         id: `local-${scope}-${Date.now()}-${agentID}-${nextRules.length}`,
         agent_id: agentID,

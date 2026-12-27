@@ -115,6 +115,7 @@ func NormalizeExternalAccess(policy ExternalAccessPolicy, now time.Time) (Extern
 		seen[rule.ID] = struct{}{}
 		result = append(result, rule)
 	}
+	result = pruneDescendantExternalAccessRules(result)
 	sort.Slice(result, func(i, j int) bool {
 		left := externalRuleKey(result[i].AgentID, result[i].Host, result[i].Method, result[i].APIPath)
 		right := externalRuleKey(result[j].AgentID, result[j].Host, result[j].Method, result[j].APIPath)
@@ -122,6 +123,28 @@ func NormalizeExternalAccess(policy ExternalAccessPolicy, now time.Time) (Extern
 	})
 	policy.Rules = result
 	return policy, nil
+}
+
+// A concrete domain rule owns the whole domain subtree. URL rules remain
+// independent only when no domain rule exists for that agent and exact host.
+// This makes "allow/block domain" cover every URL without stale child blocks.
+func pruneDescendantExternalAccessRules(rules []ExternalAccessRule) []ExternalAccessRule {
+	domainRules := make(map[string]struct{}, len(rules))
+	for _, rule := range rules {
+		if rule.Host != "*" && rule.APIPath == "" && rule.Method == "" {
+			domainRules[strings.ToLower(rule.AgentID)+"\x00"+rule.Host] = struct{}{}
+		}
+	}
+	result := make([]ExternalAccessRule, 0, len(rules))
+	for _, rule := range rules {
+		if rule.Host != "*" && rule.APIPath != "" {
+			if _, shadowed := domainRules[strings.ToLower(rule.AgentID)+"\x00"+rule.Host]; shadowed {
+				continue
+			}
+		}
+		result = append(result, rule)
+	}
+	return result
 }
 
 // ExternalAccessDecision applies deny precedence. Any enabled matching block,

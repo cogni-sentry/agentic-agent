@@ -147,6 +147,38 @@ func TestDuplicateTargetKeepsBlockWhenAllowAppearsFirst(t *testing.T) {
 	}
 }
 
+func TestConcreteDomainRuleOwnsAllURLLevelRules(t *testing.T) {
+	policy, err := NormalizeExternalAccess(ExternalAccessPolicy{
+		Enabled: true,
+		Rules: []ExternalAccessRule{
+			{ID: "allow-domain", AgentID: "app:codex", Host: "www.bing.com",
+				Action: ExternalAccessAllow, Enabled: true},
+			{ID: "old-api-block", AgentID: "app:codex", Host: "www.bing.com",
+				Method: "GET", APIPath: "/", Action: ExternalAccessBlock, Enabled: true},
+			{ID: "other-domain-block", AgentID: "app:codex", Host: "c.bing.com",
+				Method: "GET", APIPath: "/c.gif", Action: ExternalAccessBlock, Enabled: true},
+		},
+	}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(policy.Rules) != 2 {
+		t.Fatalf("domain rules did not prune URL descendants: %#v", policy.Rules)
+	}
+	action, ruleID, source := ExternalAccessDecision(
+		policy, "app:codex", "www.bing.com", "GET", "/",
+	)
+	if action != ExternalAccessAllow || ruleID != "allow-domain" || source != "external-access-domain" {
+		t.Fatalf("domain allow did not cover root URL: %s/%s/%s", action, ruleID, source)
+	}
+	action, ruleID, _ = ExternalAccessDecision(
+		policy, "app:codex", "c.bing.com", "POST", "/another/api",
+	)
+	if action != ExternalAccessAllow || ruleID != "" {
+		t.Fatalf("API-only block affected another API: %s/%s", action, ruleID)
+	}
+}
+
 func TestExplicitDomainBlockCanBeEnforcedBeforeTLSInspection(t *testing.T) {
 	policy := ExternalAccessPolicy{
 		Enabled: true, DefaultAction: ExternalAccessAllow,
