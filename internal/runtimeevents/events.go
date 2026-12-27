@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -130,8 +131,13 @@ func DecodeBatch(batch protocol.ADRBatchRecord, start, end time.Time) ([]Event, 
 			continue
 		}
 		var event map[string]any
-		if err := json.Unmarshal(line, &event); err != nil {
+		decoder := json.NewDecoder(bytes.NewReader(line))
+		decoder.UseNumber()
+		if err := decoder.Decode(&event); err != nil {
 			return nil, fmt.Errorf("decode runtime event %s#%d: %w", batch.BatchID, index, err)
+		}
+		if trailing := decoder.Decode(&struct{}{}); trailing != io.EOF {
+			return nil, fmt.Errorf("decode runtime event %s#%d: trailing JSON data", batch.BatchID, index)
 		}
 		view := FromBatch(batch, index, event)
 		if view.OccurredAt.Before(start) || view.OccurredAt.After(end) {
@@ -197,20 +203,196 @@ func (event Event) SearchText() string {
 
 func EventTime(event map[string]any, fallback time.Time) time.Time {
 	for _, key := range []string{"timestamp_unix_ns", "timestamp_ns", "time_unix_nano"} {
-		if value, ok := numericInt64(event[key]); ok && value > 0 {
-			return time.Unix(0, value).UTC()
+		if value, ok := timestampInteger(event[key]); ok && value > 0 {
+			if parsed, valid := validEventTime(time.Unix(0, value).UTC()); valid {
+				return parsed
+			}
 		}
 	}
-	for _, key := range []string{"timestamp", "time", "@timestamp", "adr_received_at"} {
-		value := stringValue(event[key])
-		if value == "" {
-			continue
+	for _, key := range []string{
+		"occurred_at", "event_time", "event_timestamp", "timestamp", "time",
+		"@timestamp", "adr_received_at", "UtcTime", "SystemTime",
+	} {
+		if parsed, ok := timestampValue(event[key]); ok {
+			return parsed
 		}
-		if parsed, err := time.Parse(time.RFC3339Nano, value); err == nil {
-			return parsed.UTC()
+	}
+	for _, path := range [][]string{
+		{"Event", "System", "TimeCreated", "SystemTime"},
+		{"Event", "EventData", "UtcTime"},
+		{"event", "occurred_at"},
+		{"event", "timestamp"},
+		{"fields", "occurred_at"},
+		{"fields", "timestamp"},
+	} {
+		if parsed, ok := timestampValue(lookupPath(event, path...)); ok {
+			return parsed
 		}
 	}
 	return fallback.UTC()
+}
+
+// timestampValue accepts the timestamp encodings emitted by the built-in
+// Linux collector, Sysmon and generic JSONL collectors. String timestamps
+// without a zone are interpreted as UTC because batches are stored in UTC.
+func timestampValue(value any) (time.Time, bool) {
+	switch typed := value.(type) {
+	case nil:
+		return time.Time{}, false
+	case string:
+		text := strings.TrimSpace(typed)
+		if text == "" {
+			return time.Time{}, false
+		}
+		if parsed, err := time.Parse(time.RFC3339Nano, text); err == nil {
+			return validEventTime(parsed.UTC())
+		}
+		for _, layout := range []string{
+			"2006-01-02 15:04:05.999999999",
+			"2006-01-02T15:04:05.999999999",
+		} {
+			if parsed, err := time.ParseInLocation(layout, text, time.UTC); err == nil {
+				return validEventTime(parsed.UTC())
+			}
+		}
+		if parsed, ok := epochFromString(text); ok {
+			return validEventTime(parsed)
+		}
+		return time.Time{}, false
+	default:
+		parsed, ok := epochFromValue(value)
+		if !ok {
+			return time.Time{}, false
+		}
+		return validEventTime(parsed)
+	}
+}
+
+func epochFromString(value string) (time.Time, bool) {
+	if parsed, err := strconv.ParseInt(value, 10, 64); err == nil {
+		return epochFromInt(parsed)
+	}
+	if !strings.ContainsAny(value, ".eE") {
+		return time.Time{}, false
+	}
+	parsed, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return epochFromFloat(parsed)
+}
+
+func epochFromValue(value any) (time.Time, bool) {
+	switch typed := value.(type) {
+	case json.Number:
+		if parsed, ok := timestampInteger(typed); ok {
+			return epochFromInt(parsed)
+		}
+		return epochFromString(string(typed))
+	case float64:
+		return epochFromFloat(typed)
+	case int:
+		return epochFromInt(int64(typed))
+	case int64:
+		return epochFromInt(typed)
+	default:
+		return time.Time{}, false
+	}
+}
+
+func epochFromInt(value int64) (time.Time, bool) {
+	switch {
+	case value >= 100_000_000_000_000_000: // nanoseconds
+		return time.Unix(0, value).UTC(), true
+	case value >= 100_000_000_000_000: // microseconds
+		return time.UnixMicro(value).UTC(), true
+	case value >= 100_000_000_000: // milliseconds
+		return time.UnixMilli(value).UTC(), true
+	case value >= 100_000_000: // seconds
+		return time.Unix(value, 0).UTC(), true
+	default:
+		return time.Time{}, false
+	}
+}
+
+func epochFromFloat(value float64) (time.Time, bool) {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 100_000_000 {
+		return time.Time{}, false
+	}
+	switch {
+	case value >= 100_000_000_000_000_000:
+		value /= 1_000_000_000
+	case value >= 100_000_000_000_000:
+		value /= 1_000_000
+	case value >= 100_000_000_000:
+		value /= 1_000
+	}
+	if value >= float64(math.MaxInt64) {
+		return time.Time{}, false
+	}
+	seconds, fraction := math.Modf(value)
+	return time.Unix(int64(seconds), int64(math.Round(fraction*1_000_000_000))).UTC(), true
+}
+
+func timestampInteger(value any) (int64, bool) {
+	switch typed := value.(type) {
+	case json.Number:
+		if parsed, err := typed.Int64(); err == nil {
+			return parsed, true
+		}
+		parsed, err := strconv.ParseFloat(string(typed), 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) ||
+			parsed < 0 || parsed >= float64(math.MaxInt64) || math.Trunc(parsed) != parsed {
+			return 0, false
+		}
+		return int64(parsed), true
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) ||
+			typed < 0 || typed >= float64(math.MaxInt64) || math.Trunc(typed) != typed {
+			return 0, false
+		}
+		return int64(typed), true
+	case string:
+		parsed, err := strconv.ParseInt(strings.TrimSpace(typed), 10, 64)
+		return parsed, err == nil
+	case int64:
+		return typed, true
+	case int:
+		return int64(typed), true
+	default:
+		return 0, false
+	}
+}
+
+func validEventTime(value time.Time) (time.Time, bool) {
+	if value.Year() < 1970 {
+		return time.Time{}, false
+	}
+	return value.UTC(), true
+}
+
+func lookupPath(value map[string]any, path ...string) any {
+	var current any = value
+	for _, part := range path {
+		object, ok := current.(map[string]any)
+		if !ok {
+			return nil
+		}
+		next, found := object[part]
+		if !found {
+			for key, candidate := range object {
+				if strings.EqualFold(key, part) {
+					next, found = candidate, true
+					break
+				}
+			}
+		}
+		if !found {
+			return nil
+		}
+		current = next
+	}
+	return current
 }
 
 func ObjectSummary(event Event) string {
@@ -384,25 +566,6 @@ func stringValue(value any) string {
 		return strconv.Itoa(typed)
 	default:
 		return ""
-	}
-}
-
-func numericInt64(value any) (int64, bool) {
-	switch typed := value.(type) {
-	case float64:
-		return int64(typed), true
-	case json.Number:
-		parsed, err := typed.Int64()
-		return parsed, err == nil
-	case string:
-		parsed, err := strconv.ParseInt(typed, 10, 64)
-		return parsed, err == nil
-	case int64:
-		return typed, true
-	case int:
-		return int64(typed), true
-	default:
-		return 0, false
 	}
 }
 
