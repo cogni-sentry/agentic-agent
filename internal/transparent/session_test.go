@@ -29,6 +29,40 @@ func TestBridgeSessionTTLClosesAllSockets(t *testing.T) {
 	tracker.finish("session")
 }
 
+func TestRetainedBridgeSessionSurvivesOrdinaryMITMTTL(t *testing.T) {
+	tracker := newBridgeSessionTracker(40 * time.Millisecond)
+	sessionSocket, peerSocket := net.Pipe()
+	defer peerSocket.Close()
+
+	tracker.start("certificate-bypass")
+	tracker.setScope(
+		"certificate-bypass",
+		"example-scope",
+		bridgeRouteDirect,
+	)
+	tracker.retain("certificate-bypass")
+	tracker.add("certificate-bypass", sessionSocket)
+
+	_ = peerSocket.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+	if _, err := peerSocket.Read(make([]byte, 1)); err == nil {
+		t.Fatal("retained session unexpectedly returned data")
+	} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		t.Fatalf("retained raw bypass session closed at MITM TTL: %v", err)
+	}
+	if got := tracker.expiredCount(); got != 0 {
+		t.Fatalf("expired retained sessions = %d, want 0", got)
+	}
+
+	if !tracker.close("certificate-bypass") {
+		t.Fatal("retained session could not be closed explicitly")
+	}
+	_ = peerSocket.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := peerSocket.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("explicitly closed retained session = %v, want EOF", err)
+	}
+	tracker.finish("certificate-bypass")
+}
+
 func TestBridgeSessionRouteChangeKeepsEstablishedSessionOpen(t *testing.T) {
 	tracker := newBridgeSessionTracker(time.Minute)
 	directSocket, directPeer := net.Pipe()

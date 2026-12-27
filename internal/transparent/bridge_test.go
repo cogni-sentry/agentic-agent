@@ -706,9 +706,14 @@ func TestBridgeBypassesUnmanagedLocalProxyWithoutDroppingCONNECT(t *testing.T) {
 		}
 		proxySawCONNECT <- strings.TrimSpace(firstLine)
 		_, _ = io.WriteString(proxyServer, "HTTP/1.1 200 Connection Established\r\n\r\n")
-		payload := make([]byte, 4)
-		if _, echoErr := io.ReadFull(reader, payload); echoErr == nil {
-			_, _ = proxyServer.Write(payload)
+		for {
+			payload := make([]byte, 4)
+			if _, echoErr := io.ReadFull(reader, payload); echoErr != nil {
+				return
+			}
+			if _, echoErr := proxyServer.Write(payload); echoErr != nil {
+				return
+			}
 		}
 	}()
 
@@ -804,6 +809,7 @@ func TestBridgeCertificateBypassReplaysConnectThroughOriginalHTTPProxy(t *testin
 		LocalProxyEndpoints: []string{"127.0.0.1:7890"},
 		ProcessResolver:     fixedProcessResolver{process: process},
 		CertificateBypass:   bypass,
+		SessionTTL:          120 * time.Millisecond,
 		DialContext: func(_ context.Context, _, address string) (net.Conn, error) {
 			if address == "127.0.0.1:7890" {
 				return proxyClient, nil
@@ -852,6 +858,28 @@ func TestBridgeCertificateBypassReplaysConnectThroughOriginalHTTPProxy(t *testin
 	}
 	if string(echo) != "ping" {
 		t.Fatalf("echo = %q", echo)
+	}
+	if !bypass.ShouldRetainSession(process, "www.google.com") {
+		t.Fatal("known application evidence did not request raw session retention")
+	}
+	bridge.sessions.mu.Lock()
+	retained := false
+	for _, session := range bridge.sessions.sessions {
+		retained = retained || session.retained
+	}
+	bridge.sessions.mu.Unlock()
+	if !retained {
+		t.Fatal("bridge did not retain the certificate-bypass session")
+	}
+
+	// The ordinary MITM session TTL must not sever a connection whose durable
+	// certificate evidence requires raw transport-only forwarding.
+	time.Sleep(250 * time.Millisecond)
+	_ = client.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if _, err := client.Read(make([]byte, 1)); err == nil {
+		t.Fatal("retained certificate bypass session unexpectedly returned data")
+	} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		t.Fatalf("retained certificate bypass session closed at session TTL: %v", err)
 	}
 }
 

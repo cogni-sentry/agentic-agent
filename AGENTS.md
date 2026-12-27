@@ -31,12 +31,19 @@ asset discovery, session persistence, analytics, and Desktop presentation.
      failures) are certificate-incompatibility evidence. Record them
      immediately.
    - Certificate-incompatibility evidence must be scoped to the canonical
-     application identity and target host. While that evidence is valid, every
-     later connection from that application to the target across different
-     ports must use the original raw TLS/TCP path directly. Those connections
-     must never be sent through the management gateway, because a new
-     proxy-side TLS leg cannot preserve an application's mTLS client identity
-     or protocol semantics.
+     application identity and target host. For a known application identity,
+     that evidence remains durable while the local MITM authority fingerprint
+     is unchanged; a short TTL is allowed only for an unidentified process
+     fallback. Every later connection from that application to the target
+     across different ports must use the original raw TLS/TCP path directly.
+     Those connections must never be sent through the management gateway,
+     because a new proxy-side TLS leg cannot preserve an application's mTLS
+     client identity or protocol semantics.
+   - Ordinary MITM session revalidation or TTL must not force-close a raw
+     certificate-bypass connection. Expiring both the evidence and the
+     established mTLS control connection at the same boundary forces a
+     synchronized reconnect into an uninspectable handshake and can terminate
+     the application's control plane.
    - Certificate incompatibility is remembered only with the narrowest safe
      process/application and target scope required to avoid reconnect loops.
    - Classification or telemetry failures must not block business traffic.

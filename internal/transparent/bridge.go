@@ -747,6 +747,9 @@ func (bridge *Bridge) handleConnection(ctx context.Context, client net.Conn) {
 		)
 		startSession()
 		bridge.configureSession(flowID, scopeKey, bridgeRouteDirect, process, policyHost, policyTarget)
+		if bridge.config.CertificateBypass.ShouldRetainSession(process, policyHost) {
+			bridge.sessions.retain(flowID)
+		}
 		finishObservation := bridge.beginDirectObservation(
 			flowID,
 			client,

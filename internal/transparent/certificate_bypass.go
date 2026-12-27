@@ -19,12 +19,15 @@ import (
 // be replayed because its TLS state already consumed the local certificate.
 // Bypassing later connections to the same host for the same application
 // prevents a retry loop from taking the application or terminal offline.
+// Once an application identity is known, the narrow application+host evidence
+// remains durable for the active local MITM authority. The TTL only bounds the
+// reconnect fallback for a client whose process identity cannot be resolved.
 type CertificateBypass struct {
 	ttl                  time.Duration
 	authorityFingerprint string
 	mu                   sync.Mutex
 	persistMu            sync.Mutex
-	entries              map[string]time.Time
+	persistentEntries    map[string]struct{}
 	hostEntries          map[string]time.Time
 	pending              map[string]*certificateBypassPending
 	persistencePath      string
@@ -37,8 +40,12 @@ type certificateBypassPending struct {
 }
 
 type certificateBypassState struct {
-	AuthorityFingerprint string               `json:"authority_fingerprint,omitempty"`
-	Entries              map[string]time.Time `json:"entries"`
+	AuthorityFingerprint string              `json:"authority_fingerprint,omitempty"`
+	PersistentEntries    map[string]struct{} `json:"persistent_entries,omitempty"`
+	// Entries is the pre-persistent state format. Scoped entries are migrated
+	// because their original 30-minute expiry caused synchronized reconnect
+	// failures with the transparent session TTL.
+	Entries map[string]time.Time `json:"entries,omitempty"`
 }
 
 const (
@@ -51,11 +58,11 @@ func NewCertificateBypass(ttl time.Duration) *CertificateBypass {
 		ttl = 30 * time.Minute
 	}
 	return &CertificateBypass{
-		ttl:         ttl,
-		entries:     make(map[string]time.Time),
-		hostEntries: make(map[string]time.Time),
-		pending:     make(map[string]*certificateBypassPending),
-		now:         time.Now,
+		ttl:               ttl,
+		persistentEntries: make(map[string]struct{}),
+		hostEntries:       make(map[string]time.Time),
+		pending:           make(map[string]*certificateBypassPending),
+		now:               time.Now,
 	}
 }
 
@@ -103,11 +110,8 @@ func loadCertificateBypass(
 	if bypass.authorityFingerprint != "" && storedAuthority != bypass.authorityFingerprint {
 		return bypass
 	}
-	now := bypass.now()
 	dirty := false
-	for key, expires := range state.Entries {
-		// Ignore unscoped legacy entries and entries written by older builds
-		// with a much longer lifetime than this cache is allowed to retain.
+	for key := range state.PersistentEntries {
 		// Network-wide capture used to replace every process AppID with its
 		// synthetic capture identity. Those old entries were therefore shared,
 		// although their keys looked application-scoped.
@@ -116,11 +120,27 @@ func loadCertificateBypass(
 			dirty = true
 			continue
 		}
-		if expires.After(now) && !expires.After(now.Add(bypass.ttl)) {
-			bypass.entries[key] = expires
-		} else {
+		if strings.TrimSpace(key) == "" {
 			dirty = true
+			continue
 		}
+		bypass.persistentEntries[key] = struct{}{}
+	}
+	// Promote every scoped legacy entry, including an entry that expired just
+	// before upgrade. The old fixed TTL was not sufficient for long-lived
+	// control connections and caused the same application to be probed again.
+	for key := range state.Entries {
+		if strings.HasPrefix(key, unknownApplicationKey) ||
+			strings.HasPrefix(key, protocol.NetworkWideAppID+"\x00") {
+			dirty = true
+			continue
+		}
+		if strings.TrimSpace(key) == "" {
+			dirty = true
+			continue
+		}
+		bypass.persistentEntries[key] = struct{}{}
+		dirty = true
 	}
 	if dirty {
 		bypass.persist()
@@ -141,9 +161,8 @@ func (bypass *CertificateBypass) Record(process telemetry.ProcessInfo, host stri
 	defer bypass.persistMu.Unlock()
 	bypass.mu.Lock()
 	now := bypass.now()
-	expires := now.Add(bypass.ttl)
 	if key != "" {
-		bypass.entries[key] = expires
+		bypass.persistentEntries[key] = struct{}{}
 		delete(bypass.hostEntries, host)
 	} else {
 		bypass.hostEntries[host] = now.Add(min(bypass.ttl, unknownIdentityBypassTTL))
@@ -187,6 +206,26 @@ func (bypass *CertificateBypass) ShouldBypass(process telemetry.ProcessInfo, hos
 	bypass.mu.Lock()
 	defer bypass.mu.Unlock()
 	return bypass.shouldBypassLocked(process, host, bypass.now())
+}
+
+// ShouldRetainSession reports whether this connection matched durable,
+// identity-scoped rejection evidence. Such raw transport-only connections must
+// not be force-closed by the ordinary MITM session TTL.
+func (bypass *CertificateBypass) ShouldRetainSession(
+	process telemetry.ProcessInfo,
+	host string,
+) bool {
+	if bypass == nil {
+		return false
+	}
+	key := certificateBypassKey(process, normalizeCertificateBypassHost(host))
+	if key == "" {
+		return false
+	}
+	bypass.mu.Lock()
+	defer bypass.mu.Unlock()
+	_, ok := bypass.persistentEntries[key]
+	return ok
 }
 
 // BypassBeforeInspection returns true when Guard already has rejection
@@ -244,11 +283,8 @@ func (bypass *CertificateBypass) shouldBypassLocked(
 ) bool {
 	key := certificateBypassKey(process, host)
 	if key != "" {
-		if expires, ok := bypass.entries[key]; ok {
-			if now.Before(expires) {
-				return true
-			}
-			delete(bypass.entries, key)
+		if _, ok := bypass.persistentEntries[key]; ok {
+			return true
 		}
 	}
 	// A process whose identity could not be resolved must not bypass through
@@ -272,10 +308,10 @@ func (bypass *CertificateBypass) persist() {
 	bypass.mu.Lock()
 	state := certificateBypassState{
 		AuthorityFingerprint: bypass.authorityFingerprint,
-		Entries:              make(map[string]time.Time, len(bypass.entries)),
+		PersistentEntries:    make(map[string]struct{}, len(bypass.persistentEntries)),
 	}
-	for key, expires := range bypass.entries {
-		state.Entries[key] = expires
+	for key := range bypass.persistentEntries {
+		state.PersistentEntries[key] = struct{}{}
 	}
 	bypass.mu.Unlock()
 	raw, err := json.Marshal(state)

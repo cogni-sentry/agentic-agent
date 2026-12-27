@@ -12,7 +12,7 @@ import (
 	"agentic-agent/internal/telemetry"
 )
 
-func TestCertificateBypassIsScopedToApplicationAndExpires(t *testing.T) {
+func TestCertificateBypassIsScopedAndPersistsForKnownApplication(t *testing.T) {
 	now := time.Unix(100, 0)
 	bypass := NewCertificateBypass(time.Minute)
 	bypass.now = func() time.Time { return now }
@@ -29,9 +29,15 @@ func TestCertificateBypassIsScopedToApplicationAndExpires(t *testing.T) {
 	if bypass.ShouldBypass(appA, "other.example.com") {
 		t.Fatal("certificate rejection leaked to another host")
 	}
-	now = now.Add(time.Minute)
-	if bypass.ShouldBypass(appA, "api.example.com") {
-		t.Fatal("expired certificate bypass remained active")
+	now = now.Add(30 * 24 * time.Hour)
+	if !bypass.ShouldBypass(appA, "api.example.com") {
+		t.Fatal("known application evidence expired at the old fixed TTL")
+	}
+	if !bypass.ShouldRetainSession(appA, "api.example.com") {
+		t.Fatal("known application evidence did not protect its raw bypass session")
+	}
+	if bypass.ShouldRetainSession(appB, "api.example.com") {
+		t.Fatal("raw bypass session retention leaked to another application")
 	}
 }
 
@@ -122,6 +128,49 @@ func TestLegacyNetworkWideBypassEntriesAreDroppedAndRewritten(t *testing.T) {
 	}
 	if !strings.Contains(string(reloaded), "github.com") {
 		t.Fatalf("scoped bypass entry was discarded: %s", reloaded)
+	}
+}
+
+func TestLegacyScopedEvidenceMigratesPastOldTTL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "certificate-bypass-state.json")
+	process := telemetry.ProcessInfo{
+		AppID: "com.example.control", TeamID: "EXAMPLETEAM",
+	}
+	key := certificateBypassKey(process, "vpn.example.test")
+	state := certificateBypassState{
+		AuthorityFingerprint: "authority",
+		Entries: map[string]time.Time{
+			key: time.Now().Add(-time.Hour),
+		},
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bypass := LoadCertificateBypassForAuthority(time.Minute, path, "authority")
+	if !bypass.ShouldBypass(process, "vpn.example.test") {
+		t.Fatal("legacy scoped evidence was discarded during migration")
+	}
+	if !bypass.ShouldRetainSession(process, "vpn.example.test") {
+		t.Fatal("migrated evidence did not protect raw bypass sessions")
+	}
+	reloaded, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var migrated certificateBypassState
+	if err := json.Unmarshal(reloaded, &migrated); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := migrated.PersistentEntries[key]; !ok {
+		t.Fatalf("migrated persistent entries = %#v", migrated.PersistentEntries)
+	}
+	if len(migrated.Entries) != 0 {
+		t.Fatalf("legacy expiring entries were not removed: %#v", migrated.Entries)
 	}
 }
 

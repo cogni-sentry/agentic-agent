@@ -28,6 +28,7 @@ type bridgeSession struct {
 	target      string
 	expiresAt   time.Time
 	expired     bool
+	retained    bool
 	timer       *time.Timer
 	connections map[net.Conn]struct{}
 }
@@ -77,7 +78,7 @@ func (tracker *bridgeSessionTracker) start(id string) {
 func (tracker *bridgeSessionTracker) expire(id string) {
 	tracker.mu.Lock()
 	session := tracker.sessions[id]
-	if session == nil || session.expired {
+	if session == nil || session.expired || session.retained {
 		tracker.mu.Unlock()
 		return
 	}
@@ -86,6 +87,24 @@ func (tracker *bridgeSessionTracker) expire(id string) {
 	connections := sessionConnectionsLocked(session)
 	tracker.mu.Unlock()
 	closeConnections(connections)
+}
+
+// retain disables the ordinary MITM revalidation TTL for a durable
+// certificate-bypass session. Keeping the evidence does not help if the
+// associated raw mTLS control connection is closed at the same boundary.
+func (tracker *bridgeSessionTracker) retain(id string) {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	session := tracker.sessions[id]
+	if session == nil || session.expired {
+		return
+	}
+	session.retained = true
+	session.expiresAt = time.Time{}
+	if session.timer != nil {
+		session.timer.Stop()
+		session.timer = nil
+	}
 }
 
 // setScope records the process policy and route selected when the session was
