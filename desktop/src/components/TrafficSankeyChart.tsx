@@ -5,30 +5,11 @@ import {
   kindColors,
   routeColors,
   trafficKindLabels,
-  type SankeyEdge,
-  type SankeyNode,
   type TrafficFlowInput,
   type TrafficMetric,
   type TrafficScope,
 } from "../trafficSankey";
-
-const WIDTH = 1180;
-const TOP = 46;
-const BOTTOM = 18;
-const GAP = 12;
-const columns: Record<SankeyNode["column"], { x: number; width: number }> = {
-  app: { x: 176, width: 14 },
-  route: { x: 512, width: 16 },
-  target: { x: 914, width: 18 },
-};
-
-type LaidOut = {
-  node: SankeyNode;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-};
+import { layoutTrafficSankey } from "../trafficSankeyLayout";
 
 function shortLabel(value: string, width: number): string {
   return value.length > width ? `${value.slice(0, width - 1)}…` : value;
@@ -73,54 +54,7 @@ export function TrafficSankeyChart({ flows = [] }: { flows?: TrafficFlowInput[] 
     return { nodes, edges };
   }, [focus, model]);
 
-  const layout = useMemo(() => {
-    if (!model.total) return { height: 360, nodes: new Map<string, LaidOut>(), edges: [] as Array<{ edge: SankeyEdge; d: string; width: number }> };
-    const maxNodes = Math.max(1, ...(["app", "route", "target"] as const).map(column => model.nodes.filter(node => node.column === column).length));
-    const height = Math.max(430, maxNodes * 36 + 76);
-    const scale = (height - TOP - BOTTOM - GAP * (maxNodes - 1)) / model.total;
-    const laidOut = new Map<string, LaidOut>();
-    for (const column of ["app", "route", "target"] as const) {
-      const nodes = model.nodes.filter(node => node.column === column);
-      const totalHeight = nodes.reduce((sum, node) => sum + node.value * scale, 0) + GAP * Math.max(0, nodes.length - 1);
-      let y = TOP + Math.max(0, (height - TOP - BOTTOM - totalHeight) / 2);
-      for (const node of nodes) {
-        const nodeHeight = Math.max(3, node.value * scale);
-        laidOut.set(node.id, {
-          node, x: columns[column].x, y, width: columns[column].width, height: nodeHeight,
-        });
-        y += nodeHeight + GAP;
-      }
-    }
-    const outgoing = new Map<string, SankeyEdge[]>();
-    const incoming = new Map<string, SankeyEdge[]>();
-    for (const edge of model.edges) {
-      outgoing.set(edge.source, [...(outgoing.get(edge.source) || []), edge]);
-      incoming.set(edge.target, [...(incoming.get(edge.target) || []), edge]);
-    }
-    const sourceCursor = new Map<string, number>();
-    const targetCursor = new Map<string, number>();
-    const nodeY = (id: string) => laidOut.get(id)?.y || TOP;
-    const prepared: Array<{ edge: SankeyEdge; width: number; d: string }> = [];
-    for (const column of ["app", "route"] as const) {
-      const x1 = columns[column].x + columns[column].width;
-      const x2 = column === "app" ? columns.route.x : columns.target.x;
-      const edges = model.edges.filter(edge => edge.fromColumn === column).sort((left, right) =>
-        nodeY(left.target) - nodeY(right.target) || nodeY(left.source) - nodeY(right.source));
-      for (const edge of edges) {
-        const width = Math.max(1, edge.value * scale);
-        const sourceY = sourceCursor.get(edge.source) ?? nodeY(edge.source);
-        const targetY = targetCursor.get(edge.target) ?? nodeY(edge.target);
-        sourceCursor.set(edge.source, sourceY + width);
-        targetCursor.set(edge.target, targetY + width);
-        const middle = (x1 + x2) / 2;
-        prepared.push({
-          edge, width,
-          d: `M ${x1} ${sourceY + width / 2} C ${middle} ${sourceY + width / 2}, ${middle} ${targetY + width / 2}, ${x2} ${targetY + width / 2}`,
-        });
-      }
-    }
-    return { height, nodes: laidOut, edges: prepared };
-  }, [model]);
+  const layout = useMemo(() => layoutTrafficSankey(model), [model]);
 
   const selectedNode = focus?.type === "node" ? layout.nodes.get(focus.id) : undefined;
   const selectedEdge = focus?.type === "edge" ? layout.edges.find(item => item.edge.id === focus.id) : undefined;
@@ -172,7 +106,7 @@ export function TrafficSankeyChart({ flows = [] }: { flows?: TrafficFlowInput[] 
       </div>
       <div className="sankey-headings" aria-hidden="true"><span>本地 APP</span><span>路由</span><span>站点 / 智能体 / MCP / RAG</span></div>
       <div className="sankey-canvas">
-        <svg className={focus ? "has-focus" : ""} viewBox={`0 0 ${WIDTH} ${layout.height}`} role="img" aria-label="本地应用经实际路由到达站点和 AI 资产类别的流量桑基图" onMouseLeave={() => setFocus(null)}>
+        <svg className={focus ? "has-focus" : ""} viewBox={`0 0 ${layout.width} ${layout.height}`} role="img" aria-label="本地应用经实际路由到达站点和 AI 资产类别的流量桑基图" onMouseLeave={() => setFocus(null)}>
           <g className="sankey-edges">
             {layout.edges.map(item => {
               const active = !highlight || highlight.edges.has(item.edge.id);
@@ -220,7 +154,7 @@ export function TrafficSankeyChart({ flows = [] }: { flows?: TrafficFlowInput[] 
                     className="sankey-node-hit"
                     x={item.node.column === "app" ? 0 : item.node.column === "route" ? item.x - 160 : item.x + item.width}
                     y={item.y}
-                    width={item.node.column === "app" ? item.x : item.node.column === "route" ? 160 : WIDTH - item.x - item.width}
+                    width={item.node.column === "app" ? item.x : item.node.column === "route" ? 160 : layout.width - item.x - item.width}
                     height={Math.max(12, item.height)}
                   />
                   <rect x={item.x} y={item.y} width={item.width} height={item.height} rx="3" style={{ fill: color }} />
@@ -233,7 +167,7 @@ export function TrafficSankeyChart({ flows = [] }: { flows?: TrafficFlowInput[] 
                     {shortLabel(item.node.label, labelWidth)}
                   </text>
                   {item.node.column === "target" ? (
-                    <text x={WIDTH - 8} y={item.y + item.height / 2 + 3} textAnchor="end" className="sankey-node-kind">
+                    <text x={layout.width - 8} y={item.y + item.height / 2 + 3} textAnchor="end" className="sankey-node-kind">
                       {trafficKindLabels[item.node.kind || "other"]}
                     </text>
                   ) : null}
