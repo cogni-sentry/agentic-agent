@@ -16,6 +16,20 @@ asset discovery, session persistence, analytics, and Desktop presentation.
      origin unchanged.
 
 2. **Network availability is never sacrificed to force MITM.**
+   - The management plane is a control, metadata, audit, and policy-decision
+     service. It must never be the origin data plane and must never proxy an
+     application connection to a target site. Non-AI, opaque, certificate-
+     bypass, and platform-offline AI traffic must connect to the origin from
+     the terminal along its original direct, VPN, or local-proxy path.
+   - A confirmed AI request may be reported to the management gateway for
+     audit and `allow/block` decisions, but the terminal still opens and owns
+     the origin connection and delivers the response. Gateway audit payloads
+     are not permission to relay the original connection through the platform.
+     Preserve regression coverage for these routes and never reintroduce an
+     active management-gateway origin relay. Legacy compatibility symbols such
+     as `openGatewayConnect` are not part of the active local data path; origin
+     relay remains disabled unless a future task explicitly changes this
+     security boundary.
    - Traffic that cannot be inspected because of certificate pinning, a
      rejected local CA, unsupported encryption, or an incompatible transport
      must use the original TLS/TCP network path directly.
