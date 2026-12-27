@@ -2,6 +2,7 @@ package transparent
 
 import (
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,15 +20,18 @@ import (
 // be replayed because its TLS state already consumed the local certificate.
 // Bypassing later connections to the same host for the same application
 // prevents a retry loop from taking the application or terminal offline.
-// Once an application identity is known, the narrow application+host evidence
-// remains durable for the active local MITM authority. The TTL only bounds the
-// reconnect fallback for a client whose process identity cannot be resolved.
+// Evidence is scoped to a TLS target, never the process as a whole:
+// application+domain or application+IP:port. HTTP paths and queries are
+// intentionally excluded because TLS negotiation completes before a URI is
+// known. For a known application it is persisted for the active local MITM
+// authority only until its bounded TTL expires. It is a retry-avoidance cache,
+// not a permanent claim that a process can never accept the local certificate.
 type CertificateBypass struct {
 	ttl                  time.Duration
 	authorityFingerprint string
 	mu                   sync.Mutex
 	persistMu            sync.Mutex
-	persistentEntries    map[string]struct{}
+	persistentEntries    map[string]time.Time
 	hostEntries          map[string]time.Time
 	pending              map[string]*certificateBypassPending
 	persistencePath      string
@@ -40,8 +44,8 @@ type certificateBypassPending struct {
 }
 
 type certificateBypassState struct {
-	AuthorityFingerprint string              `json:"authority_fingerprint,omitempty"`
-	PersistentEntries    map[string]struct{} `json:"persistent_entries,omitempty"`
+	AuthorityFingerprint string               `json:"authority_fingerprint,omitempty"`
+	PersistentEntries    map[string]time.Time `json:"persistent_entries,omitempty"`
 	// Entries is the pre-persistent state format. Scoped entries are migrated
 	// because their original 30-minute expiry caused synchronized reconnect
 	// failures with the transparent session TTL.
@@ -59,7 +63,7 @@ func NewCertificateBypass(ttl time.Duration) *CertificateBypass {
 	}
 	return &CertificateBypass{
 		ttl:               ttl,
-		persistentEntries: make(map[string]struct{}),
+		persistentEntries: make(map[string]time.Time),
 		hostEntries:       make(map[string]time.Time),
 		pending:           make(map[string]*certificateBypassPending),
 		now:               time.Now,
@@ -111,7 +115,8 @@ func loadCertificateBypass(
 		return bypass
 	}
 	dirty := false
-	for key := range state.PersistentEntries {
+	now := bypass.now()
+	for key, expires := range state.PersistentEntries {
 		// Network-wide capture used to replace every process AppID with its
 		// synthetic capture identity. Those old entries were therefore shared,
 		// although their keys looked application-scoped.
@@ -124,12 +129,16 @@ func loadCertificateBypass(
 			dirty = true
 			continue
 		}
-		bypass.persistentEntries[key] = struct{}{}
+		if !expires.After(now) {
+			// The legacy format stored an empty object without an expiry. Treat
+			// it as stale so a prior false rejection cannot hide plaintext
+			// forever; the next connection performs a fresh MITM verification.
+			dirty = true
+			continue
+		}
+		bypass.persistentEntries[key] = expires
 	}
-	// Promote every scoped legacy entry, including an entry that expired just
-	// before upgrade. The old fixed TTL was not sufficient for long-lived
-	// control connections and caused the same application to be probed again.
-	for key := range state.Entries {
+	for key, expires := range state.Entries {
 		if strings.HasPrefix(key, unknownApplicationKey) ||
 			strings.HasPrefix(key, protocol.NetworkWideAppID+"\x00") {
 			dirty = true
@@ -139,7 +148,9 @@ func loadCertificateBypass(
 			dirty = true
 			continue
 		}
-		bypass.persistentEntries[key] = struct{}{}
+		if expires.After(now) {
+			bypass.persistentEntries[key] = expires
+		}
 		dirty = true
 	}
 	if dirty {
@@ -162,7 +173,7 @@ func (bypass *CertificateBypass) Record(process telemetry.ProcessInfo, host stri
 	bypass.mu.Lock()
 	now := bypass.now()
 	if key != "" {
-		bypass.persistentEntries[key] = struct{}{}
+		bypass.persistentEntries[key] = now.Add(bypass.ttl)
 		delete(bypass.hostEntries, host)
 	} else {
 		bypass.hostEntries[host] = now.Add(min(bypass.ttl, unknownIdentityBypassTTL))
@@ -224,8 +235,8 @@ func (bypass *CertificateBypass) ShouldRetainSession(
 	}
 	bypass.mu.Lock()
 	defer bypass.mu.Unlock()
-	_, ok := bypass.persistentEntries[key]
-	return ok
+	expires, ok := bypass.persistentEntries[key]
+	return ok && bypass.now().Before(expires)
 }
 
 // BypassBeforeInspection returns true when Guard already has rejection
@@ -283,8 +294,11 @@ func (bypass *CertificateBypass) shouldBypassLocked(
 ) bool {
 	key := certificateBypassKey(process, host)
 	if key != "" {
-		if _, ok := bypass.persistentEntries[key]; ok {
-			return true
+		if expires, ok := bypass.persistentEntries[key]; ok {
+			if now.Before(expires) {
+				return true
+			}
+			delete(bypass.persistentEntries, key)
 		}
 	}
 	// A process whose identity could not be resolved must not bypass through
@@ -308,10 +322,12 @@ func (bypass *CertificateBypass) persist() {
 	bypass.mu.Lock()
 	state := certificateBypassState{
 		AuthorityFingerprint: bypass.authorityFingerprint,
-		PersistentEntries:    make(map[string]struct{}, len(bypass.persistentEntries)),
+		PersistentEntries:    make(map[string]time.Time, len(bypass.persistentEntries)),
 	}
-	for key := range bypass.persistentEntries {
-		state.PersistentEntries[key] = struct{}{}
+	for key, expires := range bypass.persistentEntries {
+		if bypass.now().Before(expires) {
+			state.PersistentEntries[key] = expires
+		}
 	}
 	bypass.mu.Unlock()
 	raw, err := json.Marshal(state)
@@ -359,7 +375,25 @@ func certificateBypassApplicationIdentity(process telemetry.ProcessInfo) string 
 }
 
 func normalizeCertificateBypassHost(host string) string {
-	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	value := strings.ToLower(strings.TrimSpace(host))
+	if index := strings.Index(value, "://"); index >= 0 {
+		value = value[index+3:]
+	}
+	if index := strings.IndexAny(value, "/?#"); index >= 0 {
+		value = value[:index]
+	}
+	value = strings.TrimSuffix(strings.TrimSpace(value), ".")
+	if value == "" {
+		return ""
+	}
+	if hostname, port, err := net.SplitHostPort(value); err == nil {
+		hostname = strings.TrimSuffix(strings.TrimSpace(hostname), ".")
+		if hostname == "" || strings.TrimSpace(port) == "" {
+			return ""
+		}
+		return net.JoinHostPort(hostname, port)
+	}
+	return value
 }
 
 func certificateBypassHasIdentity(process telemetry.ProcessInfo) bool {

@@ -12,7 +12,7 @@ import (
 	"agentic-agent/internal/telemetry"
 )
 
-func TestCertificateBypassIsScopedAndPersistsForKnownApplication(t *testing.T) {
+func TestCertificateBypassIsScopedAndExpiresForRevalidation(t *testing.T) {
 	now := time.Unix(100, 0)
 	bypass := NewCertificateBypass(time.Minute)
 	bypass.now = func() time.Time { return now }
@@ -29,12 +29,12 @@ func TestCertificateBypassIsScopedAndPersistsForKnownApplication(t *testing.T) {
 	if bypass.ShouldBypass(appA, "other.example.com") {
 		t.Fatal("certificate rejection leaked to another host")
 	}
-	now = now.Add(30 * 24 * time.Hour)
-	if !bypass.ShouldBypass(appA, "api.example.com") {
-		t.Fatal("known application evidence expired at the old fixed TTL")
+	now = now.Add(2 * time.Minute)
+	if bypass.ShouldBypass(appA, "api.example.com") {
+		t.Fatal("persistent rejection cache did not expire for fresh MITM verification")
 	}
-	if !bypass.ShouldRetainSession(appA, "api.example.com") {
-		t.Fatal("known application evidence did not protect its raw bypass session")
+	if bypass.ShouldRetainSession(appA, "api.example.com") {
+		t.Fatal("expired rejection evidence still retained the raw bypass session")
 	}
 	if bypass.ShouldRetainSession(appB, "api.example.com") {
 		t.Fatal("raw bypass session retention leaked to another application")
@@ -60,6 +60,51 @@ func TestCertificateRejectionCoalescesConcurrentSDKConnections(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("concurrent connection was not coalesced with the rejection result")
+	}
+}
+
+func TestCertificateBypassExpiryIsPerApplicationAndDomain(t *testing.T) {
+	now := time.Unix(1000, 0)
+	bypass := NewCertificateBypass(30 * time.Minute)
+	bypass.now = func() time.Time { return now }
+	process := telemetry.ProcessInfo{AppID: "com.openai.codex.cli", TeamID: "TEAM1"}
+
+	bypass.Record(process, "api.example.com")
+	now = now.Add(20 * time.Minute)
+	bypass.Record(process, "other.example.com")
+	now = now.Add(15 * time.Minute)
+
+	if bypass.ShouldBypass(process, "api.example.com") {
+		t.Fatal("expired domain entry remained bypassed")
+	}
+	if !bypass.ShouldBypass(process, "other.example.com") {
+		t.Fatal("expiring one domain affected another target of the same application")
+	}
+}
+
+func TestCertificateBypassCanBeScopedByIPAndPort(t *testing.T) {
+	now := time.Unix(2000, 0)
+	bypass := NewCertificateBypass(30 * time.Minute)
+	bypass.now = func() time.Time { return now }
+	process := telemetry.ProcessInfo{AppID: "com.example.network", TeamID: "TEAM1"}
+	bypass.Record(process, "https://203.0.113.10:443/v1/request?token=discard")
+
+	if !bypass.ShouldBypass(process, "203.0.113.10:443/other/uri?q=1") {
+		t.Fatal("same application and IP:port with another URI was not matched")
+	}
+	if bypass.ShouldBypass(process, "203.0.113.10:8443") {
+		t.Fatal("certificate bypass leaked to another port of the same IP")
+	}
+	otherProcess := telemetry.ProcessInfo{AppID: "com.example.other", TeamID: "TEAM1"}
+	if bypass.ShouldBypass(otherProcess, "203.0.113.10:443") {
+		t.Fatal("certificate bypass leaked to another application")
+	}
+	bypass.Record(process, "https://API.EXAMPLE.COM:8443/v1/a")
+	if !bypass.ShouldBypass(process, "api.example.com:8443/v1/b") {
+		t.Fatal("URI variants were not normalized to the same application and domain:port")
+	}
+	if bypass.ShouldBypass(process, "api.example.com:9443/v1/a") {
+		t.Fatal("certificate bypass leaked to another port")
 	}
 }
 
@@ -131,7 +176,7 @@ func TestLegacyNetworkWideBypassEntriesAreDroppedAndRewritten(t *testing.T) {
 	}
 }
 
-func TestLegacyScopedEvidenceMigratesPastOldTTL(t *testing.T) {
+func TestExpiredLegacyScopedEvidenceIsDiscardedForRevalidation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "certificate-bypass-state.json")
 	process := telemetry.ProcessInfo{
 		AppID: "com.example.control", TeamID: "EXAMPLETEAM",
@@ -152,11 +197,11 @@ func TestLegacyScopedEvidenceMigratesPastOldTTL(t *testing.T) {
 	}
 
 	bypass := LoadCertificateBypassForAuthority(time.Minute, path, "authority")
-	if !bypass.ShouldBypass(process, "vpn.example.test") {
-		t.Fatal("legacy scoped evidence was discarded during migration")
+	if bypass.ShouldBypass(process, "vpn.example.test") {
+		t.Fatal("expired legacy evidence survived migration")
 	}
-	if !bypass.ShouldRetainSession(process, "vpn.example.test") {
-		t.Fatal("migrated evidence did not protect raw bypass sessions")
+	if bypass.ShouldRetainSession(process, "vpn.example.test") {
+		t.Fatal("expired legacy evidence retained a raw bypass session")
 	}
 	reloaded, err := os.ReadFile(path)
 	if err != nil {
@@ -166,11 +211,36 @@ func TestLegacyScopedEvidenceMigratesPastOldTTL(t *testing.T) {
 	if err := json.Unmarshal(reloaded, &migrated); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := migrated.PersistentEntries[key]; !ok {
-		t.Fatalf("migrated persistent entries = %#v", migrated.PersistentEntries)
+	if _, ok := migrated.PersistentEntries[key]; ok {
+		t.Fatalf("expired persistent entry was not removed: %#v", migrated.PersistentEntries)
 	}
 	if len(migrated.Entries) != 0 {
 		t.Fatalf("legacy expiring entries were not removed: %#v", migrated.Entries)
+	}
+}
+
+func TestLegacyPersistentEntriesWithoutExpiryTriggerFreshVerification(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "certificate-bypass-state.json")
+	process := telemetry.ProcessInfo{
+		AppID: "com.openai.codex.cli", TeamID: "TEAM1",
+	}
+	key := certificateBypassKey(process, "api.deepseek.com")
+	state := certificateBypassState{
+		AuthorityFingerprint: "authority",
+		PersistentEntries: map[string]time.Time{
+			key: {},
+		},
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bypass := LoadCertificateBypassForAuthority(30*time.Minute, path, "authority")
+	if bypass.ShouldBypass(process, "api.deepseek.com") {
+		t.Fatal("legacy timestamp-less persistent bypass suppressed fresh MITM verification")
 	}
 }
 
