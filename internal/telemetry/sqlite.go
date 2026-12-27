@@ -32,6 +32,7 @@ type MaintenanceResult struct {
 	BackupPath      string
 	BackupCreated   bool
 	DeletedSessions int64
+	DeletedMessages int64
 	TrimmedSessions int64
 }
 
@@ -242,6 +243,8 @@ func (store *SQLiteDB) initialize() error {
 			ON ai_conversation_messages(state_key, direction, last_seen_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS ai_conversation_messages_source
 			ON ai_conversation_messages(state_key, direction, source_id)`,
+		`CREATE INDEX IF NOT EXISTS ai_conversation_messages_last_seen_at
+			ON ai_conversation_messages(julianday(last_seen_at))`,
 		`CREATE TABLE IF NOT EXISTS local_conversation_state (
 			state_key TEXT PRIMARY KEY,
 			content_digest BLOB NOT NULL,
@@ -1403,6 +1406,40 @@ func (store *SQLiteDB) Maintain(ctx context.Context) (MaintenanceResult, error) 
 			changed = true
 		}
 	}
+	// The complete AI message ledger is durable historical content too. Refresh
+	// LastSeenAt whenever a message is observed, so retaining an old message in
+	// a still-active conversation does not make it expire while current, while
+	// an abandoned conversation cannot keep content forever.
+	for _, cleanup := range []struct {
+		statement       string
+		conversationLog bool
+	}{
+		{
+			statement: `DELETE FROM ai_conversation_messages
+			 WHERE julianday(last_seen_at) < julianday(?)`,
+			conversationLog: true,
+		},
+		{
+			statement: `DELETE FROM ai_audit_watermarks
+			 WHERE julianday(updated_at) < julianday(?)`,
+		},
+		{
+			statement: `DELETE FROM local_conversation_state
+			 WHERE julianday(updated_at) < julianday(?)`,
+		},
+	} {
+		deleted, deleteErr := store.db.ExecContext(ctx, cleanup.statement, cutoff)
+		if deleteErr != nil {
+			return result, fmt.Errorf("clean expired sqlite history: %w", deleteErr)
+		}
+		removed, _ := deleted.RowsAffected()
+		if removed > 0 {
+			changed = true
+			if cleanup.conversationLog {
+				result.DeletedMessages += removed
+			}
+		}
+	}
 
 	if changed || before > store.maxBytes {
 		if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
@@ -1419,16 +1456,10 @@ func (store *SQLiteDB) Maintain(ctx context.Context) (MaintenanceResult, error) 
 	if err != nil {
 		return result, err
 	}
-	// Capacity is shared by the primary SQLite database, its WAL, the analytics
-	// database, immutable AI captures and product logs. Captures alone may use
-	// 256 MiB, so reserving only a quarter of the product quota lets the SQLite
-	// files push the measured state directory over the hard limit. Reserve
-	// 320 MiB on production-sized installations while preserving the existing
-	// proportional behavior for small test databases.
-	reserve := max(int64(1<<20), store.maxBytes/4)
-	captureReserve := min(store.maxBytes/2, int64(320<<20))
-	reserve = max(reserve, captureReserve)
-	targetBytes := max(int64(1), store.maxBytes-reserve)
+	// MaxBytes is the combined primary-database, WAL and analytics threshold.
+	// Cleanup starts only after that threshold is exceeded rather than
+	// sacrificing recent history early to reserve room for other files.
+	targetBytes := max(int64(1), store.maxBytes)
 	current, err = store.fileBytesLocked()
 	if err != nil {
 		return result, err
@@ -1504,6 +1535,36 @@ func (store *SQLiteDB) Maintain(ctx context.Context) (MaintenanceResult, error) 
 			return result, err
 		}
 	}
+	// The AI message ledger can be much larger than the session rows that refer
+	// to it. Remove its oldest complete messages in bounded batches when it is
+	// what keeps SQLite above the shared capacity threshold. Invalidating the
+	// small derived watermarks forces any future replay of a still-used
+	// conversation to be classified and reported again from complete content.
+	for current > targetBytes {
+		removed, removeErr := store.deleteOldestConversationMessagesLocked(
+			ctx, current-targetBytes,
+		)
+		if removeErr != nil {
+			return result, fmt.Errorf("enforce sqlite history capacity: %w", removeErr)
+		}
+		result.DeletedMessages += removed
+		if removed == 0 {
+			break
+		}
+		if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+			return result, err
+		}
+		if err := store.compactLocked(ctx); err != nil {
+			return result, fmt.Errorf("compact sqlite after message cleanup: %w", err)
+		}
+		if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+			return result, fmt.Errorf("truncate sqlite after message cleanup: %w", err)
+		}
+		current, err = store.fileBytesLocked()
+		if err != nil {
+			return result, err
+		}
+	}
 	if store.analytics != nil {
 		primaryBytes, sizeErr := fileBytes([]string{store.path, store.path + "-wal"})
 		if sizeErr != nil {
@@ -1531,6 +1592,79 @@ func (store *SQLiteDB) Maintain(ctx context.Context) (MaintenanceResult, error) 
 	}
 	result.AfterBytes = after
 	return result, nil
+}
+
+func (store *SQLiteDB) deleteOldestConversationMessagesLocked(
+	ctx context.Context,
+	overageBytes int64,
+) (int64, error) {
+	if overageBytes <= 0 {
+		return 0, nil
+	}
+	rows, err := store.db.QueryContext(ctx, `
+		SELECT rowid, length(content)
+		  FROM ai_conversation_messages
+		 ORDER BY julianday(last_seen_at) ASC, rowid ASC
+		 LIMIT 50000`)
+	if err != nil {
+		return 0, err
+	}
+	rowIDs := make([]int64, 0, 64)
+	target := overageBytes + overageBytes/4
+	var estimated int64
+	for rows.Next() {
+		var rowID, contentBytes int64
+		if err := rows.Scan(&rowID, &contentBytes); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		rowIDs = append(rowIDs, rowID)
+		estimated += contentBytes + 256
+		if estimated >= target {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	if len(rowIDs) == 0 {
+		return 0, nil
+	}
+	transaction, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer transaction.Rollback()
+	statement, err := transaction.PrepareContext(
+		ctx, `DELETE FROM ai_conversation_messages WHERE rowid=?`,
+	)
+	if err != nil {
+		return 0, err
+	}
+	var deleted int64
+	for _, rowID := range rowIDs {
+		result, deleteErr := statement.ExecContext(ctx, rowID)
+		if deleteErr != nil {
+			_ = statement.Close()
+			return 0, deleteErr
+		}
+		count, _ := result.RowsAffected()
+		deleted += count
+	}
+	if err := statement.Close(); err != nil {
+		return 0, err
+	}
+	if _, err := transaction.ExecContext(ctx, `DELETE FROM ai_audit_watermarks`); err != nil {
+		return 0, err
+	}
+	if err := transaction.Commit(); err != nil {
+		return 0, err
+	}
+	return deleted, nil
 }
 
 func (store *SQLiteDB) trimOldestSessionContentLocked(

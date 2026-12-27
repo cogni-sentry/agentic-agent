@@ -860,11 +860,12 @@ func runDaemon(arguments []string) error {
 			return
 		}
 		log.Printf(
-			"sqlite maintenance: backup=%s before=%d after=%d deleted_sessions=%d trimmed_sessions=%d",
+			"sqlite maintenance: backup=%s before=%d after=%d deleted_sessions=%d deleted_messages=%d trimmed_sessions=%d",
 			result.BackupPath,
 			result.BeforeBytes,
 			result.AfterBytes,
 			result.DeletedSessions,
+			result.DeletedMessages,
 			result.TrimmedSessions,
 		)
 	})

@@ -149,8 +149,8 @@ func TestMaintenanceTrimsActiveConversationContentBeforeExceedingQuota(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.TrimmedSessions == 0 || result.AfterBytes > 2<<20 {
-		t.Fatalf("active-session capacity cleanup = %#v, want <= 2 MiB", result)
+	if result.TrimmedSessions == 0 || result.AfterBytes > 4<<20 {
+		t.Fatalf("active-session capacity cleanup = %#v, want <= 4 MiB", result)
 	}
 	sessions, err := database.LoadSessions(sessionCount)
 	if err != nil {

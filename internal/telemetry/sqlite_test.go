@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -178,6 +179,166 @@ func TestSQLiteExpiredSessionMaintenanceUsesDedicatedIndex(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("expired-session maintenance does not use sessions_closed_updated_at_jd")
+	}
+}
+
+func TestSQLiteMaintenancePrunesExpiredConversationHistory(t *testing.T) {
+	database, err := OpenSQLite(
+		filepath.Join(t.TempDir(), "guard.db"),
+		SQLiteOptions{Retention: 7 * 24 * time.Hour},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	now := time.Now().UTC()
+	old := now.Add(-8 * 24 * time.Hour).Format(time.RFC3339Nano)
+	recent := now.Add(-time.Hour).Format(time.RFC3339Nano)
+	for _, message := range []struct {
+		hash, seen string
+	}{
+		{"expired-message", old},
+		{"recent-message", recent},
+	} {
+		if _, err := database.db.Exec(`
+			INSERT INTO ai_conversation_messages(
+				state_key, direction, content_hash, occurrence, content,
+				first_seen_at, last_seen_at
+			) VALUES('conversation', 'request', ?, 1, ?, ?, ?)`,
+			message.hash, []byte("complete message"), message.seen, message.seen,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, statement := range []struct {
+		query string
+		args  []any
+	}{
+		{
+			`INSERT INTO ai_audit_watermarks(
+				state_key, message_count, prefix_digest, updated_at
+			 ) VALUES(?, 1, ?, ?)`,
+			[]any{"watermark", make([]byte, 32), old},
+		},
+		{
+			`INSERT INTO local_conversation_state(
+				state_key, content_digest, updated_at
+			 ) VALUES(?, ?, ?)`,
+			[]any{"local-state", make([]byte, 32), old},
+		},
+	} {
+		if _, err := database.db.Exec(statement.query, statement.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := database.Maintain(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.DeletedMessages != 1 {
+		t.Fatalf("maintenance = %#v, want one deleted message", result)
+	}
+	var count int
+	if err := database.db.QueryRow(
+		`SELECT COUNT(*) FROM ai_conversation_messages`,
+	).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("conversation messages = %d, want only the recent row", count)
+	}
+	for _, table := range []string{"ai_audit_watermarks", "local_conversation_state"} {
+		if err := database.db.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Fatalf("%s rows = %d, want expired state removed", table, count)
+		}
+	}
+}
+
+func TestSQLiteCapacityCleanupWaitsUntilDatabaseExceedsThreshold(t *testing.T) {
+	database, err := OpenSQLite(
+		filepath.Join(t.TempDir(), "guard.db"),
+		SQLiteOptions{Retention: 7 * 24 * time.Hour, MaxBytes: 10 << 20},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	insertConversationMessages(t, database, 7, 512<<10)
+	before, err := database.FileBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before <= 5<<20 || before >= 10<<20 {
+		t.Fatalf("fixture SQLite size = %d, want between the old reserved target and 10 MiB", before)
+	}
+	result, err := database.Maintain(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.DeletedMessages != 0 {
+		t.Fatalf("maintenance deleted history below the 10 MiB threshold: %#v", result)
+	}
+}
+
+func TestSQLiteCapacityCleanupIncludesConversationMessageLedger(t *testing.T) {
+	database, err := OpenSQLite(
+		filepath.Join(t.TempDir(), "guard.db"),
+		SQLiteOptions{Retention: 7 * 24 * time.Hour, MaxBytes: 2 << 20},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	insertConversationMessages(t, database, 8, 512<<10)
+	if _, err := database.db.Exec(`
+		INSERT INTO ai_audit_watermarks(
+			state_key, message_count, prefix_digest, updated_at
+		) VALUES('watermark', 1, ?, ?)`,
+		make([]byte, 32), time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		t.Fatal(err)
+	}
+	result, err := database.Maintain(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.DeletedMessages == 0 || result.AfterBytes > 2<<20 {
+		t.Fatalf("maintenance = %#v, want message cleanup below 2 MiB", result)
+	}
+	var watermarks int
+	if err := database.db.QueryRow(
+		`SELECT COUNT(*) FROM ai_audit_watermarks`,
+	).Scan(&watermarks); err != nil {
+		t.Fatal(err)
+	}
+	if watermarks != 0 {
+		t.Fatalf("watermarks after capacity cleanup = %d, want 0", watermarks)
+	}
+}
+
+func insertConversationMessages(
+	t *testing.T,
+	database *SQLiteDB,
+	count, contentBytes int,
+) {
+	t.Helper()
+	now := time.Now().UTC()
+	content := bytes.Repeat([]byte("x"), contentBytes)
+	for index := 0; index < count; index++ {
+		seen := now.Add(-time.Duration(index+1) * time.Minute).Format(time.RFC3339Nano)
+		if _, err := database.db.Exec(`
+			INSERT INTO ai_conversation_messages(
+				state_key, direction, content_hash, occurrence, content,
+				first_seen_at, last_seen_at
+			) VALUES(?, 'request', ?, 1, ?, ?, ?)`,
+			"capacity-conversation", "message-"+string(rune('a'+index)),
+			content, seen, seen,
+		); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
