@@ -581,7 +581,9 @@ test("security center explains regex, skill, and management platform results tog
   await expect(page.getByRole("heading", { name: "看看 AI 接触的内容有没有风险" })).toBeVisible();
   await expect(page.getByTestId("security-summary")).toContainText("发现的风险线索");
   await expect(page.getByTestId("security-summary")).toContainText("AI 扩展已检查");
-  await expect.poll(() => page.locator(".security-tabs button > span").allTextContents()).toEqual(["3", "1", "1", "1"]);
+  // Unfinished scans are one explicit coverage finding rather than an implied
+  // clean result. It is counted with the Skill findings in every tab.
+  await expect.poll(() => page.locator(".security-tabs button > span").allTextContents()).toEqual(["4", "1", "2", "1"]);
   await expect(page.getByRole("tab", { name: /AI 扩展检查/ })).toContainText("13 待检查");
   await expect(page.getByTestId("security-summary")).toContainText("综合分析已完成");
   await expect(page.locator(".security-source-grid")).toContainText("AI 扩展检查");
@@ -590,7 +592,8 @@ test("security center explains regex, skill, and management platform results tog
   await expect(page.getByTestId("security-finding-regex")).toContainText("命中规则 credential.provider-token");
   await expect(page.getByTestId("security-finding-regex")).toContainText("本机保存的原始内容（未脱敏）");
   await expect(page.getByTestId("security-finding-regex")).toContainText("sk-fixture-raw-7F2A");
-  await expect(page.getByTestId("security-finding-skill")).toContainText("guard-review");
+  await expect(page.getByTestId("security-finding-skill").filter({ hasText: "guard-review" }))
+    .toContainText("guard-review");
   await expect(page.getByTestId("security-finding-platform")).toContainText("Codex 发送到 api.openai.com");
   await expect(page.getByTestId("security-finding-platform")).toContainText("请求中出现了内部项目路径，可能包含不应交给外部模型的工作上下文。");
   await expect(page.getByTestId("security-finding-platform")).toContainText("请检查 src/internal/customer-export.ts 中的导出逻辑");
@@ -605,7 +608,10 @@ test("security center explains regex, skill, and management platform results tog
   await expect(page.getByTestId("security-finding-regex")).toHaveCount(0);
   await expect(page.locator("body")).not.toContainText("检查终端网络策略并给出修复建议");
   await page.getByRole("tab", { name: /AI 扩展检查/ }).click();
-  await expect(page.getByTestId("security-finding-skill")).toHaveCount(1);
+  await expect(page.getByTestId("security-finding-skill")).toHaveCount(2);
+  await expect(page.getByTestId("security-finding-skill").filter({ hasText: "guard-review" })).toHaveCount(1);
+  await expect(page.getByTestId("security-finding-skill").filter({ hasText: "尚未完成安全检查" }))
+    .toContainText("首次检查尚未完成");
 });
 
 test("security findings paginate, search, and filter without losing context", async ({ page, request }) => {
@@ -646,16 +652,16 @@ test("security findings paginate, search, and filter without losing context", as
   const pagination = page.getByTestId("security-pagination");
   await expect(page.getByTestId("security-list-toolbar")).toBeVisible();
   await expect(page.locator(".security-finding")).toHaveCount(10);
-  await expect(pagination).toContainText("共 16 条");
+  await expect(pagination).toContainText("共 17 条");
   await expect(pagination).toContainText("第 1 / 2 页");
 
   await pagination.getByRole("button", { name: "下一页" }).click();
   await expect(pagination).toContainText("第 2 / 2 页");
-  await expect(page.locator(".security-finding")).toHaveCount(6);
+  await expect(page.locator(".security-finding")).toHaveCount(7);
 
   const search = page.getByTestId("security-search");
   await search.fill("分页模型 14");
-  await expect(page.getByTestId("security-result-count")).toContainText("筛选后 1 / 16 条");
+  await expect(page.getByTestId("security-result-count")).toContainText("筛选后 1 / 17 条");
   await expect(pagination).toContainText("第 1 / 1 页");
   await expect(page.locator(".security-finding")).toHaveCount(1);
   await expect(page.locator(".security-finding")).not.toContainText("分页线索 14");
@@ -665,7 +671,7 @@ test("security findings paginate, search, and filter without losing context", as
 
   await page.getByRole("button", { name: "清空搜索" }).click();
   await page.getByTestId("security-level-filter").selectOption("high");
-  await expect(page.getByTestId("security-result-count")).toContainText("筛选后 7 / 16 条");
+  await expect(page.getByTestId("security-result-count")).toContainText("筛选后 7 / 17 条");
   await expect(page.locator(".security-finding")).toHaveCount(7);
   await expect(pagination).toContainText("第 1 / 1 页");
 
@@ -676,7 +682,7 @@ test("security findings paginate, search, and filter without losing context", as
   await expect(page.locator(".security-finding")).toHaveCount(10);
 
   await pagination.getByRole("combobox", { name: "每页条数" }).selectOption("20");
-  await expect(page.locator(".security-finding")).toHaveCount(16);
+  await expect(page.locator(".security-finding")).toHaveCount(17);
   await expect(pagination).toContainText("第 1 / 1 页");
 });
 
@@ -711,11 +717,15 @@ test("pending skills are explained as an inventory instead of pretending they we
 
   await page.goto("/security");
   await page.getByRole("tab", { name: /AI 扩展检查/ }).click();
-  await expect(page.getByTestId("security-empty")).toContainText(`还有 ${pendingItems.length} 个 AI 扩展等待检查`);
-  await expect(page.getByTestId("security-empty")).toContainText("只找到了 AI 扩展");
-  await expect(page.getByTestId("security-empty")).toContainText("自动检查当前关闭");
-  await expect(page.getByTestId("security-empty")).not.toContainText("已检查技能暂未发现");
-  await page.getByRole("button", { name: `查看 ${pendingItems.length} 个 AI 扩展` }).click();
+  const pendingFinding = page.getByTestId("security-finding-skill")
+    .filter({ hasText: `${pendingItems.length} 个 AI 插件或技能等待手动检查` });
+  await expect(pendingFinding).toHaveCount(1);
+  await expect(pendingFinding).toContainText("尚未开始手动扫描");
+  await expect(pendingFinding).not.toContainText("已经检查的 AI 内容");
+  await pendingFinding.getByTestId("security-finding-open").click();
+  await expect(page.getByTestId("page-security-alert-detail")).toContainText("扫描方式：手动触发");
+  await page.getByRole("button", { name: /返回安全检查/ }).click();
+  await page.getByTestId("nav-apps").click();
   await expect(page).toHaveURL(/\/apps$/);
 });
 

@@ -52,6 +52,7 @@ type platformNetworkInterceptConfig struct {
 	DisableLocalProxyDiscovery  bool
 	ExplicitLocalProxyEndpoints []string
 	CertificateBypass           *transparent.CertificateBypass
+	ExternalAccessBlocked       func(telemetry.ProcessInfo, string) bool
 	Status                      func(telemetry.NetworkInterceptSnapshot)
 }
 
@@ -170,21 +171,22 @@ func startPlatformNetworkIntercept(
 		}
 	}
 	bridge, err := transparent.NewBridge(transparent.BridgeConfig{
-		GuardSocket:          config.GuardSocket,
-		LocalProxyEndpoints:  append([]string(nil), localProxyEndpoints...),
-		IsLocalProxyProcess:  linuxLocalProxyProcessMatcher(ctx, localProxyEndpoints),
-		Resolver:             backend,
-		ProcessResolver:      processResolver,
-		PolicyResolver:       policyClient,
-		PolicyTimeout:        3 * time.Second,
-		RevalidateInterval:   10 * time.Second,
-		ProcessLookupTimeout: 2 * time.Second,
-		BypassOnPolicyError:  true,
-		PeekTimeout:          150 * time.Millisecond,
-		FlowTimeout:          10 * time.Second,
-		CertificateBypass:    config.CertificateBypass,
-		Telemetry:            config.Store,
-		OnNetworkFailure:     onNetworkFailure,
+		GuardSocket:           config.GuardSocket,
+		LocalProxyEndpoints:   append([]string(nil), localProxyEndpoints...),
+		IsLocalProxyProcess:   linuxLocalProxyProcessMatcher(ctx, localProxyEndpoints),
+		Resolver:              backend,
+		ProcessResolver:       processResolver,
+		PolicyResolver:        policyClient,
+		PolicyTimeout:         3 * time.Second,
+		RevalidateInterval:    10 * time.Second,
+		ProcessLookupTimeout:  2 * time.Second,
+		BypassOnPolicyError:   true,
+		PeekTimeout:           150 * time.Millisecond,
+		FlowTimeout:           10 * time.Second,
+		CertificateBypass:     config.CertificateBypass,
+		ExternalAccessBlocked: config.ExternalAccessBlocked,
+		Telemetry:             config.Store,
+		OnNetworkFailure:      onNetworkFailure,
 	})
 	if err != nil {
 		backend.Close()

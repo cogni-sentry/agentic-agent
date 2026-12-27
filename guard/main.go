@@ -1028,7 +1028,14 @@ func runDaemon(arguments []string) error {
 			DisableLocalProxyDiscovery:  *disableLocalProxyDiscovery,
 			ExplicitLocalProxyEndpoints: networkInterceptLocalProxies,
 			CertificateBypass:           certificateBypass,
-			Status:                      networkInterceptStatus,
+			ExternalAccessBlocked: func(process telemetry.ProcessInfo, host string) bool {
+				if !telemetryStore.ExternalAccessConnectionBlocked(process, host) {
+					return false
+				}
+				_ = telemetryStore.ObserveExternalAccessDomain(process, host)
+				return true
+			},
+			Status: networkInterceptStatus,
 		})
 		if interceptErr != nil {
 			// Stay in the same service and fail open when the native capture

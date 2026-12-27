@@ -30,6 +30,7 @@ import { OverviewPage } from "./pages/OverviewPage";
 import { AssetsPage } from "./pages/AssetsPage";
 import { RuntimePage } from "./pages/RuntimePage";
 import { PolicyPage } from "./pages/PolicyPage";
+import { ExternalAccessPage } from "./pages/ExternalAccessPage";
 import { DiagnosticsPage } from "./pages/DiagnosticsPage";
 import { AlertManagementPage } from "./pages/AlertManagementPage";
 import { MacOSAccessDialog } from "./components/MacOSAccessDialog";
@@ -43,7 +44,7 @@ import { applyLocale, readLocale, setLocale, type AppLocale } from "./i18n";
 
 type RuntimeView = "agents" | "sessions";
 type ConsumerPage = "home" | "security" | "activity" | "apps";
-type AdvancedPage = "overview" | "alerts" | "assets" | "runtime" | "policy" | "diagnostics";
+type AdvancedPage = "overview" | "alerts" | "assets" | "runtime" | "policy" | "external" | "diagnostics";
 type AppArea = "consumer" | "advanced";
 type Toast = { id: number; message: string; tone: "success" | "error" };
 
@@ -60,6 +61,7 @@ const advancedNav: Array<{ id: AdvancedPage; label: string; description: string;
   { id: "assets", label: "AI 应用与资源", description: "查看发现的应用、网站和扩展", icon: "M4 5h16v14H4zM8 9h8M8 13h5" },
   { id: "runtime", label: "连接与活动", description: "查看 AI 应用的连接情况", icon: "M3 12h4l2.5 6 5-12 2.5 6h4" },
   { id: "policy", label: "保护设置", description: "暂停或恢复应用保护", icon: "M12 3l7 3v5c0 4.6-2.8 8-7 10-4.2-2-7-5.4-7-10V6l7-3z" },
+  { id: "external", label: "外链管控", description: "管控 AI 智能体的域名与 API", icon: "M5 12h14M12 5l7 7-7 7" },
   { id: "diagnostics", label: "连接与修复", description: "处理无法连接或扫描问题", icon: "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM4.6 15a8 8 0 0 1 0-6M19.4 9a8 8 0 0 1 0 6" },
 ];
 
@@ -78,6 +80,7 @@ function locationForPath(pathname: string): AppLocation {
   if (pathname === "/advanced/alerts" || pathname === "/alerts") return { area: "advanced", advancedPage: "alerts" };
   if (pathname === "/advanced/network" || pathname === "/network") return { area: "advanced", advancedPage: "runtime" };
   if (pathname === "/advanced/policy" || pathname === "/domains") return { area: "advanced", advancedPage: "policy" };
+  if (pathname === "/advanced/external") return { area: "advanced", advancedPage: "external" };
   if (pathname === "/advanced/diagnostics" || pathname === "/diagnostics") return { area: "advanced", advancedPage: "diagnostics" };
   return { area: "consumer", consumerPage: "home" };
 }
@@ -756,6 +759,9 @@ export default function App() {
               onGlobalToggle={toggleGlobal}
               onReproxy={reproxyExisting}
             />
+          ) : null}
+          {snapshot && area === "advanced" && advancedPage === "external" ? (
+            <ExternalAccessPage snapshot={visibleSnapshot!} notify={notify} refresh={refresh} />
           ) : null}
           {snapshot && area === "advanced" && advancedPage === "diagnostics" ? (
             <DiagnosticsPage

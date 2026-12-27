@@ -79,6 +79,19 @@ AGENTICGUARD_E2E_PKI_DIR=/secure/test-pki make package-linux-e2e
 go test ./internal/telemetry ./internal/explicit ./internal/ui ./guard
 ```
 
+AI 外链发现、离线规则和请求阻断的聚焦回归：
+
+```bash
+go test ./internal/proxypolicy ./internal/telemetry -run 'TestExternalAccess'
+go test ./internal/explicit -run 'TestLocalExternalAccess|TestLocalMITMBlocksDisallowedExternalAPI|TestPublishPendingNetworkSessionsUploadsMetadataOnce'
+cd desktop && npm run test && npm run build
+```
+
+其中 `internal/explicit/external_access_test.go` 会经过本地 MITM 的 HTTP 请求
+处理链访问受控 TLS 源站：放行用例校验源站收到原始请求体，阻断用例校验请求在
+回源前得到 `403`。`internal/telemetry` 用例同时关闭平台连接，验证终端仍能展示、
+决策并在重启后恢复本机规则。
+
 相关用例必须覆盖：
 
 - 主库与分析库分离，首页统计仅从分析库桶读取；

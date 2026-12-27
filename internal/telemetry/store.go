@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -98,21 +99,22 @@ type Snapshot struct {
 	// ProgramScanAt is absent until a successful process enumeration in this Guard instance.
 	ProgramScanAt *time.Time `json:"program_scan_at,omitempty"`
 
-	GeneratedAt   time.Time                `json:"generated_at"`
-	Guard         GuardSnapshot            `json:"guard"`
-	Gateway       GatewaySnapshot          `json:"gateway"`
-	Heartbeat     HeartbeatSnapshot        `json:"heartbeat"`
-	Resources     ResourceSnapshot         `json:"resources"`
-	Processes     []ProcessSummary         `json:"processes"`
-	Sessions      []Session                `json:"sessions"`
-	Assets        []AssetSummary           `json:"assets"`
-	AssetScan     AssetScanSnapshot        `json:"asset_scan"`
-	SkillScan     SkillScanSnapshot        `json:"skill_scan"`
-	PlatformAudit PlatformAuditSnapshot    `json:"platform_audit"`
-	Domains       []DomainSummary          `json:"domains"`
-	Network       NetworkInterceptSnapshot `json:"network_intercept"`
-	LocalMITM     LocalMITMHealthSnapshot  `json:"local_mitm"`
-	Analytics     AnalyticsSnapshot        `json:"analytics"`
+	GeneratedAt    time.Time                `json:"generated_at"`
+	Guard          GuardSnapshot            `json:"guard"`
+	Gateway        GatewaySnapshot          `json:"gateway"`
+	Heartbeat      HeartbeatSnapshot        `json:"heartbeat"`
+	Resources      ResourceSnapshot         `json:"resources"`
+	Processes      []ProcessSummary         `json:"processes"`
+	Sessions       []Session                `json:"sessions"`
+	Assets         []AssetSummary           `json:"assets"`
+	AssetScan      AssetScanSnapshot        `json:"asset_scan"`
+	SkillScan      SkillScanSnapshot        `json:"skill_scan"`
+	PlatformAudit  PlatformAuditSnapshot    `json:"platform_audit"`
+	Domains        []DomainSummary          `json:"domains"`
+	Network        NetworkInterceptSnapshot `json:"network_intercept"`
+	LocalMITM      LocalMITMHealthSnapshot  `json:"local_mitm"`
+	Analytics      AnalyticsSnapshot        `json:"analytics"`
+	ExternalAccess ExternalAccessSnapshot   `json:"external_access"`
 }
 
 type LocalMITMHealthSnapshot struct {
@@ -533,54 +535,59 @@ type EndOptions struct {
 }
 
 type Store struct {
-	mu                    sync.RWMutex
-	pid                   int
-	startedAt             time.Time
-	ready                 bool
-	proxyEnabled          bool
-	listen                string
-	bridge                string
-	gateway               string
-	serverName            string
-	gatewayConfigured     bool
-	gatewayError          string
-	sessions              map[string]*Session
-	total                 uint64
-	heartbeat             HeartbeatSnapshot
-	resolver              ProcessResolver
-	processPaths          []string
-	processNames          []string
-	bypassUnmatched       bool
-	processOverrides      map[string]bool
-	domainOverrides       map[string]bool
-	observations          map[string]processObservation
-	processObserver       func(ProcessInfo)
-	programScanMu         sync.Mutex
-	programScan           programScan
-	currentProcesses      map[string][]ProcessInfo
-	hasProcessSnapshot    bool
-	processSnapshotAt     time.Time
-	persistence           *SQLiteDB
-	sessionPersistence    *sessionPersistenceQueue
-	storageError          string
-	assets                map[string]AssetSummary
-	protectedProgramPaths map[string]struct{}
-	assetLastScan         time.Time
-	assetScanMode         string
-	assetScanDuration     time.Duration
-	assetScanCPU          float64
-	assetScanBudget       float64
-	assetScanDelay        time.Duration
-	assetScanError        string
-	assetSyncError        string
-	assetCoverage         AssetCoverage
-	assetReviewQueue      []AssetReviewItem
-	skillScan             SkillScanSnapshot
-	platformAudit         PlatformAuditSnapshot
-	gatewayPolicy         *proxypolicy.Policy
-	learnedFlows          map[string]learnedFlowEntry
-	networkIntercept      NetworkInterceptSnapshot
-	localMITM             LocalMITMHealthSnapshot
+	mu                         sync.RWMutex
+	pid                        int
+	startedAt                  time.Time
+	ready                      bool
+	proxyEnabled               bool
+	listen                     string
+	bridge                     string
+	gateway                    string
+	serverName                 string
+	gatewayConfigured          bool
+	gatewayError               string
+	sessions                   map[string]*Session
+	total                      uint64
+	heartbeat                  HeartbeatSnapshot
+	resolver                   ProcessResolver
+	processPaths               []string
+	processNames               []string
+	bypassUnmatched            bool
+	processOverrides           map[string]bool
+	domainOverrides            map[string]bool
+	observations               map[string]processObservation
+	processObserver            func(ProcessInfo)
+	programScanMu              sync.Mutex
+	programScan                programScan
+	currentProcesses           map[string][]ProcessInfo
+	hasProcessSnapshot         bool
+	processSnapshotAt          time.Time
+	persistence                *SQLiteDB
+	sessionPersistence         *sessionPersistenceQueue
+	storageError               string
+	assets                     map[string]AssetSummary
+	protectedProgramPaths      map[string]struct{}
+	assetLastScan              time.Time
+	assetScanMode              string
+	assetScanDuration          time.Duration
+	assetScanCPU               float64
+	assetScanBudget            float64
+	assetScanDelay             time.Duration
+	assetScanError             string
+	assetSyncError             string
+	assetCoverage              AssetCoverage
+	assetReviewQueue           []AssetReviewItem
+	skillScan                  SkillScanSnapshot
+	platformAudit              PlatformAuditSnapshot
+	gatewayPolicy              *proxypolicy.Policy
+	externalAccessLocal        *proxypolicy.ExternalAccessPolicy
+	externalAccessSource       string
+	externalAccessRevision     string
+	externalAccessObservations map[string]*externalAccessObservationState
+	externalAccessSequence     uint64
+	learnedFlows               map[string]learnedFlowEntry
+	networkIntercept           NetworkInterceptSnapshot
+	localMITM                  LocalMITMHealthSnapshot
 }
 
 const processObservationRefreshInterval = 30 * time.Second
@@ -1546,6 +1553,14 @@ func (store *Store) AttachSQLite(database *SQLiteDB) error {
 	if err != nil {
 		return err
 	}
+	externalAccessLocal, hasExternalAccessLocal, err := database.LoadExternalAccessPolicy()
+	if err != nil {
+		return err
+	}
+	externalAccessSource, externalAccessRevision, hasExternalAccessOrigin, err := database.LoadExternalAccessPolicyOrigin()
+	if err != nil {
+		return err
+	}
 	lastSeen, err := database.loadProgramLastSeen()
 	if err != nil {
 		return err
@@ -1598,6 +1613,15 @@ func (store *Store) AttachSQLite(database *SQLiteDB) error {
 	}
 	store.processOverrides = policies
 	store.domainOverrides = domainPolicies
+	if hasExternalAccessLocal {
+		store.externalAccessLocal = &externalAccessLocal
+		if hasExternalAccessOrigin {
+			store.externalAccessSource = externalAccessSource
+			store.externalAccessRevision = externalAccessRevision
+		} else {
+			store.externalAccessSource = "local"
+		}
+	}
 	store.observations = observations
 	store.programScan.lastSeen = lastSeen
 	store.sessions = make(map[string]*Session, len(sessions))
@@ -2422,11 +2446,36 @@ func (store *Store) processProxyDecisionLocked(process ProcessInfo) (bool, bool)
 // When central policy is disabled, guard-local process and domain overrides
 // become effective again.
 func (store *Store) ApplyGatewayPolicy(policy proxypolicy.Policy) {
+	var managedExternal proxypolicy.ExternalAccessPolicy
+	var releasedExternal proxypolicy.ExternalAccessPolicy
+	managedExternalReady := false
+	releaseOverride := policy.Configured && !policy.ExternalAccess.ForceOverride
+	var storageErr error
+	if policy.Configured {
+		var err error
+		managedExternal, err = proxypolicy.NormalizeExternalAccess(policy.ExternalAccess, time.Now().UTC())
+		if err == nil && managedExternal.ForceOverride {
+			managedExternalReady = true
+			if encoded, encodeErr := json.Marshal(managedExternal); encodeErr == nil {
+				store.mu.RLock()
+				database := store.persistence
+				store.mu.RUnlock()
+				if database != nil {
+					storageErr = database.SaveExternalAccessPolicy(encoded, managedExternal.UpdatedAt)
+					if storageErr == nil {
+						storageErr = database.SaveExternalAccessPolicyOrigin("platform", policy.Revision)
+					}
+				}
+			}
+		} else if err == nil {
+			releasedExternal = managedExternal
+		}
+	}
 	store.mu.Lock()
-	defer store.mu.Unlock()
 	if !policy.Configured && len(policy.LearnedTrafficTargets) == 0 &&
 		len(policy.ProcessProofRules) == 0 {
 		store.gatewayPolicy = nil
+		store.mu.Unlock()
 		return
 	}
 	copied := policy
@@ -2434,6 +2483,13 @@ func (store *Store) ApplyGatewayPolicy(policy proxypolicy.Policy) {
 	copied.Processes = append([]proxypolicy.ProcessRule(nil), policy.Processes...)
 	copied.PrivateNetworks = append([]string(nil), policy.PrivateNetworks...)
 	copied.Assets = append([]proxypolicy.AssetRule(nil), policy.Assets...)
+	copied.ExternalAccess = policy.ExternalAccess
+	if managedExternalReady {
+		copied.ExternalAccess = managedExternal
+	}
+	copied.ExternalAccess.Rules = append(
+		[]proxypolicy.ExternalAccessRule(nil), policy.ExternalAccess.Rules...,
+	)
 	copied.LearnedTrafficTargets = append(
 		[]proxypolicy.LearnedTrafficTarget(nil),
 		policy.LearnedTrafficTargets...,
@@ -2447,7 +2503,44 @@ func (store *Store) ApplyGatewayPolicy(policy proxypolicy.Policy) {
 		copied.Assets[index].Ports = append([]int(nil), policy.Assets[index].Ports...)
 	}
 	store.gatewayPolicy = &copied
+	releasedOverride := false
+	if managedExternalReady {
+		// Central policy is authoritative while managed. Persist the same
+		// canonical copy so an offline restart continues using the last
+		// platform decision from SQLite.
+		store.externalAccessLocal = &copied.ExternalAccess
+		store.externalAccessSource = "platform"
+		store.externalAccessRevision = policy.Revision
+	} else if releaseOverride && store.externalAccessLocal != nil &&
+		(store.externalAccessSource == "platform" || store.externalAccessLocal.ForceOverride) {
+		// Turning off platform override hands the last applied policy back to
+		// the terminal. Its configuration is kept unchanged and becomes local.
+		released := releasedExternal
+		store.externalAccessLocal = &released
+		store.externalAccessSource = "local"
+		store.externalAccessRevision = ""
+		releasedOverride = true
+	}
+	store.refreshExternalAccessDecisionsLocked()
 	store.syncLearnedTrafficTargetsLocked(copied.LearnedTrafficTargets, time.Now().UTC())
+	store.mu.Unlock()
+	if releasedOverride && storageErr == nil {
+		store.mu.RLock()
+		database := store.persistence
+		store.mu.RUnlock()
+		if database != nil {
+			encoded, encodeErr := json.Marshal(releasedExternal)
+			if encodeErr != nil {
+				storageErr = encodeErr
+			} else {
+				storageErr = database.SaveExternalAccessPolicy(encoded, releasedExternal.UpdatedAt)
+				if storageErr == nil {
+					storageErr = database.SaveExternalAccessPolicyOrigin("local", "")
+				}
+			}
+		}
+	}
+	store.recordStorageError(storageErr)
 }
 
 func (store *Store) SetNetworkIntercept(snapshot NetworkInterceptSnapshot) {
@@ -3240,12 +3333,26 @@ func (store *Store) Snapshot(resources ResourceSnapshot) Snapshot {
 		analytics.Traffic.RetainedAI = sessionAI
 		analytics.Traffic.RetainedNonAI = sessionNonAI
 	}
+	var recentAISessions []Session
+	if database != nil {
+		// The bounded hot-session cache is dominated by active, usually non-AI
+		// flows on a busy terminal. Read a small page of parsed AI history from
+		// the primary store so the concise dashboard can show the activity
+		// behind its 24-hour totals even after those sessions leave that cache.
+		items, err := database.LoadRecentAISessions(20)
+		if err != nil {
+			store.recordStorageError(err)
+		} else {
+			recentAISessions = items
+		}
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 
 	result := Snapshot{
-		GeneratedAt: now,
-		Analytics:   analytics,
+		GeneratedAt:    now,
+		Analytics:      analytics,
+		ExternalAccess: store.externalAccessSnapshotLocked(now),
 		Guard: GuardSnapshot{
 			PID:              store.pid,
 			Ready:            store.ready,
@@ -3303,6 +3410,20 @@ func (store *Store) Snapshot(resources ResourceSnapshot) Snapshot {
 		if session.State == "active" {
 			result.Guard.ActiveFlows++
 		}
+	}
+	seenSessions := make(map[string]struct{}, len(result.Sessions)+len(recentAISessions))
+	for _, session := range result.Sessions {
+		seenSessions[session.ID] = struct{}{}
+	}
+	for _, session := range recentAISessions {
+		if _, exists := seenSessions[session.ID]; exists {
+			continue
+		}
+		copied := session
+		copied.AIContent = compactAIContentForSnapshot(session.AIContent)
+		copied.ClassificationEvidence = nil
+		result.Sessions = append(result.Sessions, copied)
+		seenSessions[copied.ID] = struct{}{}
 	}
 	sort.Slice(result.Sessions, func(left, right int) bool {
 		return result.Sessions[left].StartedAt.After(result.Sessions[right].StartedAt)
@@ -3389,16 +3510,45 @@ func compactSessionsForSnapshot(sessions []Session, limit int) []Session {
 		return sessions
 	}
 	compacted := make([]Session, 0, limit)
-	for _, session := range sessions {
-		if session.State == "active" && len(compacted) < limit {
+	selected := make([]bool, len(sessions))
+	aiLimit := limit / 5
+	aiCount := 0
+	// Preserve recent substantive AI activity before filling the remaining
+	// slots with live flows. The result still contains currently active
+	// sessions, but a busy terminal can no longer hide every AI conversation
+	// behind ordinary background connections.
+	for pass := 0; pass < 2 && aiCount < aiLimit; pass++ {
+		for index, session := range sessions {
+			if aiCount >= aiLimit {
+				break
+			}
+			if selected[index] || normalizeTrafficClass(session.TrafficClass) != "ai" {
+				continue
+			}
+			substantive := sessionHasSubstantiveAIContent(&session)
+			if (pass == 0) != substantive {
+				continue
+			}
+			selected[index] = true
 			compacted = append(compacted, session)
+			aiCount++
 		}
 	}
-	for _, session := range sessions {
+	for index, session := range sessions {
 		if len(compacted) >= limit {
 			break
 		}
-		if session.State != "active" {
+		if !selected[index] && session.State == "active" {
+			selected[index] = true
+			compacted = append(compacted, session)
+		}
+	}
+	for index, session := range sessions {
+		if len(compacted) >= limit {
+			break
+		}
+		if !selected[index] {
+			selected[index] = true
 			compacted = append(compacted, session)
 		}
 	}

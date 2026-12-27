@@ -159,7 +159,7 @@ func (server *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	for _, path := range []string{
 		"/", "/apps", "/activity",
-		"/advanced/overview", "/advanced/assets", "/advanced/network", "/advanced/policy", "/advanced/diagnostics",
+		"/advanced/overview", "/advanced/assets", "/advanced/network", "/advanced/policy", "/advanced/external", "/advanced/diagnostics",
 		// Legacy bookmarks continue to open the matching advanced console view.
 		"/network", "/agents", "/skills", "/domains", "/diagnostics",
 	} {
@@ -171,6 +171,7 @@ func (server *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/skills", server.handleSkillsQuery)
 	mux.HandleFunc("/api/skills/", server.handleSkillPreview)
 	mux.HandleFunc("/api/domains", server.handleDomains)
+	mux.HandleFunc("/api/external-access", server.handleExternalAccess)
 	mux.HandleFunc("/api/proxy", server.handleProxyControl)
 	mux.HandleFunc("/api/shutdown", server.handleShutdown)
 	mux.HandleFunc("/api/reproxy", server.handleReproxy)

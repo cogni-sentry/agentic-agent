@@ -214,6 +214,7 @@ fn validate_request_path(base: &Url, path: &str) -> Result<Url, String> {
         || url.path() == "/api/sessions/clear"
         || url.path().starts_with("/api/sessions/")
         || url.path() == "/api/domains"
+        || url.path() == "/api/external-access"
         || url.path() == "/api/proxy"
         || url.path() == "/api/reproxy"
         || url.path().starts_with("/api/processes/")
@@ -1207,6 +1208,8 @@ mod tests {
         assert!(validate_request_path(&base, "/api/sessions?page=1").is_ok());
         assert!(validate_request_path(&base, "/api/skills?id").is_ok());
         assert!(validate_request_path(&base, "/api/reproxy").is_ok());
+        assert!(validate_request_path(&base, "/api/external-access").is_ok());
+        assert!(validate_request_path(&base, "/api/external-access/subpath").is_err());
         assert!(validate_request_path(&base, "/api/unknown").is_err());
         assert!(validate_request_path(&base, "https://example.com/api/snapshot").is_err());
         assert!(validate_request_path(&base, "/api/../admin").is_err());

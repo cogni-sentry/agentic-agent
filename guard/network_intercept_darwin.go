@@ -50,6 +50,7 @@ type platformNetworkInterceptConfig struct {
 	DisableLocalProxyDiscovery  bool
 	ExplicitLocalProxyEndpoints []string
 	CertificateBypass           *transparent.CertificateBypass
+	ExternalAccessBlocked       func(telemetry.ProcessInfo, string) bool
 	Status                      func(telemetry.NetworkInterceptSnapshot)
 }
 
@@ -248,6 +249,7 @@ func startPlatformNetworkIntercept(
 		DirectSourcePortMin:    protocol.GuardDirectSourcePortMin,
 		DirectSourcePortMax:    protocol.GuardDirectSourcePortMax,
 		CertificateBypass:      config.CertificateBypass,
+		ExternalAccessBlocked:  config.ExternalAccessBlocked,
 		Telemetry:              config.Store,
 		OnNetworkFailure: func(reason string) {
 			notifyNetworkFailure(reason)

@@ -62,6 +62,7 @@ type platformNetworkInterceptConfig struct {
 	DisableLocalProxyDiscovery  bool
 	ExplicitLocalProxyEndpoints []string
 	CertificateBypass           *transparent.CertificateBypass
+	ExternalAccessBlocked       func(telemetry.ProcessInfo, string) bool
 	Status                      func(telemetry.NetworkInterceptSnapshot)
 }
 
@@ -940,19 +941,20 @@ func startPlatformNetworkIntercept(
 		}
 	}
 	bridge, err := transparent.NewBridge(transparent.BridgeConfig{
-		GuardSocket:         config.GuardSocket,
-		Resolver:            &windivertBridgeResolver{routes: routes, base: processResolver},
-		ProcessResolver:     &windivertBridgeResolver{routes: routes, base: processResolver},
-		LocalProxyEndpoints: append([]string(nil), localProxyEndpoints...),
-		IsLocalProxyProcess: windowsLocalProxyProcessMatcher(localProxyEndpoints),
-		PolicyResolver:      policyClient,
-		BypassOnPolicyError: true,
-		PeekTimeout:         150 * time.Millisecond,
-		FlowTimeout:         10 * time.Second,
-		DirectSourcePortMin: protocol.GuardDirectSourcePortMin,
-		DirectSourcePortMax: protocol.GuardDirectSourcePortMax,
-		CertificateBypass:   config.CertificateBypass,
-		Telemetry:           config.Store,
+		GuardSocket:           config.GuardSocket,
+		Resolver:              &windivertBridgeResolver{routes: routes, base: processResolver},
+		ProcessResolver:       &windivertBridgeResolver{routes: routes, base: processResolver},
+		LocalProxyEndpoints:   append([]string(nil), localProxyEndpoints...),
+		IsLocalProxyProcess:   windowsLocalProxyProcessMatcher(localProxyEndpoints),
+		PolicyResolver:        policyClient,
+		BypassOnPolicyError:   true,
+		PeekTimeout:           150 * time.Millisecond,
+		FlowTimeout:           10 * time.Second,
+		DirectSourcePortMin:   protocol.GuardDirectSourcePortMin,
+		DirectSourcePortMax:   protocol.GuardDirectSourcePortMax,
+		CertificateBypass:     config.CertificateBypass,
+		ExternalAccessBlocked: config.ExternalAccessBlocked,
+		Telemetry:             config.Store,
 		OnNetworkFailure: func(reason string) {
 			notifyFailure(reason)
 		},

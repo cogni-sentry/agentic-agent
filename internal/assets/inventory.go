@@ -101,6 +101,15 @@ func (manager *Manager) Ingest(ctx context.Context, submission InventorySubmissi
 			context.WithoutCancel(ctx), submission.LocalConversations,
 		)
 	}
+	// Desktop runs discovery as the signed-in user so macOS can apply that
+	// user's privacy grants, then submits the process table to root Guard.
+	// Keep the display-side liveness snapshot in sync with that submission;
+	// otherwise an asset can be running while the process view stays unknown.
+	manager.store.RecordProgramScan(
+		submission.ProcessPaths,
+		submission.ProcessParents,
+		submission.ProcessScannedAt,
+	)
 	manager.store.RecordAssetScanResult(
 		modeLabel,
 		duration,

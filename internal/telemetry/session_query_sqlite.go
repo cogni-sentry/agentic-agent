@@ -24,6 +24,19 @@ const substantiveAIContentSQL = `CASE WHEN json_valid(ai_content_json) THEN (
 	)
 ) ELSE 0 END`
 
+const substantiveAISessionFilterSQL = substantiveAIContentSQL + ` AND NOT (
+	COALESCE(json_extract(classification_json, '$.reason'), '')='JSON-RPC MCP method' AND (
+		classification_json LIKE '%"method=initialize"%' OR
+		classification_json LIKE '%"method=notifications/initialized"%' OR
+		classification_json LIKE '%"method=tools/list"%' OR
+		classification_json LIKE '%"method=resources/list"%' OR
+		classification_json LIKE '%"method=resources/templates/list"%' OR
+		classification_json LIKE '%"method=prompts/list"%' OR
+		classification_json LIKE '%"method=ping"%' OR
+		classification_json LIKE '%"method=logging/setLevel"%'
+	)
+)`
+
 // SessionCounts returns the rows that the session tabs can actually open.
 // Analytics rollups use their own retention and capacity accounting, so using
 // those totals as filter counts can advertise sessions already absent from the
@@ -92,19 +105,7 @@ func (store *SQLiteDB) QuerySessions(query SessionQuery) (SessionPage, error) {
 	switch contentEvidence {
 	case "", "all":
 	case "substantive":
-		clauses = append(clauses, substantiveAIContentSQL)
-		clauses = append(clauses, `NOT (
-			COALESCE(json_extract(classification_json, '$.reason'), '')='JSON-RPC MCP method' AND (
-				classification_json LIKE '%"method=initialize"%' OR
-				classification_json LIKE '%"method=notifications/initialized"%' OR
-				classification_json LIKE '%"method=tools/list"%' OR
-				classification_json LIKE '%"method=resources/list"%' OR
-				classification_json LIKE '%"method=resources/templates/list"%' OR
-				classification_json LIKE '%"method=prompts/list"%' OR
-				classification_json LIKE '%"method=ping"%' OR
-				classification_json LIKE '%"method=logging/setLevel"%'
-			)
-		)`)
+		clauses = append(clauses, substantiveAISessionFilterSQL)
 	default:
 		clauses = append(clauses, "0=1")
 	}

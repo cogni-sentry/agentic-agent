@@ -23,6 +23,14 @@ const securityTabLabels: Record<SecurityTab, string> = {
   platform: "综合分析",
 };
 
+function pendingSkillCount(snapshot: Snapshot): number {
+  const unfinishedStatuses = new Set(["unscanned", "pending", "queued", "scanning"]);
+  const unfinishedItems = (snapshot.skill_scan?.items || []).filter(item =>
+    unfinishedStatuses.has((item.status || "").trim().toLowerCase()),
+  ).length;
+  return Math.max(snapshot.skill_scan?.pending || 0, unfinishedItems);
+}
+
 function FindingCard({
   finding,
   onOpen,
@@ -101,7 +109,7 @@ function SourceCard({
       ? `${source.checked} 段内容完整检查，${source.needsAttention} 条命中，${source.incomplete} 段未完成`
       : "取得完整的 AI 请求或响应后开始检查";
   } else if (source.source === "skill") {
-    const waiting = Math.max(0, source.total - source.checked - source.incomplete);
+    const waiting = pendingSkillCount(snapshot);
     detail = source.total
       ? `${source.checked} / ${source.total} 个技能已检查，${source.needsAttention} 个需要确认${waiting ? `，${waiting} 个等待检查` : ""}`
       : "当前没有发现可检查的 AI 插件或技能";
@@ -179,9 +187,7 @@ export function SecurityPage({
   const visible = filteredFindings.slice((currentPage - 1) * pageSize, currentPage * pageSize);
   const hasFilters = Boolean(query.trim()) || level !== "all";
   const selectedSource = center.sources.find(source => source.source === tab);
-  const pendingSkillCount = tab === "skill" && selectedSource
-    ? Math.max(0, selectedSource.total - selectedSource.checked - selectedSource.incomplete)
-    : 0;
+  const pendingSkills = tab === "skill" ? pendingSkillCount(snapshot) : 0;
 
   const emptyTitle = hasFilters && tabFindings.length
     ? "没有符合搜索或筛选条件的线索"
@@ -192,10 +198,10 @@ export function SecurityPage({
         ? "AI 对话内容中的命中会显示在这里"
         : "已经检查的 AI 内容暂未发现风险"
       : tab === "skill"
-        ? pendingSkillCount
+        ? pendingSkills
           ? snapshot.skill_scan.auto_scan
-            ? `还有 ${pendingSkillCount} 个 AI 扩展等待检查`
-            : `还有 ${pendingSkillCount} 个 AI 扩展等待手动扫描`
+            ? `还有 ${pendingSkills} 个 AI 扩展等待检查`
+            : `还有 ${pendingSkills} 个 AI 扩展等待手动扫描`
           : center.stats.skillTotal
             ? "已经检查的 AI 扩展暂未发现需要确认的风险"
           : "尚未发现可检查的 AI 扩展"
@@ -209,7 +215,7 @@ export function SecurityPage({
     ? "可以换一个关键词，或清除风险级别筛选后重试。"
     : tab === "platform" && snapshot.gateway.configured === false
     ? "内容检查和 AI 扩展检查仍可独立工作。连上综合分析服务后，结合上下文得到的判断会显示在这里。"
-    : tab === "skill" && pendingSkillCount > 0
+    : tab === "skill" && pendingSkills > 0
     ? snapshot.skill_scan.auto_scan
       ? "已经找到了 AI 扩展，但还没有完成安全检查。名称、位置和所属应用可在“我的 AI 应用”中查看；检查完成前不能视为安全。"
       : snapshot.gateway.configured === false
@@ -262,7 +268,7 @@ export function SecurityPage({
           ["platform", securityTabLabels.platform, center.sources.find(source => source.source === "platform")?.findingCount || 0],
         ] as Array<[SecurityTab, string, number]>).map(([value, label, count]) => {
           const skill = value === "skill" ? center.sources.find(source => source.source === "skill") : undefined;
-          const waiting = skill ? Math.max(0, skill.total - skill.checked - skill.incomplete) : 0;
+          const waiting = skill ? pendingSkillCount(snapshot) : 0;
           return (
             <button
               type="button"
@@ -381,13 +387,13 @@ export function SecurityPage({
             <button type="button" className="button button-secondary security-empty-clear" onClick={clearFilters}>
               清除搜索和筛选
             </button>
-          ) : tab === "skill" && pendingSkillCount > 0 ? (
+          ) : tab === "skill" && pendingSkills > 0 ? (
             <button
               type="button"
               className="button button-secondary security-empty-clear"
               onClick={onOpenApps}
             >
-              查看 {pendingSkillCount} 个 AI 扩展
+              查看 {pendingSkills} 个 AI 扩展
             </button>
           ) : null}
         </section>

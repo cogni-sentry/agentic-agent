@@ -104,7 +104,11 @@ type BridgeConfig struct {
 	DirectSourcePortMin int
 	DirectSourcePortMax int
 	CertificateBypass   *CertificateBypass
-	Telemetry           *telemetry.Store
+	// ExternalAccessBlocked applies explicit terminal/platform object and
+	// domain blocks before certificate bypass can send a flow directly to the
+	// origin. Returning true terminates the client connection without dialing.
+	ExternalAccessBlocked func(telemetry.ProcessInfo, string) bool
+	Telemetry             *telemetry.Store
 }
 
 type Bridge struct {
@@ -669,6 +673,12 @@ func (bridge *Bridge) handleConnection(ctx context.Context, client net.Conn) {
 			return
 		}
 		if decision.Block {
+			startSession()
+			bridge.configureSession(flowID, scopeKey, bridgeRouteBlocked, process, policyHost, policyTarget)
+			return
+		}
+		if bridge.config.ExternalAccessBlocked != nil &&
+			bridge.config.ExternalAccessBlocked(process, policyHost) {
 			startSession()
 			bridge.configureSession(flowID, scopeKey, bridgeRouteBlocked, process, policyHost, policyTarget)
 			return

@@ -367,6 +367,45 @@ func TestManagerIngestsUserSessionInventory(t *testing.T) {
 	}
 }
 
+func TestManagerIngestPublishesRunningProcessState(t *testing.T) {
+	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
+	manager := NewManager(fakeScanner{}, store, nil, time.Minute, time.Hour, time.Second)
+	now := time.Now().UTC()
+	executable := "/opt/example-agent/bin/example-agent"
+	if err := manager.Ingest(context.Background(), InventorySubmission{
+		Assets: []telemetry.AssetSummary{{
+			ID: "example-agent", Name: "example-agent", Confidence: "confirmed",
+			AssetType: "process", Category: "cli_agent", Executable: executable, Running: true,
+		}},
+		Report:           Report{Coverage: telemetry.AssetCoverage{Complete: true}},
+		ProcessPaths:     map[int]string{77: executable},
+		ProcessParents:   map[int]int{77: 1},
+		ProcessScannedAt: now,
+		ScannedAt:        now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	store.BeginWithOptions("agent-flow", telemetry.BeginOptions{
+		Mode: "local_mitm",
+		Process: telemetry.ProcessInfo{
+			PID: 77, Name: "example-agent", Executable: executable,
+		},
+	})
+	snapshot := store.Snapshot(telemetry.ResourceSnapshot{})
+	if snapshot.ProgramScanAt == nil || !snapshot.ProgramScanAt.Equal(now) {
+		t.Fatalf("process scan time = %v, want %s", snapshot.ProgramScanAt, now)
+	}
+	for _, process := range snapshot.Processes {
+		if process.ProgramPath == executable {
+			if process.Running == nil || !*process.Running || process.PID != 77 {
+				t.Fatalf("running process summary = %#v", process)
+			}
+			return
+		}
+	}
+	t.Fatalf("ingested process missing from snapshot: %#v", snapshot.Processes)
+}
+
 func TestManagerIngestsExplicitUnlimitedUserSessionBudget(t *testing.T) {
 	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
 	manager := NewManager(fakeScanner{}, store, nil, time.Minute, time.Hour, time.Second)

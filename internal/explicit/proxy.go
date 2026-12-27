@@ -223,74 +223,76 @@ const (
 )
 
 type Proxy struct {
-	config                   Config
-	tls                      *tls.Config
-	gatewayFailureMode       string
-	healthClient             *http.Client
-	healthURL                string
-	ready                    atomic.Bool
-	enabled                  atomic.Bool
-	healthMu                 sync.Mutex
-	healthState              gatewayHealthState
-	recoveryProbeActive      bool
-	recoveryHeartbeats       int
-	activeConnections        sync.Map
-	gatewayConnections       sync.Map
-	fallbackConnections      sync.Map
-	sessionConnections       sync.Map
-	policyMu                 sync.RWMutex
-	policyRevision           string
-	policyInitialized        bool
-	policyInterval           time.Duration
-	lastPolicySync           time.Time
-	gatewayHTTP2             *gatewayHTTP2
-	reproxyMu                sync.Mutex
-	originRelayPorts         map[int]struct{}
-	originRelayAllPorts      bool
-	originRelayNetworks      []netip.Prefix
-	originRelayLookupIP      func(context.Context, string) ([]netip.Addr, error)
-	originRelayDial          func(context.Context, string) (net.Conn, error)
-	originRelayProxyTimeout  time.Duration
-	originRelayReady         atomic.Bool
-	aiAuditWait              atomic.Bool
-	aiAuditOutboxRunning     atomic.Bool
-	aiAuditOutboxTriggered   atomic.Int64
-	aiRulesRefreshRunning    atomic.Bool
-	aiRulesRefreshAt         atomic.Int64
-	aiRulesBundleDigest      atomic.Value
-	aiAuditSlots             chan struct{}
-	aiAuditDeltaMu           sync.Mutex
-	aiAuditDeltaStates       map[string]aiAuditDeltaState
-	aiAuditOrderMu           sync.Mutex
-	aiAuditOrderTail         map[string]chan struct{}
-	localConversationMu      sync.Mutex
-	localConversationSeen    map[string]localConversationSeenState
-	aiCaptureStoreMu         sync.Mutex
-	aiCaptureStore           *aicapture.Store
-	passThroughTCPPorts      map[int]struct{}
-	networkFailureMu         sync.Mutex
-	networkFailureProcesses  map[string]time.Time
-	networkFailureAt         time.Time
-	degradedTargets          sync.Map
-	learnedDirectCooldowns   sync.Map
-	learnedDirectHits        atomic.Uint64
-	networkReportMu          sync.Mutex
-	networkReportCursor      uint64
-	networkReportRunning     bool
-	networkReportLastAttempt time.Time
-	processProofSigner       *processproof.Signer
-	processProofMu           sync.RWMutex
-	processProofRules        []proxypolicy.ProcessProofRule
-	processProofRevision     string
-	upgradeManager           *upgrade.Manager
-	runtimeCollectorManager  *runtimeplugin.Manager
-	localMITMIssuer          terminalCertificateIssuer
-	directHTTPTransport      *http.Transport
-	directOriginFallback     *http.Transport
-	originalProxyTransports  sync.Map
-	directOriginDestinations sync.Map
-	directOriginBypassFailed sync.Map
-	gatewayForwardTransport  http.RoundTripper
+	config                         Config
+	tls                            *tls.Config
+	gatewayFailureMode             string
+	healthClient                   *http.Client
+	healthURL                      string
+	ready                          atomic.Bool
+	enabled                        atomic.Bool
+	healthMu                       sync.Mutex
+	healthState                    gatewayHealthState
+	recoveryProbeActive            bool
+	recoveryHeartbeats             int
+	activeConnections              sync.Map
+	gatewayConnections             sync.Map
+	fallbackConnections            sync.Map
+	sessionConnections             sync.Map
+	policyMu                       sync.RWMutex
+	policyRevision                 string
+	policyInitialized              bool
+	policyInterval                 time.Duration
+	lastPolicySync                 time.Time
+	gatewayHTTP2                   *gatewayHTTP2
+	reproxyMu                      sync.Mutex
+	originRelayPorts               map[int]struct{}
+	originRelayAllPorts            bool
+	originRelayNetworks            []netip.Prefix
+	originRelayLookupIP            func(context.Context, string) ([]netip.Addr, error)
+	originRelayDial                func(context.Context, string) (net.Conn, error)
+	originRelayProxyTimeout        time.Duration
+	originRelayReady               atomic.Bool
+	aiAuditWait                    atomic.Bool
+	aiAuditOutboxRunning           atomic.Bool
+	aiAuditOutboxTriggered         atomic.Int64
+	aiRulesRefreshRunning          atomic.Bool
+	aiRulesRefreshAt               atomic.Int64
+	aiRulesBundleDigest            atomic.Value
+	aiAuditSlots                   chan struct{}
+	aiAuditDeltaMu                 sync.Mutex
+	aiAuditDeltaStates             map[string]aiAuditDeltaState
+	aiAuditOrderMu                 sync.Mutex
+	aiAuditOrderTail               map[string]chan struct{}
+	localConversationMu            sync.Mutex
+	localConversationSeen          map[string]localConversationSeenState
+	aiCaptureStoreMu               sync.Mutex
+	aiCaptureStore                 *aicapture.Store
+	passThroughTCPPorts            map[int]struct{}
+	networkFailureMu               sync.Mutex
+	networkFailureProcesses        map[string]time.Time
+	networkFailureAt               time.Time
+	degradedTargets                sync.Map
+	learnedDirectCooldowns         sync.Map
+	learnedDirectHits              atomic.Uint64
+	networkReportMu                sync.Mutex
+	networkReportCursor            uint64
+	externalAccessLastReport       string
+	externalAccessPolicyLastReport string
+	networkReportRunning           bool
+	networkReportLastAttempt       time.Time
+	processProofSigner             *processproof.Signer
+	processProofMu                 sync.RWMutex
+	processProofRules              []proxypolicy.ProcessProofRule
+	processProofRevision           string
+	upgradeManager                 *upgrade.Manager
+	runtimeCollectorManager        *runtimeplugin.Manager
+	localMITMIssuer                terminalCertificateIssuer
+	directHTTPTransport            *http.Transport
+	directOriginFallback           *http.Transport
+	originalProxyTransports        sync.Map
+	directOriginDestinations       sync.Map
+	directOriginBypassFailed       sync.Map
+	gatewayForwardTransport        http.RoundTripper
 }
 
 type gatewayHealthState uint8
@@ -1294,6 +1296,15 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, request *http.Request) {
 	route, process := p.pfuRoute(request)
 	process = telemetry.ApplicationIdentity(process)
 	request = request.WithContext(withResolvedProcessIdentity(request.Context(), process))
+	if p.config.Telemetry != nil && p.config.Telemetry.ExternalAccessConnectionBlocked(process, request.Host) {
+		_ = p.config.Telemetry.ObserveExternalAccessDomain(process, request.Host)
+		if clientConn != nil {
+			_ = clientConn.Close()
+			return
+		}
+		http.Error(w, "network policy rejected the domain", http.StatusForbidden)
+		return
+	}
 	if route != pfuRouteBypass && route != pfuRouteReject &&
 		p.localMITMEnabled(target) &&
 		(protocolName == "tls" || protocolName == "http") {
@@ -1310,6 +1321,20 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, request *http.Request) {
 			return
 		}
 		certificateIncompatible = true
+	}
+	// Any CONNECT reaching this point will use its original path instead of
+	// local MITM. Preserve domain visibility for opaque and certificate-
+	// incompatible traffic without inventing a method or API path.
+	if p.config.Telemetry != nil {
+		domainDecision := p.config.Telemetry.ObserveExternalAccessDomain(process, request.Host)
+		if domainDecision.Action == proxypolicy.ExternalAccessBlock {
+			if clientConn != nil {
+				_ = clientConn.Close()
+				return
+			}
+			http.Error(w, "network policy rejected the domain", http.StatusForbidden)
+			return
+		}
 	}
 	mitmUnavailable := route == pfuRouteGateway &&
 		!certificateIncompatible &&
@@ -2337,6 +2362,9 @@ func (p *Proxy) probeGateway(ctx context.Context) error {
 		// compatibility until every guard has been upgraded.
 		return nil
 	}
+	if err := p.syncExternalAccessPolicy(ctx); err != nil {
+		return fmt.Errorf("sync external access policy: %w", err)
+	}
 	if heartbeat.AIDecisionWait != nil {
 		p.aiAuditWait.Store(*heartbeat.AIDecisionWait)
 	}
@@ -2456,13 +2484,31 @@ func (p *Proxy) syncPolicy(ctx context.Context) error {
 	if err := json.NewDecoder(io.LimitReader(response.Body, 4<<20)).Decode(&policy); err != nil {
 		return fmt.Errorf("decode gateway proxy policy: %w", err)
 	}
+	p.applyGatewayPolicy(policy)
+	return nil
+}
+
+// applyGatewayPolicy atomically adopts a platform-returned policy in memory
+// and in the terminal SQLite mirror. External-access policy follows the same
+// path whether it came from a revision sync or the heartbeat config report.
+func (p *Proxy) applyGatewayPolicy(policy proxypolicy.Policy) {
+	previousExternalBlocked := false
+	if p.config.Telemetry != nil {
+		external := p.config.Telemetry.ExternalAccessSnapshot()
+		previousExternalBlocked = external.Enabled && len(external.Rules) > 0
+	}
+	p.policyMu.RLock()
+	policyChanged := !p.policyInitialized || p.policyRevision != policy.Revision
+	p.policyMu.RUnlock()
+	newExternalBlocked := policy.ExternalAccess.Enabled && len(policy.ExternalAccess.Rules) > 0
+	externalBlockChanged := policyChanged && (previousExternalBlocked || newExternalBlocked)
 	if p.config.Telemetry != nil {
 		p.config.Telemetry.ApplyGatewayPolicy(policy)
 	}
-	if len(policy.Assets) > 0 || policy.AssetDefaultAction != "" {
+	if len(policy.Assets) > 0 || policy.AssetDefaultAction != "" || externalBlockChanged {
 		// Bypass or legacy direct connections cannot be retroactively decrypted.
-		// Close them when an asset policy revision arrives so clients reconnect
-		// through the current AUDIT_REQUIRED / BYPASS_ALLOWED / BLOCK decision.
+		// Close them when an asset policy or explicit external-access block
+		// changes so cached tunnels reconnect through the current decision.
 		p.closeActiveConnections()
 		if p.gatewayHTTP2 != nil {
 			p.gatewayHTTP2.closeSessions()
@@ -2491,7 +2537,6 @@ func (p *Proxy) syncPolicy(ctx context.Context) error {
 	p.processProofRules = append([]proxypolicy.ProcessProofRule(nil), policy.ProcessProofRules...)
 	p.processProofRevision = policy.Revision
 	p.processProofMu.Unlock()
-	return nil
 }
 
 func (p *Proxy) currentPolicyRevision() string {

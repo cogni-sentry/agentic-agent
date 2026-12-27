@@ -64,6 +64,9 @@ func (p *Proxy) PublishPendingNetworkSessions(ctx context.Context) (int, error) 
 	if p.tls == nil || p.healthClient == nil || strings.TrimSpace(p.healthURL) == "" {
 		return 0, errors.New("network session management transport is unavailable")
 	}
+	if _, externalErr := p.PublishExternalAccessObservations(ctx); externalErr != nil && !clientRequestCanceled(nil, externalErr) {
+		log.Printf("publish external access observations: %v", externalErr)
+	}
 	p.networkReportMu.Lock()
 	cursor := p.networkReportCursor
 	p.networkReportMu.Unlock()

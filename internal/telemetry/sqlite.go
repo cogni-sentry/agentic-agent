@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"agentic-agent/internal/proxypolicy"
+
 	_ "modernc.org/sqlite"
 )
 
@@ -1322,6 +1324,113 @@ func (store *SQLiteDB) LoadProxyEnabled() (bool, bool, error) {
 		return false, false, err
 	}
 	return value == "true", true, nil
+}
+
+func (store *SQLiteDB) SaveExternalAccessPolicy(payload []byte, updatedAt time.Time) error {
+	if store == nil {
+		return nil
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	_, err := store.db.Exec(
+		`INSERT INTO runtime_state(key, value, updated_at)
+		 VALUES ('external_access_policy', ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET
+		     value=excluded.value, updated_at=excluded.updated_at`,
+		string(payload), updatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (store *SQLiteDB) LoadExternalAccessPolicy() (proxypolicy.ExternalAccessPolicy, bool, error) {
+	if store == nil {
+		return proxypolicy.ExternalAccessPolicy{}, false, nil
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	var payload string
+	err := store.db.QueryRow(
+		`SELECT value FROM runtime_state WHERE key='external_access_policy'`,
+	).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return proxypolicy.ExternalAccessPolicy{}, false, nil
+	}
+	if err != nil {
+		return proxypolicy.ExternalAccessPolicy{}, false, err
+	}
+	var policy proxypolicy.ExternalAccessPolicy
+	if err := json.Unmarshal([]byte(payload), &policy); err != nil {
+		return proxypolicy.ExternalAccessPolicy{}, false, err
+	}
+	normalized, err := proxypolicy.NormalizeExternalAccess(policy, time.Now().UTC())
+	if err != nil {
+		return proxypolicy.ExternalAccessPolicy{}, false, err
+	}
+	return normalized, true, nil
+}
+
+func (store *SQLiteDB) SaveExternalAccessPolicyOrigin(source, revision string) error {
+	if store == nil {
+		return nil
+	}
+	payload, err := json.Marshal(struct {
+		Source   string `json:"source"`
+		Revision string `json:"revision,omitempty"`
+	}{Source: source, Revision: revision})
+	if err != nil {
+		return err
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	_, err = store.db.Exec(
+		`INSERT INTO runtime_state(key, value, updated_at)
+		 VALUES ('external_access_policy_origin', ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET
+		     value=excluded.value, updated_at=excluded.updated_at`,
+		string(payload), time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (store *SQLiteDB) LoadExternalAccessPolicyOrigin() (string, string, bool, error) {
+	if store == nil {
+		return "", "", false, nil
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	var payload string
+	err := store.db.QueryRow(
+		`SELECT value FROM runtime_state WHERE key='external_access_policy_origin'`,
+	).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	var meta struct {
+		Source   string `json:"source"`
+		Revision string `json:"revision"`
+	}
+	if err := json.Unmarshal([]byte(payload), &meta); err != nil {
+		return "", "", false, err
+	}
+	if meta.Source != "platform" && meta.Source != "local" {
+		return "", "", false, fmt.Errorf("invalid external access policy origin %q", meta.Source)
+	}
+	return meta.Source, meta.Revision, true, nil
+}
+
+func (store *SQLiteDB) ClearExternalAccessPolicy() error {
+	if store == nil {
+		return nil
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	_, err := store.db.Exec(
+		`DELETE FROM runtime_state WHERE key IN ('external_access_policy', 'external_access_policy_origin')`,
+	)
+	return err
 }
 
 func (store *SQLiteDB) FileBytes() (int64, error) {

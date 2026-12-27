@@ -32,6 +32,7 @@ import (
 	"agentic-agent/internal/aitraffic"
 	"agentic-agent/internal/flowid"
 	"agentic-agent/internal/protocol"
+	"agentic-agent/internal/proxypolicy"
 	"agentic-agent/internal/streamio"
 	"agentic-agent/internal/telemetry"
 )
@@ -959,6 +960,40 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		}
 	}
 	flowID := flowid.NewFallback()
+	if p.config.Telemetry != nil {
+		requestBytes := int64(0)
+		if request.ContentLength > 0 {
+			requestBytes = request.ContentLength
+		}
+		decision := p.config.Telemetry.EvaluateExternalAccess(
+			meta.process, host, request.Method, request.URL.Path, requestBytes,
+		)
+		if decision.Action == proxypolicy.ExternalAccessBlock {
+			p.config.Telemetry.BeginWithOptions(flowID, telemetry.BeginOptions{
+				Mode: "local_mitm", Route: "blocked", Protocol: scheme,
+				Source: meta.source, Destination: target,
+				GuardEndpoint: p.config.GatewayAddress,
+				Process:       meta.process, Method: request.Method,
+				Host: host, Path: request.URL.Path,
+			})
+			p.config.Telemetry.SetClassification(
+				flowID, string(classification.Class), string(classification.Confidence),
+				"blocked by terminal external access policy", []string{
+					"external_access:" + decision.Source,
+				}, "blocked",
+			)
+			p.config.Telemetry.End(flowID, telemetry.EndOptions{
+				State: "blocked", Route: "blocked", StatusCode: http.StatusForbidden,
+				Error: "external access policy blocked request",
+			})
+			log.Printf(
+				"external access: blocked host=%q method=%q api_path=%q process=%q source=%q",
+				host, request.Method, proxypolicy.CanonicalAPIPath(request.URL.Path),
+				meta.process.Name, decision.Source,
+			)
+			return externalAccessBlockedResponse(request), true, nil
+		}
+	}
 	if forwardContext != nil {
 		forwardContext.classification = classification
 		forwardContext.flowID = flowID
@@ -1954,6 +1989,24 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		p.config.Telemetry.RecordLatency(flowID, time.Since(started))
 	}
 	return response, request.Close, nil
+}
+
+func externalAccessBlockedResponse(request *http.Request) *http.Response {
+	const message = "blocked by terminal external access policy\n"
+	return &http.Response{
+		StatusCode: http.StatusForbidden,
+		Status:     "403 Forbidden",
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header: http.Header{
+			"Content-Type": []string{"text/plain; charset=utf-8"},
+		},
+		Body:          io.NopCloser(strings.NewReader(message)),
+		ContentLength: int64(len(message)),
+		Close:         true,
+		Request:       request,
+	}
 }
 
 func terminalSessionID(body []byte) string {

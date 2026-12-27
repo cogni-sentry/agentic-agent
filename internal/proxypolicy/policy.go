@@ -72,6 +72,7 @@ type Policy struct {
 	AssetDefaultAction    string                 `json:"asset_default_action,omitempty"`
 	ProcessProofRules     []ProcessProofRule     `json:"process_proof_rules,omitempty"`
 	LearnedTrafficTargets []LearnedTrafficTarget `json:"learned_traffic_targets,omitempty"`
+	ExternalAccess        ExternalAccessPolicy   `json:"external_access"`
 	Revision              string                 `json:"revision,omitempty"`
 	UpdatedAt             time.Time              `json:"updated_at,omitempty"`
 }
@@ -163,6 +164,11 @@ func Normalize(policy Policy, now time.Time) (Policy, error) {
 		return Policy{}, err
 	}
 	policy.LearnedTrafficTargets = learned
+	externalAccess, err := NormalizeExternalAccess(policy.ExternalAccess, now)
+	if err != nil {
+		return Policy{}, err
+	}
+	policy.ExternalAccess = externalAccess
 	return finalizePolicy(policy, now)
 }
 
@@ -600,6 +606,9 @@ func normalizeDomain(value string) (string, error) {
 }
 
 func domainMatches(pattern, host string) bool {
+	if pattern == "*" {
+		return true
+	}
 	if strings.HasPrefix(pattern, "*.") {
 		base := strings.TrimPrefix(pattern, "*.")
 		return host == base || strings.HasSuffix(host, "."+base)

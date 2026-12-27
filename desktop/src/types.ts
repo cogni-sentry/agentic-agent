@@ -653,6 +653,34 @@ export type Snapshot = {
     items?: PlatformAuditResult[];
   };
   domains: DomainSummary[];
+  external_access?: {
+    enabled: boolean;
+    default_action: "allow" | "block";
+    force_override?: boolean;
+    policy_source: string;
+    rules: Array<{
+      id: string;
+      agent_id: string;
+      host: string;
+      method?: string;
+      api_path?: string;
+      action: "allow" | "block";
+      enabled: boolean;
+    }>;
+    observations: Array<{
+      id: string;
+      agent_id: string;
+      agent_name: string;
+      host: string;
+      method: string;
+      api_path: string;
+      action: "allow" | "block" | "observe";
+      decision_source: string;
+      request_count: number;
+      request_bytes: number;
+      last_seen: string;
+    }>;
+  };
   analytics?: {
     generated_at: string;
     window_hours: number;

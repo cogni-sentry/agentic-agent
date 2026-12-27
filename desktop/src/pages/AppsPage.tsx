@@ -43,7 +43,7 @@ function appIdentity(name: string): { label: string; tone: string } {
   return { label, tone };
 }
 
-function AppAvatar({ name }: { name: string }) {
+export function AppAvatar({ name }: { name: string }) {
   const identity = appIdentity(name);
   return (
     <span className={`consumer-app-avatar consumer-app-avatar-${identity.tone} ${identity.label.length > 1 ? "consumer-app-avatar-compact" : ""}`} aria-hidden="true">

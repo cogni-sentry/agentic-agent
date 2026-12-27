@@ -34,6 +34,7 @@ type platformNetworkInterceptConfig struct {
 	DisableLocalProxyDiscovery  bool
 	ExplicitLocalProxyEndpoints []string
 	CertificateBypass           *transparent.CertificateBypass
+	ExternalAccessBlocked       func(telemetry.ProcessInfo, string) bool
 	Status                      func(telemetry.NetworkInterceptSnapshot)
 }
 

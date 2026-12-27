@@ -883,6 +883,49 @@ func TestBridgeCertificateBypassReplaysConnectThroughOriginalHTTPProxy(t *testin
 	}
 }
 
+func TestBridgeExternalAccessBlockWinsBeforeCertificateBypass(t *testing.T) {
+	process := telemetry.ProcessInfo{
+		PID: 42, AppID: "com.google.Chrome.helper", Name: "Google Chrome Helper",
+	}
+	bypass := NewCertificateBypass(time.Minute)
+	bypass.Record(process, "example.com")
+	var dialed atomic.Bool
+	bridge, err := NewBridge(BridgeConfig{
+		GuardSocket:       filepath.Join(t.TempDir(), "unused.sock"),
+		Resolver:          staticResolver{target: "127.0.0.1:443"},
+		ProcessResolver:   fixedProcessResolver{process: process},
+		PolicyResolver:    &fixedPolicyResolver{decision: ProcessDecision{ProxyEnabled: true, Managed: true}},
+		CertificateBypass: bypass,
+		ExternalAccessBlocked: func(got telemetry.ProcessInfo, host string) bool {
+			return got.PID == process.PID && host == "example.com"
+		},
+		SessionTTL: time.Second,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			dialed.Store(true)
+			return nil, errors.New("blocked flow must not dial")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client, bridgeClient := net.Pipe()
+	defer client.Close()
+	go bridge.handleConnection(ctx, bridgeClient)
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(
+		client,
+		"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+	); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(client)
+	if dialed.Load() {
+		t.Fatal("explicit external-access block allowed certificate-bypass dial to origin")
+	}
+}
+
 func TestBridgeBypassesUntrustedSOCKS5WithExactHandshake(t *testing.T) {
 	proxyClient, proxyServer := net.Pipe()
 	defer proxyClient.Close()

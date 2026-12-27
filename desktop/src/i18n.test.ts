@@ -40,6 +40,11 @@ describe("desktop localization", () => {
     expect(translateText("一致副本", "en-US")).toBe("Identical copies");
     expect(translateText("调用 2", "en-US")).toBe("2 calls");
     expect(translateText("另有 3 个协议事件。", "en-US")).toBe("Plus 3 protocol events.");
+    expect(translateText("发现 3 个智能体", "en-US")).toBe("3 agents discovered");
+    expect(translateText("13 个域名 · 22 个网络", "en-US")).toBe("13 domains · 22 networks");
+    expect(translateText("5 个网络待决策", "en-US")).toBe("5 networks awaiting a decision");
+    expect(translateText("在 Google Chrome 中确认使用了 DeepSeek", "en-US"))
+      .toBe("Confirmed DeepSeek use in Google Chrome");
   });
 
   it("translates dynamic security, activity, and pagination copy without mixed fragments", () => {
@@ -93,6 +98,10 @@ describe("desktop localization", () => {
       "Skill 扫描默认不会自动运行。请在“检查与修复”配置扫描引擎后点击“立即扫描”。",
       "0 ms后",
       "预算 ≤ 10%，Guard 进程平均值",
+      "Guard 已发现这些扩展，但首次检查尚未完成。 在检查完成前，不能把尚未检查视为已经确认安全。",
+      "AI 外链管控",
+      "每条决策都绑定当前智能体与该目标；放行一个网络不会放行其它网络，阻断一个网络也不会改变其它智能体。",
+      "仅当前网络 · 本机持久化",
     ];
     for (const message of messages) {
       expect(translateText(message, "en-US"), message).not.toMatch(/[\u3400-\u9fff]/);

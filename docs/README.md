@@ -22,6 +22,7 @@ Web 控制台或后台任务，只记录可选管理连接所需的终端客户�
 - [macOS 网络接管运维手册](macos-network-safety-runbook.md)
 - [授权与信任边界](authorization.md)
 - [终端可视化、分析库与独立运行](terminal-analytics.md)
+- [AI 智能体外链发现与管控](external-access.md)
 
 ## 终端能力
 
