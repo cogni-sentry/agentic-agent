@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { guardAllPages, guardRequest } from "../api";
 import { aiDomainsForAsset, browserAIUsage } from "../consumer";
-import { assetKind, assetKindCounts, assetTypeLabel, formatBytes, inventoryAssetCount, paginateItems, relativeTime, sortBy, type SortDirection } from "../lib";
+import { assetKind, assetKindCounts, assetTypeLabel, formatBytes, formatTime, inventoryAssetCount, paginateItems, sortBy, type SortDirection } from "../lib";
 import type { Asset, AssetKind, PageResult, SkillSummary, Snapshot } from "../types";
 import { AssetDonut, CoverageMeters } from "../components/AnalyticsCharts";
 import { AssetInspector } from "../components/AssetInspector";
@@ -186,7 +186,7 @@ export function AssetsPage({
           </div>
           <CoverageMeters
             title="资产治理进度"
-            description={`${snapshot.asset_scan.last_scan ? `最近清点 ${relativeTime(snapshot.asset_scan.last_scan)}` : "等待首次清点"}`}
+            description={`${snapshot.asset_scan.last_scan ? `最近清点 ${formatTime(snapshot.asset_scan.last_scan)}` : "等待首次清点"}`}
             items={[
               { label: "运行中的资产", value: countedAssets.filter(asset => asset.running).length, total: assetTotal, detail: "当前可观测", tone: "good" },
               { label: "受策略覆盖资产", value: governance.protectedAssets, total: assetTotal, detail: `${governance.protectedPolicies} 个程序策略已开启`, tone: "good" },
@@ -305,7 +305,7 @@ export function AssetsPage({
                             </div>
                           </td>
                           <td><strong className="tabular">{asset.skill_count}</strong></td>
-                          <td><span>{relativeTime(asset.last_seen)}</span><span className="cell-sub truncate">{asset.executable || asset.identity || asset.install_path || "—"}</span></td>
+                          <td><span>{formatTime(asset.last_seen)}</span><span className="cell-sub truncate">{asset.executable || asset.identity || asset.install_path || "—"}</span></td>
                         </tr>
                       );
                     })}
@@ -385,6 +385,13 @@ function SkillTable({
                   <td>{skill.agent_name || skill.host_name || "—"}</td>
                   <td>
                     <Badge tone={scanTone(skill.scan_status)}>{scanLabel(skill.scan_status)}</Badge>
+                    <time
+                      className="cell-sub skill-scan-time"
+                      dateTime={skill.scanned_at}
+                      aria-label={skill.scanned_at ? `扫描时间 ${formatTime(skill.scanned_at)}` : "扫描时间未知"}
+                    >
+                      {formatTime(skill.scanned_at)}
+                    </time>
                     {skill.scan_message ? <span className="cell-sub skill-scan-note">{skill.scan_message}</span> : null}
                   </td>
                   <td><Badge tone={riskTone(skill.risk_level)}>{riskLabel(skill.risk_level)}</Badge></td>
@@ -441,7 +448,7 @@ export function SkillScanResult({ skill }: { skill: SkillSummary }) {
       </div>
       <dl className="skill-result-meta">
         <div><dt>执行引擎</dt><dd>{skill.engine === "management_platform" ? "管理平台" : skill.engine ? "第三方引擎" : "本地记录"}</dd></div>
-        <div><dt>扫描时间</dt><dd>{relativeTime(skill.scanned_at)}</dd></div>
+        <div><dt>扫描时间</dt><dd>{formatTime(skill.scanned_at)}</dd></div>
         {skill.scan_id ? <div><dt>扫描 ID</dt><dd className="mono">{skill.scan_id}</dd></div> : null}
         {skill.source ? <div><dt>上传文件</dt><dd className="mono">{skill.source}</dd></div> : null}
       </dl>

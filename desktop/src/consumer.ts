@@ -347,7 +347,11 @@ function browserServiceAttribution(
   // require both so an unrelated app with one default field cannot inherit the
   // browser's confirmed network service.
   if (serviceIdentity || serviceExecutable) {
-    if (serviceIdentity && serviceIdentity === normalized(browser.app_id)) return "matched";
+    // Chromium browsers perform network I/O in reverse-DNS helper bundles
+    // (for example com.google.Chrome.helper). They are part of the same
+    // canonical application family and must not lose confirmed AI services
+    // merely because the helper ID differs from the main bundle ID.
+    if (serviceIdentity && browser.app_id && applicationsShareFamily(browser.app_id, serviceIdentity)) return "matched";
     if (serviceExecutable && serviceExecutable === normalized(browser.executable)) return "matched";
     return "other";
   }

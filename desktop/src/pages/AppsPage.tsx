@@ -10,7 +10,7 @@ import {
   skillScanStatusLabel,
   type ConsumerApp,
 } from "../consumer";
-import { formatTime, relativeTime, sessionRouteLabel, sessionStateLabel } from "../lib";
+import { formatTime, sessionRouteLabel, sessionStateLabel } from "../lib";
 import type { Asset, PageResult, Session, Snapshot } from "../types";
 import { AIContentView } from "../components/AIContentView";
 import { Pagination, Switch } from "../components/Primitives";
@@ -734,7 +734,7 @@ export function AppsPage({
                                 <div>
                                   <strong title={session.id}>{historySessionTitle(selected, session)}</strong>
                                   <small>
-                                    {session.updated_at ? `最近活动 ${relativeTime(session.updated_at)}` : "时间未知"}
+                                    {session.updated_at ? `最近活动 ${formatTime(session.updated_at)}` : "时间未知"}
                                     {" · "}
                                     {sessionRouteLabel(session.route)} · {sessionStateLabel(session.state)}
                                     {" · "}
@@ -791,7 +791,7 @@ export function AppsPage({
               </div>}
 
               <footer className="app-detail-foot">
-                <span>最近一次观察：{selected.lastSeen ? `${relativeTime(selected.lastSeen)} · ${formatTime(selected.lastSeen)}` : "时间未知"}</span>
+                <span>最近一次观察：{selected.lastSeen ? formatTime(selected.lastSeen) : "时间未知"}</span>
               </footer>
             </section>
           ) : null}

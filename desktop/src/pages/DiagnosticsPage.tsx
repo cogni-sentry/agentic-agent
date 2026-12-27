@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { isTauri } from "../api";
-import { formatBytes, formatDuration, formatTime, guardLabel, inventoryAssetCount, networkCoverage, relativeTime } from "../lib";
+import { formatBytes, formatDuration, formatTime, guardLabel, inventoryAssetCount, networkCoverage } from "../lib";
 import type { SkillScanEngine, Snapshot } from "../types";
 import { Badge, Metric, Section } from "../components/Primitives";
 import { CredentialImport } from "../components/CredentialImport";
@@ -106,7 +106,7 @@ export function DiagnosticsPage({
             <div><dt>已运行</dt><dd>{formatDuration(snapshot.guard.uptime_ms)}</dd></div>
             <div><dt>启动时间</dt><dd>{formatTime(snapshot.guard.started_at)}</dd></div>
             <div><dt>资源占用</dt><dd>{snapshot.resources.cpu_percent.toFixed(1)}% · {formatBytes(snapshot.resources.resident_bytes)}</dd></div>
-            <div className="wide"><dt>最近更新</dt><dd>{lastUpdated ? `${relativeTime(lastUpdated.toISOString())} · ${lastUpdated.toLocaleTimeString("zh-CN", { hour12: false })}` : "—"}</dd></div>
+            <div className="wide"><dt>最近更新</dt><dd>{lastUpdated ? formatTime(lastUpdated.toISOString()) : "—"}</dd></div>
             <div className="wide"><dt>需要处理</dt><dd className={snapshot.guard.storage_error ? "text-bad wrap" : "muted"}>{snapshot.guard.storage_error || "无"}</dd></div>
           </dl>
         </Section>
@@ -175,7 +175,7 @@ export function DiagnosticsPage({
           {localMITM?.supported ? (
             <dl className="detail-grid diagnostic-list">
               <div><dt>状态</dt><dd><Badge tone={localMITM.ready ? "good" : "bad"}>{localMITM.ready ? "已受信任" : localMITMStateLabel(localMITM.state)}</Badge></dd></div>
-              <div><dt>最近检查</dt><dd>{localMITM.checked_at ? relativeTime(localMITM.checked_at) : "—"}</dd></div>
+              <div><dt>最近检查</dt><dd>{formatTime(localMITM.checked_at)}</dd></div>
               <div className="wide"><dt>根证书指纹</dt><dd className="mono wrap">{localMITM.fingerprint_sha256 || "—"}</dd></div>
               <div className="wide"><dt>检查结果</dt><dd className={localMITM.ready ? "wrap" : "text-bad wrap"}>{localMITM.message || (localMITM.ready ? "终端 MITM 根证书已受系统信任。" : "终端 MITM 根证书信任检查未通过。")}</dd></div>
               {localMITM.last_error ? <div className="wide"><dt>技术详情</dt><dd className="mono wrap">{localMITM.last_error}</dd></div> : null}
@@ -204,8 +204,8 @@ export function DiagnosticsPage({
                 <div><dt>已上传批次</dt><dd>{adr.uploaded_batches || 0}</dd></div>
                 <div><dt>最近事件数</dt><dd>{adr.last_event_count || 0}</dd></div>
                 <div><dt>最近压缩包</dt><dd>{formatBytes(adr.last_compressed_bytes || 0)}</dd></div>
-                <div><dt>最近采集</dt><dd>{relativeTime(adr.last_batch_at)}</dd></div>
-                <div><dt>最近上传</dt><dd>{relativeTime(adr.last_upload_at)}</dd></div>
+                <div><dt>最近采集</dt><dd>{formatTime(adr.last_batch_at)}</dd></div>
+                <div><dt>最近上传</dt><dd>{formatTime(adr.last_upload_at)}</dd></div>
                 <div className="wide"><dt>目标 PID</dt><dd className="mono wrap">{adr.selected_pids?.length ? adr.selected_pids.join(", ") : "当前没有已选择且正在运行的 AI 智能体"}</dd></div>
                 <div className="wide"><dt>采集器</dt><dd className="mono wrap">{adr.collector_binary_available && adr.collector_config_available ? "可执行文件与配置就绪" : "采集器或配置不可用"}</dd></div>
                 {adr.collector === "sysmon" ? <div className="wide"><dt>Sysmon 服务</dt><dd className="mono wrap">{adr.service_name || "未安装"} · {adr.backend_state || "未知"} · {adr.service_managed ? "AgenticGuard 托管" : adr.service_installed ? "复用系统安装" : "待安装"}{adr.collector_version ? ` · v${adr.collector_version}` : ""}{adr.operating_system_version ? ` · Windows ${adr.operating_system_version}` : ""}{adr.compatibility ? ` · ${adr.compatibility}` : ""}</dd></div> : null}
@@ -295,7 +295,7 @@ export function DiagnosticsPage({
             <div><dt>地址</dt><dd className="mono wrap">{snapshot.gateway.address || "—"}</dd></div>
             <div><dt>证书名称</dt><dd className="mono wrap">{snapshot.gateway.server_name || "—"}</dd></div>
             <div><dt>延迟</dt><dd>{snapshot.heartbeat.latency_ms} ms</dd></div>
-            <div><dt>最近成功</dt><dd>{relativeTime(snapshot.heartbeat.last_success)}</dd></div>
+            <div><dt>最近成功</dt><dd>{formatTime(snapshot.heartbeat.last_success)}</dd></div>
             <div className="wide"><dt>需要处理</dt><dd className={snapshot.heartbeat.last_error ? "text-bad wrap" : "muted"}>{snapshot.heartbeat.last_error || "无"}</dd></div>
           </dl>
           </details>
@@ -337,7 +337,7 @@ export function DiagnosticsPage({
             <div><dt>部分完成</dt><dd>{snapshot.skill_scan.partial}</dd></div>
             <div><dt>超限</dt><dd>{snapshot.skill_scan.too_large}</dd></div>
             <div><dt>异常</dt><dd>{snapshot.skill_scan.errors}</dd></div>
-            <div><dt>最近检查</dt><dd>{relativeTime(snapshot.skill_scan.last_sync)}</dd></div>
+            <div><dt>最近检查</dt><dd>{formatTime(snapshot.skill_scan.last_sync)}</dd></div>
             <div className="wide"><dt>需要处理</dt><dd className={snapshot.skill_scan.last_error ? "text-bad wrap" : "muted"}>{snapshot.skill_scan.last_error || (snapshot.skill_scan.errors ? `${snapshot.skill_scan.errors} 个 Skill 需要重新检查` : "无")}</dd></div>
           </dl>
         </Section>

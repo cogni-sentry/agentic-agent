@@ -990,6 +990,88 @@ describe("consumer app projection", () => {
     }]);
   });
 
+  it("attributes confirmed DeepSeek use from a Chrome helper bundle to Google Chrome", () => {
+    const now = new Date().toISOString();
+    const chrome = app({
+      id: "google-chrome",
+      name: "google-chrome",
+      display_name: "Google Chrome",
+      asset_type: "process",
+      category: "browser",
+      asset_class: "software",
+      process_name: "Google Chrome",
+      app_id: "com.google.Chrome",
+      executable: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      identity: "/applications/google chrome.app/contents/macos/google chrome",
+      observed_domains: ["platform.deepseek.com", "static.deepseek.com"],
+      network_requests: 12,
+      proxy_enabled: true,
+      proxy_manageable: true,
+      policy_id: "chrome-policy",
+      running: true,
+      last_seen: now,
+    });
+    const deepseekService = app({
+      id: "network-ai:chat.deepseek.com",
+      name: "chat.deepseek.com",
+      display_name: "chat.deepseek.com",
+      confidence: "confirmed",
+      asset_type: "network_session",
+      category: "ai_service",
+      asset_class: "network_service",
+      process_name: "Google Chrome Helper (Aperitif)",
+      app_id: "com.google.Chrome.helper",
+      policy_id: "chrome-policy",
+      identity: "network-ai|chat.deepseek.com",
+      observed_domains: ["chat.deepseek.com"],
+      network_requests: 3,
+      last_network_at: now,
+      proxy_manageable: true,
+      proxy_enabled: true,
+      running: false,
+      details: { discovery_method: "local_mitm_ai_session" },
+      evidence_details: [{
+        channel: "network",
+        source: "local_mitm_ai_session",
+        proof: "registered AI provider browser conversation endpoint; provider=deepseek operation=generation",
+        confidence: "confirmed",
+      }],
+    });
+    const value = snapshot({
+      assets: [chrome, deepseekService],
+      processes: [{
+        name: "Google Chrome",
+        app_id: "com.google.Chrome.helper",
+        policy_id: "chrome-policy",
+        proxy_enabled: true,
+        running: true,
+        observed: true,
+        total_flows: 3,
+      }],
+      domains: [],
+      sessions: [],
+    });
+
+    expect(browserAIUsage(value)).toEqual([{
+      id: "google-chrome\u0000DeepSeek",
+      browserAssetId: "google-chrome",
+      browserName: "Google Chrome",
+      serviceName: "DeepSeek",
+      hosts: ["chat.deepseek.com"],
+      requestCount: 3,
+      lastSeen: now,
+    }]);
+    expect(consumerApps(value)).toEqual([expect.objectContaining({
+      name: "Google Chrome",
+      isBrowser: true,
+      services: ["DeepSeek"],
+      description: "在 Google Chrome 中确认使用了 DeepSeek",
+      historyFilters: expect.objectContaining({
+        appIds: expect.arrayContaining(["com.google.chrome", "com.google.chrome.helper"]),
+      }),
+    })]);
+  });
+
   it("attributes confirmed browser AI traffic when the installed browser asset is only possible", () => {
     const now = new Date().toISOString();
     const safari = app({

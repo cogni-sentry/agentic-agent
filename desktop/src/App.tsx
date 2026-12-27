@@ -19,7 +19,7 @@ import {
 import { consumerProtectionState, recommendedProtection } from "./consumer";
 import { securityNavigationCount } from "./securityOverview";
 import type { SecurityFinding } from "./securityCenter";
-import { relativeTime } from "./lib";
+import { formatTime } from "./lib";
 import type { Asset, ReproxyResult, Snapshot } from "./types";
 import { useGuard } from "./useGuard";
 import { HomePage } from "./pages/HomePage";
@@ -593,7 +593,7 @@ export default function App() {
             <strong>{currentTitle}</strong>
           </div>
           <div className="topbar-actions">
-            {snapshot ? <span className={`sync-state ${error ? "offline" : ""}`}><i />{error ? "连接中断" : `更新于 ${relativeTime(snapshot.generated_at)}`}</span> : null}
+            {snapshot ? <span className={`sync-state ${error ? "offline" : ""}`}><i />{error ? "连接中断" : `更新于 ${formatTime(snapshot.generated_at)}`}</span> : null}
             {snapshot ? (
               <button
                 type="button"
@@ -630,7 +630,7 @@ export default function App() {
         {error && snapshot ? (
           <div className="connection-banner" role="status">
             <strong>本机安全服务暂时不可达</strong>
-            <span>当前显示的是 {relativeTime(lastUpdated?.toISOString())} 的数据，不能视为最新保护状态。</span>
+            <span>当前显示的是 {formatTime(lastUpdated?.toISOString())} 的数据，不能视为最新保护状态。</span>
           </div>
         ) : null}
         {snapshot && localMITMTrustIssue ? (

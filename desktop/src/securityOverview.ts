@@ -259,9 +259,9 @@ export function homeSecurityIssues(
 }
 
 // The navigation badge must point to records the Security page can actually
-// show. Progress notices such as unscanned Skills remain visible on the home
-// issue list and in the Security page coverage summary, but they are not
-// findings and must not create a badge with an empty destination.
+// show. Unfinished Skill checks are grouped into one coverage finding, so the
+// badge has a real destination while the Security page still reports the
+// underlying number of unchecked items separately.
 export function securityNavigationCount(snapshot: Snapshot): number {
   return securityCenter(snapshot).stats.attention;
 }

@@ -46,14 +46,26 @@ export function formatTime(value?: string): string {
   if (!value) return "—";
   const date = new Date(value);
   if (!Number.isFinite(date.getTime()) || date.getTime() <= 0) return "—";
-  return date.toLocaleString(currentLocale(), { hour12: false });
+  return `${formatDatePart(date)} ${formatClockPart(date)}`;
 }
 
 export function formatClock(value?: string): string {
   if (!value) return "—";
   const date = new Date(value);
   if (!Number.isFinite(date.getTime()) || date.getTime() <= 0) return "—";
-  return date.toLocaleTimeString(currentLocale(), { hour12: false });
+  return formatClockPart(date);
+}
+
+function padTimePart(value: number, length = 2): string {
+  return String(value).padStart(length, "0");
+}
+
+function formatDatePart(date: Date): string {
+  return `${padTimePart(date.getFullYear(), 4)}-${padTimePart(date.getMonth() + 1)}-${padTimePart(date.getDate())}`;
+}
+
+function formatClockPart(date: Date): string {
+  return `${padTimePart(date.getHours())}:${padTimePart(date.getMinutes())}:${padTimePart(date.getSeconds())}`;
 }
 
 export function relativeTime(value?: string): string {

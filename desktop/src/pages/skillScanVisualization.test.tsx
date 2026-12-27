@@ -2,6 +2,7 @@
 
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { formatTime } from "../lib";
 import type { SkillSummary } from "../types";
 import { SkillScanResult } from "./AssetsPage";
 import { SkillScanEngineSection } from "./DiagnosticsPage";
@@ -123,5 +124,6 @@ describe("Skill scan engine and result visualization", () => {
     expect(html).toContain("downloads.example.test");
     expect(html).toContain("<strong>3</strong>模型请求");
     expect(html).toContain("scan-42");
+    expect(html).toContain(formatTime(skill.scanned_at));
   });
 });

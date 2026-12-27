@@ -10,7 +10,7 @@ import {
   usedConsumerApps,
 } from "../consumer";
 import { TrafficTrendChart } from "../components/AnalyticsCharts";
-import { relativeTime } from "../lib";
+import { formatTime } from "../lib";
 import { securityCenter, securityLevelLabel } from "../securityCenter";
 import {
   homeSecurityIssues,
@@ -403,7 +403,7 @@ export function HomePage({
                   <strong>{event.headline}</strong>
                   <small>{event.target}</small>
                 </span>
-                <time dateTime={event.timestamp}>{relativeTime(event.timestamp)}</time>
+                <time dateTime={event.timestamp}>{formatTime(event.timestamp)}</time>
               </button>
             ))}
           </div>

@@ -1,5 +1,5 @@
 import { assetCorrelation } from "../assetCorrelation";
-import { assetKind, assetTypeLabel, formatBytes, formatTime, relativeTime, riskTone } from "../lib";
+import { assetKind, assetTypeLabel, formatBytes, formatTime, riskTone } from "../lib";
 import type { Asset } from "../types";
 import { Badge } from "./Primitives";
 
@@ -67,7 +67,7 @@ export function AssetInspector({
           <div><dt>生命周期</dt><dd>{asset.liveness || (asset.running ? "active" : "inactive")}</dd></div>
           <div className="wide"><dt>可执行路径</dt><dd className="mono wrap">{asset.executable || asset.binary_path || asset.install_path || "—"}</dd></div>
           <div><dt>首次发现</dt><dd>{formatTime(asset.first_seen)}</dd></div>
-          <div><dt>最近发现</dt><dd>{relativeTime(asset.last_seen)}</dd></div>
+          <div><dt>最近发现</dt><dd>{formatTime(asset.last_seen)}</dd></div>
         </dl>
       </div>
 
@@ -119,7 +119,7 @@ export function AssetInspector({
               return (
                 <div key={domain}>
                   <strong className="mono">{domain}</strong>
-                  <span>{observation?.request_count || 0} 请求 · {observation?.last_seen ? relativeTime(observation.last_seen) : "已观察"}</span>
+                  <span>{observation?.request_count || 0} 请求 · {observation?.last_seen ? formatTime(observation.last_seen) : "已观察"}</span>
                 </div>
               );
             })}

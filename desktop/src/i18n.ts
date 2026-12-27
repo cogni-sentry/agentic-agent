@@ -666,6 +666,30 @@ const exactTranslations: Record<string, string> = {
   "资产与独立 Skill 分开统计，运行状态和网络证据都来自当前终端 Guard。":
     "Assets and standalone Skills are counted separately. Runtime state and network evidence come from the local Guard.",
   "AI 网络与进程": "AI Network & Processes",
+  "查看范围": "View scope",
+  "告警队列": "Alert queue",
+  "当前筛选条件": "Current filters",
+  "已完成检查没有形成待处置事项，尚未完成的检查会单独列出。没有告警不等于所有检查都已覆盖。":
+    "Completed checks did not create anything for review. Unfinished checks are listed separately; no alerts does not mean every check is covered.",
+  "当前检查覆盖": "Current check coverage",
+  "如何关闭这条提醒": "How to clear this notice",
+  "完成扫描后，这条覆盖缺口会自动消失。尚未检查的原因不能标为误报，也不能作为风险告警删除。":
+    "This coverage gap clears automatically after scanning completes. An unchecked item cannot be marked as a false positive or removed as a risk alert.",
+  "如何消除覆盖缺口": "How to clear the coverage gap",
+  "完成检查后，这条提醒会自动消失": "This notice clears automatically after the check completes",
+  "尚未完成安全检查属于覆盖缺口，不能标为误报。请按建议完成扫描，系统会根据实际检查结果更新这条事项。":
+    "An unfinished security check is a coverage gap, not a false positive. Complete the scan using the recommendation, and the result will update this item.",
+  "本机 AI 扩展 · 安全检查覆盖缺口": "Local AI extensions · security coverage gap",
+  "在检查完成前，不能把尚未检查视为已经确认安全。":
+    "Until checks complete, unchecked extensions must not be treated as verified safe.",
+  "这些扩展声明了哪些工具能力，以及是否会访问敏感文件或外部网络，目前还没有安全结论。":
+    "There is no security conclusion yet about the tool capabilities these extensions declare or whether they access sensitive files or external networks.",
+  "在“AI 应用与资源”或扫描设置中手动开始检查；接入管理平台后，也可由管理员触发扫描。":
+    "Start the scan manually in AI Apps & Resources or scan settings. After connecting to a management platform, an administrator can also start it.",
+  "等待本轮扫描完成；如果长时间没有进度，请到“连接与修复”检查扫描引擎和连接状态。":
+    "Wait for the current scan to finish. If progress stalls, check the scan engine and connection status in Connection & Recovery.",
+  "扫描方式：手动触发": "Scan mode: manual",
+  "扫描方式：自动检查": "Scan mode: automatic",
   "简单保护": "Simple protection",
   "平台连接": "Platform connection",
 };
@@ -858,6 +882,19 @@ const templateTranslations: Array<[RegExp, string]> = [
   [/^(\d+) 个插件或技能需要确认$/, "$1 plugins or Skills need review"],
   [/^还有 (\d+) 个 AI 插件等待首次检查$/, "$1 AI plugins are waiting for their first check"],
   [/^还有 (\d+) 个 AI 插件等待手动扫描$/, "$1 AI plugins await a manual scan"],
+  [/^(\d+) 个 AI 插件或技能等待手动检查$/, "$1 AI plugins or Skills await a manual check"],
+  [/^(\d+) 个 AI 插件或技能尚未完成安全检查$/, "$1 AI plugins or Skills have unfinished security checks"],
+  [/^Guard 已发现这些扩展，但尚未开始手动扫描。在检查完成前，不能把尚未检查视为已经确认安全。$/,
+    "Guard discovered these extensions, but the manual scan has not started. Unchecked extensions must not be treated as verified safe."],
+  [/^Guard 已发现这些扩展，但首次检查尚未完成。在检查完成前，不能把尚未检查视为已经确认安全。$/,
+    "Guard discovered these extensions, but their first checks have not finished. Unchecked extensions must not be treated as verified safe."],
+  [/^(\d+) 个尚未开始，(\d+) 个正在排队或检查。在检查完成前，不能把尚未检查视为已经确认安全。$/,
+    "$1 have not started and $2 are queued or running. Unchecked extensions must not be treated as verified safe until checks complete."],
+  [/^已识别：(\d+) 个$/, "Discovered: $1"],
+  [/^已完成：(\d+) 个$/, "Completed: $1"],
+  [/^尚未开始：(\d+) 个$/, "Not started: $1"],
+  [/^正在检查：(\d+) 个$/, "In progress: $1"],
+  [/^等待项示例：(.+)$/, "Pending item example: $1"],
   [/^(\d+) 个 AI 插件等待风险检查$/, "$1 AI plugins await risk checks"],
   [/^安全检查发现 (\d+) 条需要确认的线索，其中 (\d+) 条为高风险$/,
     "Security checks found $1 items needing review, including $2 high-risk items"],

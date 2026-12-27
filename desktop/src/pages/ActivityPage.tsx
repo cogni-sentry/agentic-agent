@@ -9,7 +9,7 @@ import {
   usedConsumerApps,
 } from "../consumer";
 import { AgentTrailStory, AvailableToolChips } from "../components/AgentTrailView";
-import { formatTime, relativeTime, sessionRouteLabel, sessionStateLabel } from "../lib";
+import { formatTime, sessionRouteLabel, sessionStateLabel } from "../lib";
 import { currentLocale, translateText } from "../i18n";
 import { securityCenter } from "../securityCenter";
 import type { Snapshot } from "../types";
@@ -17,15 +17,8 @@ import type { Snapshot } from "../types";
 type ActivityFilter = "all" | "reviewed" | "attention";
 
 function dayLabel(timestamp: string): string {
-  const date = new Date(timestamp);
-  if (Number.isNaN(date.getTime())) return "时间未知";
-  const now = new Date();
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const event = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-  const diff = Math.round((start - event) / 86_400_000);
-  if (diff === 0) return "今天";
-  if (diff === 1) return "昨天";
-  return date.toLocaleDateString("zh-CN", { month: "long", day: "numeric" });
+  const labeled = formatTime(timestamp);
+  return labeled === "—" ? "时间未知" : labeled.slice(0, 10);
 }
 
 function matchesFilter(event: AINetworkEvent, filter: ActivityFilter): boolean {
@@ -109,7 +102,7 @@ export function ActivityPage({
             </div>
             <div className="agent-trail-stage">
               <span>{featuredTrail.toolStepCount ? `${featuredTrail.toolStepCount} 个工具步骤` : "无工具步骤"}</span>
-              <time dateTime={featuredTrail.timestamp}>{relativeTime(featuredTrail.timestamp)}</time>
+              <time dateTime={featuredTrail.timestamp}>{formatTime(featuredTrail.timestamp)}</time>
             </div>
           </header>
           <div className="agent-trail-body">
@@ -180,7 +173,7 @@ export function ActivityPage({
                               {trail ? <span className="activity-trail-hint">{trail.toolStepCount ? `${trail.toolStepCount} 步工具轨迹` : "包含行动结构"}</span> : null}
                             </p>
                           </div>
-                          <time dateTime={event.timestamp} title={formatTime(event.timestamp)}>{relativeTime(event.timestamp)}</time>
+                          <time dateTime={event.timestamp}>{formatTime(event.timestamp)}</time>
                         </div>
                         <p className="activity-entry-detail">{event.detail}</p>
                         {open ? (
@@ -188,8 +181,8 @@ export function ActivityPage({
                             {ranged ? (
                               <div className="activity-group-summary">
                                 <span><strong>{event.count}</strong> 次连接合并展示</span>
-                                <span>首次 {relativeTime(event.firstTimestamp)}</span>
-                                <span>最近 {relativeTime(event.lastTimestamp)}</span>
+                                <span>首次 {formatTime(event.firstTimestamp)}</span>
+                                <span>最近 {formatTime(event.lastTimestamp)}</span>
                               </div>
                             ) : null}
                             {trail ? (

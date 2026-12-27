@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { formatBytes } from "../lib";
+import { formatBytes, formatClock, formatTime } from "../lib";
 
 type TrafficPoint = {
   start: string;
@@ -21,16 +21,17 @@ export function TrafficTrendChart({ values, aiOnly = false }: { values: TrafficP
         {values.length ? values.map((value, index) => {
           const total = aiOnly ? value.ai : value.ai + value.non_ai;
           const height = total ? Math.max(5, total / peak * 100) : 2;
-          const label = new Date(value.start).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+          const timestamp = formatTime(value.start);
+          const clock = formatClock(value.start);
           return (
             <div className="traffic-column" key={value.start} title={aiOnly
-              ? `${label} · AI ${value.ai} 次 · ${formatBytes(value.ai_bytes)}`
-              : `${label} · AI ${value.ai} · 非 AI ${value.non_ai} · ${formatBytes(value.bytes)}`}>
+              ? `${timestamp} · AI ${value.ai} 次 · ${formatBytes(value.ai_bytes)}`
+              : `${timestamp} · AI ${value.ai} · 非 AI ${value.non_ai} · ${formatBytes(value.bytes)}`}>
               <div className="traffic-bar" style={{ height: `${height}%` }}>
                 {value.ai ? <i className="series-ai" style={{ flexGrow: value.ai }} /> : null}
                 {!aiOnly && value.non_ai ? <i className="series-non-ai" style={{ flexGrow: value.non_ai }} /> : null}
               </div>
-              {index % 3 === 0 || index === values.length - 1 ? <span>{label.slice(0, 2)}</span> : <span aria-hidden="true">&nbsp;</span>}
+              {index % 3 === 0 || index === values.length - 1 ? <span>{clock.slice(0, 2)}</span> : <span aria-hidden="true">&nbsp;</span>}
             </div>
           );
         }) : <div className="chart-empty">等待首批会话汇总</div>}
@@ -133,7 +134,7 @@ export function TrafficVolumeChart({ values, aiOnly = false }: { values: Traffic
           <path d={line(value => value.ai_bytes)} className="volume-line ai" />
           {labelIndexes.map(index => (
             <text key={index} x={xFor(index)} y={height - 4} textAnchor={index === 0 ? "start" : index === values.length - 1 ? "end" : "middle"}>
-              {new Date(values[index].start).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })}
+              {formatTime(values[index].start)}
             </text>
           ))}
         </svg>
@@ -197,7 +198,7 @@ export function ResourceTrendChart({ values, memoryLimitBytes = 500 * 1024 * 102
           <path d={pathFor(diskQuotaPercent)} className="resource-line series-disk" />
           {[0, Math.floor((values.length - 1) / 2), values.length - 1].filter((value, index, all) => all.indexOf(value) === index).map(index => (
             <text key={index} x={xFor(index)} y={height - 4} textAnchor={index === 0 ? "start" : index === values.length - 1 ? "end" : "middle"}>
-              {new Date(values[index].start).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })}
+              {formatTime(values[index].start)}
             </text>
           ))}
           {hovered ? (
@@ -209,7 +210,7 @@ export function ResourceTrendChart({ values, memoryLimitBytes = 500 * 1024 * 102
               <g transform={`translate(${Math.min(width - 196, Math.max(6, hoverX - 92))}, 4)`} data-testid="resource-tooltip">
                 <rect width="190" height="50" rx="5" className="resource-tooltip-box" />
                 <text x="8" y="14" className="resource-tooltip-time">
-                  {new Date(hovered.start).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })}
+                  {formatTime(hovered.start)}
                 </text>
                 <text x="8" y="26" className="resource-tooltip-cpu">CPU {(hovered.cpu_percent / 100).toFixed(3)} 核</text>
                 <text x="8" y="37" className="resource-tooltip-memory">内存 {formatBytes(hovered.memory_bytes)}</text>

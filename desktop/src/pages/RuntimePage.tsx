@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { guardErrorMessage, guardRequest } from "../api";
 import { parseAIContentPreview, parseSessionAIContent, type ParsedAIContent } from "../aiContent";
-import { assetKind, formatBytes, formatDuration, formatTime, hasProcessIdentity, paginateItems, processLabel, relativeTime, sessionActorLabel, sessionClassLabel, sessionModeLabel, sessionRequest, sessionRouteLabel, sessionStateLabel, sessionTarget, sortBy, type SortDirection } from "../lib";
+import { assetKind, formatBytes, formatDuration, formatTime, hasProcessIdentity, paginateItems, processLabel, sessionActorLabel, sessionClassLabel, sessionModeLabel, sessionRequest, sessionRouteLabel, sessionStateLabel, sessionTarget, sortBy, type SortDirection } from "../lib";
 import { aiProcesses, aiTrafficSummary, aiTrafficTargets, browserAIUsage } from "../consumer";
 import type { AIContentPage, PageResult, Session, Snapshot } from "../types";
 import { AIContentView } from "../components/AIContentView";
@@ -476,7 +476,7 @@ export function RuntimePage({
                       const mitmIncompatible = session.mode === "certificate_bypass";
                       return (
                       <tr key={group.key} data-testid="session-row">
-                        <td className="mono">{new Date(group.startedAt).toLocaleTimeString("zh-CN", { hour12: false })}</td>
+                        <td className="mono session-start-time"><time dateTime={group.startedAt}>{formatTime(group.startedAt)}</time></td>
                         <td>
                           {sessionActorLabel(session)}
                           {connectionCount > 1 ? (
@@ -931,7 +931,7 @@ function SessionDetail({
                     }}
                   >
                     <strong>{conversation.label}</strong>
-                    <span>{conversation.connections.length} 轮 · {relativeTime(conversation.latestAt)}</span>
+                    <span>{conversation.connections.length} 轮 · {formatTime(conversation.latestAt)}</span>
                   </button>
                 ))}
               </aside>

@@ -28,6 +28,8 @@ export type SecurityFinding = {
   matchedText?: string;
   matchedTextLabel?: string;
   timestamp?: string;
+  /** Coverage gaps are actionable but are not findings that can be dismissed as false positives. */
+  dispositionable?: boolean;
 };
 
 export type SecuritySourceSummary = {
@@ -380,9 +382,60 @@ function skillFinding(
       `风险级别：${riskLabel(risk)}`,
       ...(item.risk_score ? [`风险评分：${item.risk_score}（用于排序，不是危险概率）`] : []),
       `位置：${item.path}`,
-      ...(item.scanned_at ? [`检查时间：${item.scanned_at}`] : []),
     ],
     timestamp: item.scanned_at || item.updated_at,
+  };
+}
+
+const unfinishedSkillStatuses = new Set(["unscanned", "pending", "queued", "scanning"]);
+
+function pendingSkillFinding(
+  items: NonNullable<Snapshot["skill_scan"]["items"]>,
+  scan: Snapshot["skill_scan"],
+): { finding: SecurityFinding; count: number } {
+  const count = Math.max(items.length, scan.pending || 0);
+  const manual = !scan.auto_scan;
+  const waiting = items.filter(item => normalizeRisk(item.status) === "unscanned").length;
+  const inProgress = items.filter(item => (
+    ["pending", "queued", "scanning"].includes(normalizeRisk(item.status))
+  )).length;
+  const checked = (scan.scanned || 0) + (scan.partial || 0);
+  const progress = inProgress > 0
+    ? `${Math.max(0, count - inProgress)} 个尚未开始，${inProgress} 个正在排队或检查。`
+    : manual
+      ? "Guard 已发现这些扩展，但尚未开始手动扫描。"
+      : "Guard 已发现这些扩展，但首次检查尚未完成。";
+  const firstPath = items.find(item => item.path)?.path;
+  return {
+    count,
+    finding: {
+      id: "skill-pending:unfinished",
+      suppressionKey: "skill:pending",
+      source: "skill",
+      level: "attention",
+      title: manual
+        ? `${count} 个 AI 插件或技能等待手动检查`
+        : `${count} 个 AI 插件或技能尚未完成安全检查`,
+      subject: "本机 AI 扩展 · 安全检查覆盖缺口",
+      summary: `${progress} 在检查完成前，不能把尚未检查视为已经确认安全。`,
+      impact: "这些扩展声明了哪些工具能力，以及是否会访问敏感文件或外部网络，目前还没有安全结论。",
+      recommendation: manual
+        ? "在“AI 应用与资源”或扫描设置中手动开始检查；接入管理平台后，也可由管理员触发扫描。"
+        : "等待本轮扫描完成；如果长时间没有进度，请到“连接与修复”检查扫描引擎和连接状态。",
+      evidence: [
+        `已识别：${scan.total || count} 个`,
+        `已完成：${checked} 个`,
+        ...(waiting > 0 ? [`尚未开始：${waiting} 个`] : []),
+        ...(inProgress > 0 ? [`正在检查：${inProgress} 个`] : []),
+        ...(manual ? ["扫描方式：手动触发"] : ["扫描方式：自动检查"]),
+        ...(firstPath ? [`等待项示例：${firstPath}`] : []),
+      ],
+      timestamp: sourceUpdated([
+        scan.last_sync,
+        ...items.map(item => item.updated_at || item.scanned_at),
+      ]),
+      dispositionable: false,
+    },
   };
 }
 
@@ -720,11 +773,20 @@ export function securityCenter(snapshot: Snapshot): SecurityCenter {
 
   const names = skillNames(snapshot);
   const skillItems = snapshot.skill_scan.items || [];
+  const unfinishedSkillItems = skillItems.filter(item => unfinishedSkillStatuses.has(normalizeRisk(item.status)));
   let skillLastUpdated: string | undefined;
   for (const item of skillItems) {
     skillLastUpdated = sourceUpdated([skillLastUpdated, item.scanned_at || item.updated_at]);
+    if (unfinishedSkillStatuses.has(normalizeRisk(item.status))) continue;
     const finding = skillFinding(item, names.get(item.path));
     if (finding) rawFindings.push(finding);
+  }
+  const pendingSkills = unfinishedSkillItems.length || snapshot.skill_scan.pending > 0
+    ? pendingSkillFinding(unfinishedSkillItems, snapshot.skill_scan)
+    : undefined;
+  if (pendingSkills) {
+    rawFindings.push(pendingSkills.finding);
+    skillLastUpdated = sourceUpdated([skillLastUpdated, pendingSkills.finding.timestamp]);
   }
 
   const sessionsByID = new Map(snapshot.sessions.map(session => [session.id, session]));
@@ -790,9 +852,17 @@ export function securityCenter(snapshot: Snapshot): SecurityCenter {
   const visiblePlatformIncomplete = visiblePlatformGroups
     .filter(group => group.finding.level === "attention")
     .reduce((total, group) => total + group.count, 0);
+  const visiblePendingSkills = findings.some(finding => finding.id === pendingSkills?.finding.id)
+    ? pendingSkills?.count || 0
+    : 0;
+  const skillIncomplete = findings.filter(finding => (
+    finding.source === "skill" &&
+    finding.level === "attention" &&
+    finding.dispositionable !== false
+  )).length + visiblePendingSkills;
   const incomplete = findings.filter(finding => (
-    finding.level === "attention" && finding.source !== "platform"
-  )).length + visiblePlatformIncomplete;
+    finding.level === "attention" && finding.source === "regex"
+  )).length + skillIncomplete + visiblePlatformIncomplete;
 
   return {
     findings,
@@ -813,7 +883,7 @@ export function securityCenter(snapshot: Snapshot): SecurityCenter {
         total: snapshot.skill_scan.total,
         checked: skillChecked,
         needsAttention: visibleSkillAttention,
-        incomplete: findings.filter(finding => finding.source === "skill" && finding.level === "attention").length,
+        incomplete: skillIncomplete,
         findingCount: findings.filter(finding => finding.source === "skill").length,
         lastUpdated: sourceUpdated([skillLastUpdated, snapshot.skill_scan.last_sync]),
       },

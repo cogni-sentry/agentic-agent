@@ -1,7 +1,7 @@
 import { useMemo, useState, type MouseEvent } from "react";
 import { SecurityFindingDetailPage } from "./SecurityFindingDetailPage";
 import { Pagination } from "../components/Primitives";
-import { relativeTime } from "../lib";
+import { formatTime } from "../lib";
 import type { AlertDisposition } from "../alertDispositions";
 import {
   filterSecurityFindings,
@@ -48,7 +48,7 @@ function FindingCard({
             <span className={`security-source-badge source-${finding.source}`}>{securityTabLabels[finding.source]}</span>
             <span className={`security-level-badge level-${finding.level}`}>{securityLevelLabel(finding.level)}</span>
           </div>
-          {finding.timestamp ? <time dateTime={finding.timestamp}>{relativeTime(finding.timestamp)}</time> : null}
+          <time dateTime={finding.timestamp}>{finding.timestamp ? formatTime(finding.timestamp) : "时间未知"}</time>
         </header>
         <h3>{finding.title}</h3>
         <p className="security-finding-subject">{finding.subject}</p>
@@ -126,7 +126,9 @@ function SourceCard({
             : source.checked ? "已完成检查" : "等待结果"}</strong>
       </div>
       <p>{detail}</p>
-      <small>{source.lastUpdated ? `最近更新 ${relativeTime(source.lastUpdated)}` : "尚无更新时间"}</small>
+      <small>{source.lastUpdated
+        ? <time dateTime={source.lastUpdated}>最近更新 {formatTime(source.lastUpdated)}</time>
+        : "尚无更新时间"}</small>
     </div>
   );
 }

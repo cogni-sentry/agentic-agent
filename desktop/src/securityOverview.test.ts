@@ -138,7 +138,7 @@ describe("ordinary-user security overview", () => {
     expect(issue?.summary).toContain("不会自动运行");
     expect(issue?.impact).toContain("点击“立即扫描”");
     expect(issues).toHaveLength(1);
-    expect(securityNavigationCount(value)).toBe(0);
+    expect(securityNavigationCount(value)).toBe(1);
   });
 
   it("counts navigation findings that the Security page can display", () => {

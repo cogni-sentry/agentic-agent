@@ -1,5 +1,5 @@
 import { AlertDispositionActions } from "../components/AlertDispositionActions";
-import { relativeTime } from "../lib";
+import { formatTime } from "../lib";
 import {
   securityLevelLabel,
   securitySourceLabel,
@@ -60,9 +60,7 @@ export function SecurityFindingDetailPage({
               {securityLevelLabel(finding.level)}
             </span>
           </div>
-          {finding.timestamp ? (
-            <time dateTime={finding.timestamp}>{relativeTime(finding.timestamp)}</time>
-          ) : null}
+          <time dateTime={finding.timestamp}>{finding.timestamp ? formatTime(finding.timestamp) : "时间未知"}</time>
         </header>
 
         <div className="security-detail-title">
@@ -98,16 +96,27 @@ export function SecurityFindingDetailPage({
           <ul>{finding.evidence.map(item => <li key={item}>{item}</li>)}</ul>
         </DetailBlock>
 
-        <section className="security-detail-management" aria-labelledby="security-detail-management-title">
+        <section
+          className={`security-detail-management${finding.dispositionable === false ? " is-coverage-gap" : ""}`}
+          aria-labelledby="security-detail-management-title"
+        >
           <div>
-            <span>告警处置</span>
-            <h2 id="security-detail-management-title">这条告警接下来怎么处理？</h2>
-            <p>
-              标为误报后，同一问题以后不会再提示；删除只会移除当前这条告警。
-              两种操作都不会删除 AI 会话或停止本机保护。
-            </p>
+            <span>{finding.dispositionable === false ? "如何消除覆盖缺口" : "告警处置"}</span>
+            <h2 id="security-detail-management-title">
+              {finding.dispositionable === false ? "完成检查后，这条提醒会自动消失" : "这条告警接下来怎么处理？"}
+            </h2>
+            {finding.dispositionable === false ? (
+              <p>尚未完成安全检查属于覆盖缺口，不能标为误报。请按建议完成扫描，系统会根据实际检查结果更新这条事项。</p>
+            ) : (
+              <p>
+                标为误报后，同一问题以后不会再提示；删除只会移除当前这条告警。
+                两种操作都不会删除 AI 会话或停止本机保护。
+              </p>
+            )}
           </div>
-          <AlertDispositionActions onDispose={status => onDispose(finding, status)} />
+          {finding.dispositionable === false ? null : (
+            <AlertDispositionActions onDispose={status => onDispose(finding, status)} />
+          )}
         </section>
       </article>
     </div>

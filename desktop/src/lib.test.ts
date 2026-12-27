@@ -87,6 +87,12 @@ describe("desktop view model", () => {
     expect(formatClock("0001-01-01T00:00:00Z")).toBe("—");
   });
 
+  it("formats every displayed timestamp with the same second-level pattern", () => {
+    const value = new Date(2026, 11, 27, 9, 8, 7, 987).toISOString();
+    expect(formatTime(value)).toBe("2026-12-27 09:08:07");
+    expect(formatClock(value)).toBe("09:08:07");
+  });
+
   it("uses a readable process name when the display name is missing", () => {
     expect(processLabel({ name: "Codex" })).toBe("Codex");
     expect(processLabel({ executable: "/Applications/ChatGPT.app/Contents/MacOS/codex" })).toBe("codex");

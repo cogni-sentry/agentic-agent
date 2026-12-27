@@ -1,4 +1,4 @@
-import { assetKind, assetKindCounts, formatBytes, formatDuration, guardLabel, inventoryAssetCount, networkCoverage, processLabel, proxyReadiness, relativeTime } from "../lib";
+import { assetKind, assetKindCounts, formatBytes, formatDuration, formatTime, guardLabel, inventoryAssetCount, networkCoverage, processLabel, proxyReadiness } from "../lib";
 import { usedConsumerApps } from "../consumer";
 import type { Snapshot } from "../types";
 import { AssetDonut, CoverageMeters, ResourceGaugeStrip, ResourceTrendChart, TrafficMixDonut, TrafficTrendChart, TrafficVolumeChart } from "../components/AnalyticsCharts";
@@ -277,7 +277,7 @@ export function OverviewPage({
       </Section>
 
       <div className="health-line">
-        <span>最近同步 {snapshot.generated_at ? relativeTime(snapshot.generated_at) : "未知"}</span>
+        <span>最近同步 {snapshot.generated_at ? formatTime(snapshot.generated_at) : "未知"}</span>
         <span>{snapshot.processes.filter(process => process.observed).map(processLabel).slice(0, 4).join(" · ") || "暂无进程观察"}</span>
       </div>
     </div>

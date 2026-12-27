@@ -337,6 +337,71 @@ describe("security center", () => {
     expect(securityCenter(value).findings.some(finding => finding.source === "skill")).toBe(false);
   });
 
+  it("groups unfinished skill checks into a coverage alert without inflating the alert list", () => {
+    const value = snapshot({
+      sessions: [],
+      platform_audit: { items: [] },
+      skill_scan: {
+        auto_scan: false,
+        total: 61,
+        scanned: 0,
+        partial: 0,
+        pending: 61,
+        errors: 0,
+        items: Array.from({ length: 61 }, (_, index) => ({
+          skill_id: `pending-${index + 1}`,
+          path: `~/.codex/skills/pending-${index + 1}/SKILL.md`,
+          status: "unscanned",
+          risk_level: "",
+          risk_score: 0,
+          updated_at: "2026-12-18T07:55:00Z",
+        })),
+      },
+    });
+
+    const center = securityCenter(value);
+    const pending = center.findings.find(finding => finding.id === "skill-pending:unfinished");
+    expect(pending).toMatchObject({
+      source: "skill",
+      level: "attention",
+      title: "61 个 AI 插件或技能等待手动检查",
+      dispositionable: false,
+    });
+    expect(pending?.summary).toContain("尚未开始手动扫描");
+    expect(pending?.evidence).toContain("尚未开始：61 个");
+    expect(center.findings.filter(finding => finding.id === "skill-pending:unfinished")).toHaveLength(1);
+    expect(center.stats).toMatchObject({ attention: 1, incomplete: 61 });
+    expect(center.sources.find(source => source.source === "skill")).toMatchObject({
+      total: 61,
+      checked: 0,
+      incomplete: 61,
+      findingCount: 1,
+    });
+  });
+
+  it("explains skill scans that are queued or currently running", () => {
+    const value = snapshot({
+      skill_scan: {
+        auto_scan: true,
+        total: 3,
+        scanned: 0,
+        partial: 0,
+        pending: 3,
+        errors: 0,
+        items: [
+          { skill_id: "waiting", path: "/tmp/waiting/SKILL.md", status: "unscanned", risk_score: 0, updated_at: "2026-12-18T07:55:00Z" },
+          { skill_id: "queued", path: "/tmp/queued/SKILL.md", status: "queued", risk_score: 0, updated_at: "2026-12-18T07:56:00Z" },
+          { skill_id: "running", path: "/tmp/running/SKILL.md", status: "scanning", risk_score: 0, updated_at: "2026-12-18T07:57:00Z" },
+        ],
+      },
+    });
+
+    const pending = securityCenter(value).findings.find(finding => finding.id === "skill-pending:unfinished");
+    expect(pending?.title).toBe("3 个 AI 插件或技能尚未完成安全检查");
+    expect(pending?.summary).toContain("1 个尚未开始，2 个正在排队或检查");
+    expect(pending?.evidence).toContain("正在检查：2 个");
+  });
+
   it("does not show Go zero timestamps as ancient check updates", () => {
     const value = snapshot({
       skill_scan: { total: 0, scanned: 0, pending: 0, errors: 0, items: [] },
