@@ -29,6 +29,7 @@ import (
 	"agentic-agent/internal/flowid"
 	"agentic-agent/internal/protocol"
 	"agentic-agent/internal/proxypolicy"
+	"agentic-agent/internal/sessionproto"
 	"agentic-agent/internal/streamio"
 	"agentic-agent/internal/telemetry"
 )
@@ -1839,7 +1840,11 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				var responseRegexResult *aimatch.Result
 				if p.config.Telemetry != nil {
 					preview, _ := telemetry.ResponseContentPreview(body)
-					structure := telemetry.ResponseStructure(body, preview)
+					requestProtocol := sessionproto.APIUnknown
+					if requestContent.Structure != nil && requestContent.Structure.Protocol != nil {
+						requestProtocol = requestContent.Structure.Protocol.API
+					}
+					structure := telemetry.ResponseStructureWithProtocol(body, preview, requestProtocol)
 					if decoded {
 						p.config.Telemetry.RecordAIResponse(
 							flowID,

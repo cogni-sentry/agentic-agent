@@ -42,6 +42,8 @@ export function PolicyPage({
       .map(asset => [asset.policy_id, asset]),
   ).values());
   const recommendedApps = recommendedAssets.filter(asset => !asset.proxy_enabled);
+  const globallyPaused = !snapshot.guard.proxy_enabled;
+  const quickMode = globallyPaused ? "paused" : recommendedApps.length ? "recommend" : "complete";
 
   useEffect(() => {
     let mounted = true;
@@ -128,30 +130,47 @@ export function PolicyPage({
         </div>
       </header>
 
-      <div className={`quick-protect ${recommendedApps.length ? "recommend" : "complete"}`} data-testid="quick-protect">
-        <span className="quick-protect-mark" aria-hidden="true">{recommendedApps.length ? "→" : "✓"}</span>
+      <div className={`quick-protect ${quickMode}`} data-testid="quick-protect" data-state={quickMode}>
+        <span className="quick-protect-mark" aria-hidden="true">
+          {globallyPaused ? "Ⅱ" : recommendedApps.length ? "→" : "✓"}
+        </span>
         <div>
-          <strong>{recommendedApps.length ? "有应用需要恢复保护" : "正在使用的 AI 已全部保护"}</strong>
+          <strong>
+            {globallyPaused
+              ? "保护已暂停"
+              : recommendedApps.length ? "有应用需要恢复保护" : "正在使用的 AI 已全部保护"}
+          </strong>
           <p>
-            {recommendedApps.length
+            {globallyPaused
+              ? "AI 应用仍可正常联网。恢复后，新识别到的 AI 连接会重新接受安全检查。"
+              : recommendedApps.length
               ? "这些应用之前被暂停了检查。恢复后，新的 AI 连接会重新接受安全检查。"
               : "继续正常使用即可。新识别到的 AI 应用会自动加入保护。"}
           </p>
           <div className="quick-protect-facts">
-            <span><strong>{readiness.appCount}</strong> 个应用正在受保护</span>
-            <span>{recommendedApps.length
-              ? `${recommendedApps.length} 个应用暂停了检查`
-              : snapshot.guard.proxy_enabled ? "保护已开启" : "保护已暂停"}</span>
+            {globallyPaused ? (
+              <>
+                <span>本机保护总开关已关闭</span>
+                <span>当前没有连接接受安全检查</span>
+              </>
+            ) : (
+              <>
+                <span><strong>{readiness.appCount}</strong> 个应用正在受保护</span>
+                <span>{recommendedApps.length ? `${recommendedApps.length} 个应用暂停了检查` : "保护已开启"}</span>
+              </>
+            )}
           </div>
         </div>
         <button
           type="button"
           className="button button-primary"
-          disabled={busy || quickBusy || !recommendedApps.length}
-          onClick={() => void applyRecommendedProtection()}
+          disabled={busy || quickBusy || quickMode === "complete"}
+          onClick={() => void (globallyPaused ? onGlobalToggle(true) : applyRecommendedProtection())}
           data-testid="quick-protect-button"
         >
-          {quickBusy ? "正在开启…" : recommendedApps.length ? "一键恢复保护" : "保护已就绪"}
+          {quickBusy
+            ? "正在开启…"
+            : globallyPaused ? "恢复保护" : recommendedApps.length ? "一键恢复保护" : "保护已就绪"}
         </button>
       </div>
 

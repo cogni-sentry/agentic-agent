@@ -622,6 +622,39 @@ func TestAssetCatalogTracksProxyPolicyAndSkillInventory(t *testing.T) {
 	}
 }
 
+func TestIDEExtensionsRemainHostedInventoryAssetsWithoutPolicyControl(t *testing.T) {
+	store := NewStore(1, time.Now(), "", "", "", "", nil)
+	store.ReplaceAssets([]AssetSummary{
+		{
+			ID: "vscode-codex-audio", Name: "Codex Audio", DisplayName: "Codex Audio",
+			Confidence: "possible", AssetType: "ide_extension", Category: "ide_extension",
+			AssetClass: "editor_extension", AppID: "com.microsoft.VSCode",
+			Executable: "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+		},
+		{
+			ID: "vscode-mermaid", Name: "Mermaid", DisplayName: "Mermaid",
+			Confidence: "possible", AssetType: "ide_extension", Category: "ide_extension",
+			AssetClass: "editor_extension", AppID: "com.microsoft.VSCode",
+			Executable: "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+		},
+	}, time.Now())
+
+	assets := store.Snapshot(ResourceSnapshot{}).Assets
+	if len(assets) != 2 {
+		t.Fatalf("assets = %#v", assets)
+	}
+	for _, asset := range assets {
+		if asset.ProxyManageable || asset.PolicyID != "" || asset.ProxyEnabled ||
+			asset.Status != "unavailable" {
+			t.Fatalf("IDE extension acquired an independent proxy policy: %#v", asset)
+		}
+		if asset.AppID != "com.microsoft.VSCode" ||
+			!strings.HasSuffix(asset.Executable, "/Visual Studio Code.app/Contents/MacOS/Electron") {
+			t.Fatalf("IDE extension lost its host context: %#v", asset)
+		}
+	}
+}
+
 func TestAssetCatalogPreservesFirstSeenAcrossRefreshes(t *testing.T) {
 	store := NewStore(1, time.Now(), "", "", "", "", nil)
 	first := time.Now().Add(-time.Hour).UTC()

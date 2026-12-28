@@ -12,7 +12,7 @@ import (
 	"agentic-agent/internal/aimatch"
 )
 
-const aimatchRuleRegressionSHA256 = "3160ff109431a28e2f4b618f6f28382ad946eb9e324c52cbbd43e08072fcdbce"
+const aimatchRuleRegressionSHA256 = "9718ded6b2885d0f2fb44a3f7145cd7ba72e0a6fb2a3ebc8819309601e08dc18"
 
 type ruleRegressionFixture struct {
 	Version int                    `json:"version"`
@@ -74,6 +74,11 @@ func TestEveryBuiltinRuleHasProtocolLevelBlackAndWhiteRegression(t *testing.T) {
 			"black": target.Black,
 			"white": target.White,
 		} {
+			unique := regressionUniqueSamples(samples)
+			if unique < 3 {
+				t.Fatalf("%s %s fixture has %d unique samples, want at least 3",
+					target.RuleID, label, unique)
+			}
 			for index, text := range samples {
 				payload, format := protocolRegressionPayload(target.RuleID, text, index)
 				formatCount[format]++
@@ -104,6 +109,25 @@ func TestEveryBuiltinRuleHasProtocolLevelBlackAndWhiteRegression(t *testing.T) {
 		if count == 0 {
 			t.Fatalf("format %q was not exercised", name)
 		}
+	}
+}
+
+func regressionUniqueSamples(samples []string) int {
+	seen := make(map[string]bool, len(samples))
+	for _, sample := range samples {
+		normalized := strings.Join(strings.Fields(strings.ToLower(sample)), " ")
+		seen[normalized] = true
+	}
+	return len(seen)
+}
+
+func TestRegressionCoverageRejectsDuplicateSamples(t *testing.T) {
+	if got := regressionUniqueSamples([]string{
+		"Review the approved policy.",
+		"review   the approved policy.",
+		"Explain the incident response procedure.",
+	}); got != 2 {
+		t.Fatalf("normalized unique samples = %d, want 2", got)
 	}
 }
 

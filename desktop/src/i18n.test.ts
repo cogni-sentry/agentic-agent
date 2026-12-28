@@ -144,11 +144,13 @@ describe("desktop localization", () => {
       <nav>安全检查</nav>
       <pre>安全连接已记录完整过程</pre>
       <div data-i18n-skip>我的 AI 应用</div>
+      <strong data-i18n-skip>安全检查</strong>
     `;
     applyLocale("en-US");
     expect(document.querySelector("nav")?.textContent).toBe("Security");
     expect(document.querySelector("pre")?.textContent).toBe("安全连接已记录完整过程");
     expect(document.querySelector("[data-i18n-skip]")?.textContent).toBe("我的 AI 应用");
+    expect(document.querySelector("strong")?.textContent).toBe("安全检查");
 
     const button = document.createElement("button");
     button.textContent = "刷新";

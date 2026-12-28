@@ -820,7 +820,7 @@ const templateTranslations: Array<[RegExp, string]> = [
   [/^(.+) 的发送内容命中“(.+)”规则$/, "$1 outgoing content matched the “$2” rule"],
   [/^(.+) 的返回内容命中“(.+)”规则$/, "$1 response content matched the “$2” rule"],
   [/^命中规则 (.+)，问题为“(.+)”。$/, "Matched rule $1 for “$2”."],
-  [/^命中原文（未脱敏）：(.+)$/, "Matched source (raw): $1"],
+  [/^命中原文（未脱敏）：(.+)$/, "Matched raw value: $1"],
   [/^位置：(.+)$/, "Location: $1"],
   [/^规则：(.+)$/, "Rule: $1"],
   [/^风险级别：(.+)$/, "Risk level: $1"],
@@ -829,6 +829,10 @@ const templateTranslations: Array<[RegExp, string]> = [
   [/^检查时间：(.+)$/, "Checked: $1"],
   [/^具体证据：(.+)$/, "Finding: $1"],
   [/^平台证据 (\d+)：(.+)$/, "Management evidence $1: $2"],
+  [/^本页可浏览 (\d+) 条，其余请查看高级控制台$/,
+    "$1 records are available on this page; open Advanced Console for the rest"],
+  [/^上方统计最近 (\d+) 小时共 (\d+) 条 AI 连接；本页快照仅可浏览 (\d+) 条，另有 (\d+) 条未载入下方列表。可前往高级控制台查看完整记录。$/,
+    "The total for the last $1 hours is $2 AI connections. This snapshot can show $3 records and $4 more are not loaded below. Open Advanced Console for the full records."],
   [/^(.+) · 哈希 (.+)$/, "$1 · hash $2"],
   [/^风险类别：(.+)$/, "Risk category: $1"],
   [/^检查模型：(.+)$/, "Check model: $1"],
@@ -2094,6 +2098,15 @@ const supplementalTranslations: Record<string, string> = {
   "可信": "Trusted",
   "终端 MITM 根证书已受系统信任，流量可通过本地 MITM 正常检查。":
     "The terminal MITM root certificate is trusted by the system, so traffic can be inspected normally through local MITM.",
+  "终端同源原文证据": "Local same-source forensic evidence",
+  "管理平台引用证据": "Management platform evidence",
+  "本机保护总开关已关闭": "The global protection switch is off",
+  "当前没有连接接受安全检查": "No new connections are being checked",
+  "AI 应用仍可正常联网。恢复后，新识别到的 AI 连接会重新接受安全检查。":
+    "AI apps can still access the network. After resuming, newly identified AI connections will be checked again.",
+  "正在同步会话": "Syncing sessions",
+  "正在同步会话历史": "Syncing session history",
+  "URL 决策": "URL decision",
 };
 
 export function translateText(value: string, locale: AppLocale): string {

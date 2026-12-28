@@ -20,12 +20,12 @@ import (
 // be replayed because its TLS state already consumed the local certificate.
 // Bypassing later connections to the same host for the same application
 // prevents a retry loop from taking the application or terminal offline.
-// Evidence is scoped to a TLS target, never the process as a whole:
-// application+domain or application+IP:port. HTTP paths and queries are
-// intentionally excluded because TLS negotiation completes before a URI is
-// known. For a known application it is persisted for the active local MITM
-// authority only until its bounded TTL expires. It is a retry-avoidance cache,
-// not a permanent claim that a process can never accept the local certificate.
+// Evidence is scoped to a TLS target host, never the process as a whole:
+// application+domain or application+IP. Ports, HTTP paths, and queries are
+// intentionally excluded because a protocol control plane can move between
+// ports of the same origin. For a canonical application identity it persists
+// for the lifetime of the active local MITM authority. Only the unidentified
+// process fallback uses a short in-memory TTL.
 type CertificateBypass struct {
 	ttl                  time.Duration
 	authorityFingerprint string
@@ -47,8 +47,8 @@ type certificateBypassState struct {
 	AuthorityFingerprint string               `json:"authority_fingerprint,omitempty"`
 	PersistentEntries    map[string]time.Time `json:"persistent_entries,omitempty"`
 	// Entries is the pre-persistent state format. Scoped entries are migrated
-	// because their original 30-minute expiry caused synchronized reconnect
-	// failures with the transparent session TTL.
+	// as authority-scoped evidence because their old bounded expiry caused
+	// synchronized reconnect failures with the transparent session TTL.
 	Entries map[string]time.Time `json:"entries,omitempty"`
 }
 
@@ -129,16 +129,16 @@ func loadCertificateBypass(
 			dirty = true
 			continue
 		}
-		if !expires.After(now) {
-			// The legacy format stored an empty object without an expiry. Treat
-			// it as stale so a prior false rejection cannot hide plaintext
-			// forever; the next connection performs a fresh MITM verification.
+		// A zero timestamp is the durable format, including older state files
+		// that stored an empty time value. Non-zero expiries came from the
+		// former bounded cache and remain valid only while unexpired.
+		if !expires.IsZero() && !expires.After(now) {
 			dirty = true
 			continue
 		}
 		bypass.persistentEntries[key] = expires
 	}
-	for key, expires := range state.Entries {
+	for key := range state.Entries {
 		if strings.HasPrefix(key, unknownApplicationKey) ||
 			strings.HasPrefix(key, protocol.NetworkWideAppID+"\x00") {
 			dirty = true
@@ -148,9 +148,9 @@ func loadCertificateBypass(
 			dirty = true
 			continue
 		}
-		if expires.After(now) {
-			bypass.persistentEntries[key] = expires
-		}
+		// The legacy format scoped these entries even when it also attached a
+		// short expiry. Once the authority matches, migrate them as durable.
+		bypass.persistentEntries[key] = time.Time{}
 		dirty = true
 	}
 	if dirty {
@@ -173,7 +173,7 @@ func (bypass *CertificateBypass) Record(process telemetry.ProcessInfo, host stri
 	bypass.mu.Lock()
 	now := bypass.now()
 	if key != "" {
-		bypass.persistentEntries[key] = now.Add(bypass.ttl)
+		bypass.persistentEntries[key] = time.Time{}
 		delete(bypass.hostEntries, host)
 	} else {
 		bypass.hostEntries[host] = now.Add(min(bypass.ttl, unknownIdentityBypassTTL))
@@ -236,7 +236,7 @@ func (bypass *CertificateBypass) ShouldRetainSession(
 	bypass.mu.Lock()
 	defer bypass.mu.Unlock()
 	expires, ok := bypass.persistentEntries[key]
-	return ok && bypass.now().Before(expires)
+	return ok && (expires.IsZero() || bypass.now().Before(expires))
 }
 
 // BypassBeforeInspection returns true when Guard already has rejection
@@ -295,7 +295,7 @@ func (bypass *CertificateBypass) shouldBypassLocked(
 	key := certificateBypassKey(process, host)
 	if key != "" {
 		if expires, ok := bypass.persistentEntries[key]; ok {
-			if now.Before(expires) {
+			if expires.IsZero() || now.Before(expires) {
 				return true
 			}
 			delete(bypass.persistentEntries, key)
@@ -324,8 +324,9 @@ func (bypass *CertificateBypass) persist() {
 		AuthorityFingerprint: bypass.authorityFingerprint,
 		PersistentEntries:    make(map[string]time.Time, len(bypass.persistentEntries)),
 	}
+	now := bypass.now()
 	for key, expires := range bypass.persistentEntries {
-		if bypass.now().Before(expires) {
+		if expires.IsZero() || now.Before(expires) {
 			state.PersistentEntries[key] = expires
 		}
 	}
@@ -391,9 +392,10 @@ func normalizeCertificateBypassHost(host string) string {
 		if hostname == "" || strings.TrimSpace(port) == "" {
 			return ""
 		}
-		return net.JoinHostPort(hostname, port)
+		return hostname
 	}
-	return value
+	// A bracketed IPv6 address without a port is still a host.
+	return strings.TrimSuffix(strings.TrimPrefix(value, "["), "]")
 }
 
 func certificateBypassHasIdentity(process telemetry.ProcessInfo) bool {

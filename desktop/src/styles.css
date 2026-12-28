@@ -226,10 +226,10 @@ svg { display: block; }
 
 .protection-summary, .quick-protect { display: flex; align-items: center; gap: 14px; padding: 16px 18px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface); }
 .protection-summary.good, .quick-protect.complete { border-color: var(--good-line); background: var(--good-soft); }
-.protection-summary.warn, .quick-protect.recommend { border-color: var(--warn-line); background: var(--warn-soft); }
+.protection-summary.warn, .quick-protect.recommend, .quick-protect.paused { border-color: var(--warn-line); background: var(--warn-soft); }
 .protection-summary-mark, .quick-protect-mark { display: grid; width: 38px; height: 38px; flex: none; place-items: center; border: 1px solid currentColor; border-radius: 50%; color: var(--accent); font-size: 17px; font-weight: 700; }
 .protection-summary.good .protection-summary-mark, .quick-protect.complete .quick-protect-mark { color: var(--good); }
-.protection-summary.warn .protection-summary-mark, .quick-protect.recommend .quick-protect-mark { color: var(--warn); }
+.protection-summary.warn .protection-summary-mark, .quick-protect.recommend .quick-protect-mark, .quick-protect.paused .quick-protect-mark { color: var(--warn); }
 .protection-summary > div, .quick-protect > div { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 3px; }
 .protection-summary strong, .quick-protect strong { color: var(--text); font-size: 14px; }
 .protection-summary p, .quick-protect p { color: var(--text-soft); font-size: 12px; line-height: 1.5; }

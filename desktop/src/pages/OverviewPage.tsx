@@ -169,8 +169,8 @@ export function OverviewPage({
                 <button type="button" className="focus-row" key={app.id} onClick={() => onOpenAsset(app.asset.id)}>
                   <span className="focus-rank">{String(index + 1).padStart(2, "0")}</span>
                   <span className="focus-main">
-                    <strong>{app.name}</strong>
-                    <small>{app.asset.process_name || app.asset.executable || app.asset.identity || app.description}</small>
+                    <strong data-i18n-skip>{app.name}</strong>
+                    <small data-i18n-skip>{app.asset.process_name || app.asset.executable || app.asset.identity || app.description}</small>
                   </span>
                   <span className="focus-stats">
                     <strong>{app.skills.length}</strong>

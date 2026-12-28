@@ -32,8 +32,8 @@ export function AssetInspector({
       <header className="inspector-head">
         <div>
           <span className="eyebrow">{assetTypeLabel(asset)}</span>
-          <h2>{asset.display_name || asset.name}</h2>
-          <p>{asset.description || asset.identity || asset.asset_type}</p>
+          <h2 data-i18n-skip>{asset.display_name || asset.name}</h2>
+          <p data-i18n-skip>{asset.description || asset.identity || asset.asset_type}</p>
         </div>
         <button className="icon-button" type="button" aria-label="关闭资产详情" onClick={onClose}>×</button>
       </header>
@@ -60,12 +60,12 @@ export function AssetInspector({
       <div className="inspector-section">
         <h3>身份与运行</h3>
         <dl className="detail-grid">
-          <div><dt>版本</dt><dd>{asset.version || "—"}</dd></div>
-          <div><dt>置信度</dt><dd>{asset.confidence || "—"}{asset.confidence_score ? ` · ${asset.confidence_score}` : ""}</dd></div>
-          <div className="wide"><dt>清点与识别方式</dt><dd>{asset.details?.discovery_method || asset.discovery_source || asset.source || "—"}</dd></div>
+          <div><dt>版本</dt><dd data-i18n-skip>{asset.version || "—"}</dd></div>
+          <div><dt>置信度</dt><dd data-i18n-skip>{asset.confidence || "—"}{asset.confidence_score ? ` · ${asset.confidence_score}` : ""}</dd></div>
+          <div className="wide"><dt>清点与识别方式</dt><dd data-i18n-skip>{asset.details?.discovery_method || asset.discovery_source || asset.source || "—"}</dd></div>
           <div><dt>PID</dt><dd className="mono">{asset.pid || "—"}</dd></div>
-          <div><dt>生命周期</dt><dd>{asset.liveness || (asset.running ? "active" : "inactive")}</dd></div>
-          <div className="wide"><dt>可执行路径</dt><dd className="mono wrap">{asset.executable || asset.binary_path || asset.install_path || "—"}</dd></div>
+          <div><dt>生命周期</dt><dd data-i18n-skip>{asset.liveness || (asset.running ? "active" : "inactive")}</dd></div>
+          <div className="wide"><dt>可执行路径</dt><dd className="mono wrap" data-i18n-skip>{asset.executable || asset.binary_path || asset.install_path || "—"}</dd></div>
           <div><dt>首次发现</dt><dd>{formatTime(asset.first_seen)}</dd></div>
           <div><dt>最近发现</dt><dd>{formatTime(asset.last_seen)}</dd></div>
         </dl>
@@ -91,14 +91,14 @@ export function AssetInspector({
           </div>
           {correlation.clients.length ? (
             <ul className="tag-list correlation-clients" aria-label="部署客户端">
-              {correlation.clients.map(client => <li key={client}>{client}</li>)}
+              {correlation.clients.map(client => <li key={client} data-i18n-skip>{client}</li>)}
             </ul>
           ) : null}
           {correlation.lineageId ? (
             <dl className="detail-grid correlation-lineage">
               <div className="wide">
                 <dt>资产谱系</dt>
-                <dd className="mono wrap">{correlation.lineageId}</dd>
+                <dd className="mono wrap" data-i18n-skip>{correlation.lineageId}</dd>
               </div>
             </dl>
           ) : null}
@@ -118,7 +118,7 @@ export function AssetInspector({
               const observation = asset.domain_observations?.find(item => item.host === domain);
               return (
                 <div key={domain}>
-                  <strong className="mono">{domain}</strong>
+                  <strong className="mono" data-i18n-skip>{domain}</strong>
                   <span>{observation?.request_count || 0} 请求 · {observation?.last_seen ? formatTime(observation.last_seen) : "已观察"}</span>
                 </div>
               );
@@ -141,9 +141,9 @@ export function AssetInspector({
         <div className="inspector-section">
           <h3>MCP 能力</h3>
           <dl className="detail-grid">
-            <div><dt>传输</dt><dd>{asset.details?.transport || asset.risk?.transport || "—"}</dd></div>
-            <div><dt>认证</dt><dd>{asset.details?.auth || "—"}</dd></div>
-            <div className="wide"><dt>Server</dt><dd className="mono wrap">{asset.identity || asset.details?.url || asset.details?.command || "—"}</dd></div>
+            <div><dt>传输</dt><dd data-i18n-skip>{asset.details?.transport || asset.risk?.transport || "—"}</dd></div>
+            <div><dt>认证</dt><dd data-i18n-skip>{asset.details?.auth || "—"}</dd></div>
+            <div className="wide"><dt>Server</dt><dd className="mono wrap" data-i18n-skip>{asset.identity || asset.details?.url || asset.details?.command || "—"}</dd></div>
           </dl>
           <CapabilityList capabilities={asset.capabilities || []} />
         </div>
@@ -155,8 +155,12 @@ export function AssetInspector({
           <div className="related-list">
             {(asset.skills || asset.skill_names?.map(name => ({ name })) || []).slice(0, 8).map(skill => (
               <div key={skill.name}>
-                <strong>{skill.name}</strong>
-                <span>{(skill as { tools?: string[] }).tools?.join(" · ") || "未声明工具"}</span>
+                <strong data-i18n-skip>{skill.name}</strong>
+                <span>
+                  {(skill as { tools?: string[] }).tools?.length
+                    ? <span data-i18n-skip>{(skill as { tools?: string[] }).tools?.join(" · ")}</span>
+                    : "未声明工具"}
+                </span>
               </div>
             ))}
           </div>
@@ -176,13 +180,13 @@ export function AssetInspector({
                     : evidence.channel || evidence.source || "证据"}
               </Badge>
               <span className="wrap">
-                {evidence.path ? <strong className="mono">{evidence.path}</strong> : null}
-                {evidence.proof ? <span>{evidence.proof}</span> : !evidence.path ? "—" : null}
+                {evidence.path ? <strong className="mono" data-i18n-skip>{evidence.path}</strong> : null}
+                {evidence.proof ? <span data-i18n-skip>{evidence.proof}</span> : !evidence.path ? "—" : null}
               </span>
             </div>
           ))}
           {!asset.evidence_details?.length && (asset.evidence || []).slice(0, 8).map(evidence => (
-            <div key={evidence}><Badge tone="neutral">证据</Badge><span className="mono wrap">{evidence}</span></div>
+            <div key={evidence}><Badge tone="neutral">证据</Badge><span className="mono wrap" data-i18n-skip>{evidence}</span></div>
           ))}
           {!asset.evidence?.length && !asset.evidence_details?.length ? <p className="muted">未提供额外证据。</p> : null}
         </div>
@@ -193,5 +197,5 @@ export function AssetInspector({
 
 function CapabilityList({ capabilities }: { capabilities: string[] }) {
   if (!capabilities.length) return <p className="muted">未声明工具、资源或提示词能力。</p>;
-  return <ul className="tag-list">{capabilities.slice(0, 12).map(capability => <li key={capability}>{capability}</li>)}</ul>;
+  return <ul className="tag-list">{capabilities.slice(0, 12).map(capability => <li key={capability} data-i18n-skip>{capability}</li>)}</ul>;
 }

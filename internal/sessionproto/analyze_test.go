@@ -201,6 +201,114 @@ func TestAnalyzeMCPAndA2AJSONRPC(t *testing.T) {
 	}
 }
 
+func TestAnalyzeA2AResponseFormsProduceAssistantBlocks(t *testing.T) {
+	tests := []struct {
+		name, body, contentType, wantStop string
+	}{
+		{
+			name:        "Task artifacts",
+			body:        `{"jsonrpc":"2.0","id":"1","result":{"id":"task-1","status":{"state":"completed"},"artifacts":[{"parts":[{"type":"text","text":"task answer"}]}]}}`,
+			contentType: "application/json",
+			wantStop:    "stop",
+		},
+		{
+			name:        "direct Message",
+			body:        `{"jsonrpc":"2.0","id":"2","result":{"role":"agent","messageId":"m2","parts":[{"type":"text","text":"direct answer"}]}}`,
+			contentType: "application/json",
+			wantStop:    "stop",
+		},
+		{
+			name: "SSE artifact",
+			body: "event: artifact\ndata: {\"jsonrpc\":\"2.0\",\"result\":{\"artifact\":{\"parts\":[{\"type\":\"text\",\"text\":\"stream answer\"}]}}}\n\n" +
+				"event: status\ndata: {\"jsonrpc\":\"2.0\",\"result\":{\"final\":true,\"status\":{\"state\":\"completed\"}}}\n\n",
+			contentType: "text/event-stream",
+			wantStop:    "stop",
+		},
+		{
+			name: "SSE direct Message",
+			body: "event: message\ndata: {\"jsonrpc\":\"2.0\",\"result\":{\"role\":\"agent\",\"messageId\":\"m3\",\"parts\":[{\"type\":\"text\",\"text\":\"direct stream answer\"}]}}\n\n" +
+				"event: status\ndata: {\"jsonrpc\":\"2.0\",\"result\":{\"final\":true,\"status\":{\"state\":\"completed\"}}}\n\n",
+			contentType: "text/event-stream",
+			wantStop:    "stop",
+		},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			analysis := AnalyzeResponseWithHint(
+				[]byte(testCase.body), testCase.contentType, 200, APIA2A,
+			)
+			if analysis.API != APIA2A || analysis.ResponseAPI != APIA2A {
+				t.Fatalf("A2A response analysis = %#v", analysis)
+			}
+			found := false
+			for _, block := range analysis.Blocks {
+				if block.Direction == "response" && block.Role == "assistant" &&
+					block.Kind == BlockText && block.Bytes > 0 {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("assistant text block missing: %#v", analysis.Blocks)
+			}
+			if analysis.StopReason != testCase.wantStop {
+				t.Fatalf("stop reason = %q, want %q", analysis.StopReason, testCase.wantStop)
+			}
+		})
+	}
+}
+
+func TestAnalyzeA2AOfficialPartKindsProduceSemanticBlocks(t *testing.T) {
+	body := []byte(`{
+		"jsonrpc":"2.0",
+		"id":"part-kind",
+		"result":{
+			"role":"agent",
+			"messageId":"msg-1",
+			"parts":[
+				{"kind":"text","text":"answer"},
+				{
+					"kind":"file",
+					"file":{
+						"name":"report.txt",
+						"mimeType":"text/plain",
+						"fileWithUri":"https://example.test/report.txt"
+					}
+				},
+				{"kind":"data","data":{"status":"ok"}}
+			]
+		}
+	}`)
+
+	analysis := AnalyzeResponseWithHint(
+		body, "application/json", 200, APIA2A,
+	)
+	if analysis.StopReason != "stop" {
+		t.Fatalf("direct Message stop reason = %q", analysis.StopReason)
+	}
+	assertBlock(t, analysis, "response", BlockText, "")
+	assertBlock(t, analysis, "response", BlockFile, "report.txt")
+	assertBlock(t, analysis, "response", BlockUnknown, "data")
+}
+
+func TestAnalyzeA2AInfersPartsFromMemberPresence(t *testing.T) {
+	body := []byte(`{
+		"jsonrpc":"2.0",
+		"id":"presence",
+		"result":{
+			"role":"agent",
+			"parts":[
+				{"text":"answer"},
+				{"file":{"name":"report.txt"}},
+				{"data":{"status":"ok"}}
+			]
+		}
+	}`)
+	analysis := AnalyzeResponseWithHint(body, "application/json", 200, APIA2A)
+	assertBlock(t, analysis, "response", BlockText, "")
+	assertBlock(t, analysis, "response", BlockFile, "report.txt")
+	assertBlock(t, analysis, "response", BlockUnknown, "data")
+}
+
 func TestAnalyzeRecordsProtocolTranslationWithoutGuessingFromHost(t *testing.T) {
 	request := []byte(`{
 		"model":"claude-test","max_tokens":100,

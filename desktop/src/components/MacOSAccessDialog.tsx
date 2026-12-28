@@ -1,5 +1,5 @@
-import { useEffect } from "react";
 import { Spinner } from "./Primitives";
+import { useModalFocus } from "./useModalFocus";
 
 type MacOSAccessDialogProps = {
   busy: boolean;
@@ -16,17 +16,13 @@ export function MacOSAccessDialog({
   onComplete,
   onLater,
 }: MacOSAccessDialogProps) {
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onLater();
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [busy, onLater]);
+  const dialogRef = useModalFocus<HTMLElement>({ onEscape: onLater, locked: busy });
 
   return (
     <div className="dialog-backdrop" role="presentation">
       <section
+        ref={dialogRef}
+        tabIndex={-1}
         className="dialog macos-access-dialog"
         role="dialog"
         aria-modal="true"

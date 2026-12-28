@@ -89,6 +89,9 @@ export function assetKind(asset: Asset): AssetKind {
   if (category.includes("mcp")) return "mcp";
   if (category.includes("skill")) return "skill";
   if (category.includes("service") || category.includes("network_session")) return "service";
+  // Extensions are capabilities owned by an editor/browser host. They are
+  // inventory assets, but never independent AI applications or policy roots.
+  if (category.includes("ide_extension") || category.includes("editor_extension")) return "other";
   if (
     category.includes("agent") ||
     category.includes("application") ||

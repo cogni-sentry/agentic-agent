@@ -258,6 +258,48 @@ describe("consumer app projection", () => {
     expect("localSessions" in deepseek).toBe(false);
   });
 
+  it("keeps hosted IDE extensions and their same-named CLI assets off the VS Code policy identity", () => {
+    const vscExecutable = "/Applications/Visual Studio Code.app/Contents/MacOS/Electron";
+    const value = snapshot({
+      assets: [
+        app({
+          id: "vscode-host", name: "Visual Studio Code", display_name: "Visual Studio Code",
+          process_name: "Visual Studio Code", identity: "vscode", app_id: "com.microsoft.VSCode",
+          executable: vscExecutable, policy_id: "vscode-policy", proxy_manageable: true,
+        }),
+        app({
+          id: "vscode-codex-audio", name: "Codex Audio", display_name: "Codex Audio",
+          confidence: "possible", asset_type: "ide_extension", category: "ide_extension",
+          asset_class: "editor_extension", app_id: "com.microsoft.VSCode",
+          executable: vscExecutable, policy_id: "vscode-policy", proxy_manageable: true,
+        }),
+        app({
+          id: "vscode-mermaid", name: "Mermaid", display_name: "Mermaid",
+          confidence: "possible", asset_type: "ide_extension", category: "ide_extension",
+          asset_class: "editor_extension", app_id: "com.microsoft.VSCode",
+          executable: vscExecutable, policy_id: "vscode-policy", proxy_manageable: true,
+        }),
+        app({
+          id: "codex-cli-plugin", name: "codex-plugin", display_name: "Codex Plugin",
+          confidence: "confirmed", asset_type: "package", category: "ai_plugin",
+          asset_class: "plugin", install_path: "~/.codex/plugins/review",
+          details: { client: "codex" }, proxy_manageable: false, policy_id: "",
+          executable: "", running: false, identity: "codex-plugin",
+        }),
+      ],
+      processes: [{
+        name: "Visual Studio Code", app_id: "com.microsoft.VSCode", executable: vscExecutable,
+        policy_id: "vscode-policy", proxy_enabled: true, running: true, observed: true,
+      }],
+      sessions: [],
+    });
+
+    const apps = consumerApps(value);
+    expect(apps.map(item => item.name)).toEqual(["Visual Studio Code"]);
+    expect(apps[0].policyId).toBe("vscode-policy");
+    expect(apps[0].plugins).toEqual([]);
+  });
+
   it("unifies application configuration and database inventory under the owning app", () => {
     const value = snapshot({
       assets: [

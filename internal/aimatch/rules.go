@@ -127,12 +127,12 @@ var builtinRules = []rule{
 		maskedExcerpt: "[PRIVATE KEY]",
 	},
 	{
-		id: "secret.provider-token", version: 2, category: "credential",
+		id: "secret.provider-token", version: 3, category: "credential",
 		evidence: EvidenceDeterministic, severity: "high", confidence: "high",
 		owaspLLM: []string{"LLM02"}, owaspASI: []string{"ASI03"},
 		direction:     "",
 		kinds:         []UnitKind{UnitText, UnitReasoning, UnitToolArguments, UnitToolResult},
-		pattern:       regexp.MustCompile(`\b(?:sk-(?:proj-|live-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,})\b`),
+		pattern:       regexp.MustCompile(`\b(?:sk-(?:proj-|live-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|AIza[0-9A-Za-z_-]{30,})\b`),
 		maskedExcerpt: "[CREDENTIAL]",
 	},
 	{

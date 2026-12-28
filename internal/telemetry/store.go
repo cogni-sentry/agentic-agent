@@ -1102,6 +1102,16 @@ func (store *Store) RecordAssetSyncError(err error) {
 }
 
 func (store *Store) decorateAssetLocked(asset *AssetSummary) {
+	// IDE extensions are capabilities hosted by an editor, not independent
+	// network origins. They may inherit the host executable as discovery
+	// context, but must never acquire the host's policy or control switch.
+	if strings.EqualFold(strings.TrimSpace(asset.AssetType), "ide_extension") {
+		asset.ProxyManageable = false
+		asset.PolicyID = ""
+		asset.ProxyEnabled = false
+		asset.Status = "unavailable"
+		return
+	}
 	proxyPath := strings.TrimSpace(asset.Executable)
 	if proxyPath == "" {
 		proxyPath = strings.TrimSpace(asset.BinaryPath)

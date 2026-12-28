@@ -7,6 +7,7 @@ import type { AIContentPage, PageResult, Session, Snapshot } from "../types";
 import { AIContentView } from "../components/AIContentView";
 import { CoverageMeters, TrafficMixDonut, TrafficTrendChart, TrafficVolumeChart } from "../components/AnalyticsCharts";
 import { Badge, EmptyState, Pagination, Section, Segmented, SortableHeader, Spinner, Switch } from "../components/Primitives";
+import { useModalFocus } from "../components/useModalFocus";
 
 const BROWSER_APPLICATION_FAMILIES = [
   "com.google.chrome",
@@ -79,6 +80,7 @@ export function RuntimePage({
   const [refreshing, setRefreshing] = useState(false);
   const loadedSessions = useRef(false);
   const pendingHistories = useRef<Set<string>>(new Set());
+  const historyRequestVersions = useRef<Map<string, number>>(new Map());
   const [error, setError] = useState("");
   const sessionRequestVersion = useRef(0);
   const sessionQueryKey = JSON.stringify({
@@ -164,6 +166,8 @@ export function RuntimePage({
     const historyKey = `${group.key}:${contentEvidence}`;
     const requestKey = `${historyKey}:${nextPage}:${nextPageSize}:${preferResponse}`;
     if (pendingHistories.current.has(requestKey)) return;
+    const requestVersion = (historyRequestVersions.current.get(historyKey) || 0) + 1;
+    historyRequestVersions.current.set(historyKey, requestVersion);
     pendingHistories.current.add(requestKey);
     const params = new URLSearchParams({
       page: String(nextPage),
@@ -176,6 +180,11 @@ export function RuntimePage({
       `/api/sessions/${encodeURIComponent(group.primary.id)}/history?${params}`,
     )
       .then(result => {
+        // A completion refresh can race the history request opened while the
+        // connection was still active. Only the newest request may replace the
+        // displayed rows; otherwise an older response can put the dialog back
+        // into its stale in-progress state after the completed response appears.
+        if (historyRequestVersions.current.get(historyKey) !== requestVersion) return;
         const items = Array.isArray(result.items) ? [...result.items] : [];
         setSessionHistories(current => ({
           ...current,
@@ -187,14 +196,24 @@ export function RuntimePage({
           },
         }));
       })
-      .catch(cause => setError(guardErrorMessage(cause)))
+      .catch(cause => {
+        if (historyRequestVersions.current.get(historyKey) === requestVersion) {
+          setError(guardErrorMessage(cause));
+        }
+      })
       .finally(() => pendingHistories.current.delete(requestKey));
   };
 
   useEffect(() => {
     if (!selectedSession || selectedSession.state !== "closed") return;
     loadSessionHistory(selectedSession, 1, 100, true);
-  }, [selectedSession?.key, selectedSession?.state, selectedSession?.count, contentEvidence]);
+  }, [
+    selectedSession?.key,
+    selectedSession?.state,
+    selectedSession?.count,
+    selectedSession?.updatedAt,
+    contentEvidence,
+  ]);
 
   const activeSessionExpanded = selectedSession?.state === "active";
   useEffect(() => {
@@ -806,6 +825,7 @@ function SessionDetail({
   onHistoryPageChange: (page: number, pageSize: number) => void;
   onClose: () => void;
 }) {
+  const dialogRef = useModalFocus<HTMLElement>({ onEscape: onClose });
   const groupedConnections = group.sessions.length ? group.sessions : [group.primary];
   const connections = history && history.items.length >= groupedConnections.length
     ? history.items
@@ -848,7 +868,7 @@ function SessionDetail({
   const ended = session.ended_at ? formatTime(session.ended_at) : "尚未结束";
   return (
     <div className="dialog-backdrop" role="presentation" onMouseDown={event => event.target === event.currentTarget && onClose()}>
-      <section className="dialog session-detail-dialog" role="dialog" aria-modal="true" aria-labelledby="session-detail-title" data-testid="session-detail-dialog">
+      <section ref={dialogRef} tabIndex={-1} className="dialog session-detail-dialog" role="dialog" aria-modal="true" aria-labelledby="session-detail-title" data-testid="session-detail-dialog">
         <header className="dialog-head">
           <div>
             <span className="eyebrow">网络会话</span>

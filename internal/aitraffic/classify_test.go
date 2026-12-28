@@ -31,14 +31,65 @@ func TestClassifyMCP(t *testing.T) {
 	}
 }
 
-func TestClassifyMCPAtCustomPathUsesSessionSchema(t *testing.T) {
+func TestClassifyMCPControlMessageAtMCPEndpoint(t *testing.T) {
 	result := Classify(Request{
-		Method: "POST", Host: "tools.example", Path: "/rpc",
+		Method: "POST", Host: "tools.example", Path: "/mcp/rpc",
 		ContentType: "application/json",
 		Body:        []byte(`{"jsonrpc":"2.0","id":"1","method":"tools/list"}`),
 	})
 	if result.Class != ClassAI || result.Protocol != "mcp" {
 		t.Fatalf("classification = %#v", result)
+	}
+}
+
+func TestClassifyGenericJSONRPCControlIsNotAI(t *testing.T) {
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":"1","method":"ping"}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}`,
+		`{"jsonrpc":"2.0","id":"2","method":"tasks/list"}`,
+		`{"jsonrpc":"2.0","id":"3","method":"message/archive","params":{}}`,
+	} {
+		result := Classify(Request{
+			Method: "POST", Host: "jobs.example", Path: "/rpc",
+			ContentType: "application/json", Body: []byte(body),
+		})
+		if result.Class == ClassAI || result.Protocol != "" {
+			t.Fatalf("generic JSON-RPC control classified as AI: %#v", result)
+		}
+	}
+}
+
+func TestClassifyUnknownA2ANamespaceIsNotAIAtEndpoint(t *testing.T) {
+	result := Classify(Request{
+		Method: "POST", Host: "a2a.example", Path: "/a2a/rpc",
+		ContentType: "application/json",
+		Body:        []byte(`{"jsonrpc":"2.0","id":"1","method":"message/archive","params":{}}`),
+	})
+	if result.Class == ClassAI || result.Protocol != "" {
+		t.Fatalf("unknown method at an A2A endpoint was classified as AI: %#v", result)
+	}
+}
+
+func TestClassifyStrongMCPA2ACallsRemainAI(t *testing.T) {
+	for _, test := range []struct {
+		body, path, protocol string
+	}{
+		{
+			`{"jsonrpc":"2.0","id":"1","method":"tools/call","params":{"name":"search"}}`,
+			"/rpc", "mcp",
+		},
+		{
+			`{"jsonrpc":"2.0","id":"2","method":"message/send","params":{"message":{"parts":[]}}}`,
+			"/rpc", "a2a",
+		},
+	} {
+		result := Classify(Request{
+			Method: "POST", Host: "api.example", Path: test.path,
+			ContentType: "application/json", Body: []byte(test.body),
+		})
+		if result.Class != ClassAI || result.Protocol != test.protocol {
+			t.Fatalf("%s strong call classification = %#v", test.protocol, result)
+		}
 	}
 }
 

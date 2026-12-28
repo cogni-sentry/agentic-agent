@@ -14,6 +14,7 @@ import { formatTime, sessionRouteLabel, sessionStateLabel } from "../lib";
 import type { Asset, PageResult, Session, Snapshot } from "../types";
 import { AIContentView } from "../components/AIContentView";
 import { Pagination, Switch } from "../components/Primitives";
+import { handleTabKeyboard } from "../components/tabKeyboard";
 import { reviewSignalLabel } from "../securityOverview";
 
 function appIdentity(name: string): { label: string; tone: string } {
@@ -115,7 +116,7 @@ function AppProtectionMap({
       <div className="app-protection-route">
         <div className="app-route-node app-route-app">
           <AppAvatar name={app.name} />
-          <div><strong>{app.name}</strong><small>{app.running ? "正在使用" : "当前离线"}</small></div>
+          <div><strong data-i18n-skip>{app.name}</strong><small>{app.running ? "正在使用" : "当前离线"}</small></div>
         </div>
         <div className="app-route-link" aria-hidden="true"><i /><span>AI 连接</span></div>
         <div className="app-route-node app-route-guard">
@@ -415,7 +416,7 @@ export function AppsPage({
                 <div className="apps-review-list">
                   {(snapshot.asset_scan.review_queue || []).map(item => (
                     <div key={`${item.name}-${item.path || ""}`}>
-                      <strong>{item.name}</strong>
+                      <strong data-i18n-skip>{item.name}</strong>
                       <span>{(item.signals || []).map(reviewSignalLabel).join("；") || "扫描发现了需要人工确认的内容"}。这不等于已经确认存在风险。</span>
                       {item.path ? <code>{item.path}</code> : null}
                       <small>扫描评分 {item.score} 只用于排列复核顺序，不是危险概率。</small>
@@ -471,7 +472,7 @@ export function AppsPage({
                 >
                   <AppAvatar name={app.name} />
                   <span>
-                    <strong>{app.name}</strong>
+                    <strong data-i18n-skip>{app.name}</strong>
                     <small>{app.isBrowser
                       ? `确认使用 ${app.services.join("、") || "AI 服务"}`
                       : `${app.running ? "正在使用" : "当前未运行"} · ${app.domains.length
@@ -494,8 +495,12 @@ export function AppsPage({
                   id="app-detail-tab-overview"
                   aria-selected={detailTab === "overview"}
                   aria-controls="app-detail-panel-overview"
+                  tabIndex={detailTab === "overview" ? 0 : -1}
                   className={detailTab === "overview" ? "active" : ""}
                   onClick={() => setDetailTab("overview")}
+                  onKeyDown={event => handleTabKeyboard(
+                    event, ["overview", "history"] as const, detailTab, setDetailTab,
+                  )}
                   data-testid="app-detail-tab-overview"
                 >
                   <span>应用概览</span>
@@ -507,8 +512,12 @@ export function AppsPage({
                   id="app-detail-tab-history"
                   aria-selected={detailTab === "history"}
                   aria-controls="app-detail-panel-history"
+                  tabIndex={detailTab === "history" ? 0 : -1}
                   className={detailTab === "history" ? "active" : ""}
                   onClick={() => setDetailTab("history")}
+                  onKeyDown={event => handleTabKeyboard(
+                    event, ["overview", "history"] as const, detailTab, setDetailTab,
+                  )}
                   data-testid="app-detail-tab-history"
                 >
                   <span>会话历史</span>
@@ -520,7 +529,7 @@ export function AppsPage({
               <header className="app-detail-head">
                 <AppAvatar name={selected.name} />
                 <div>
-                  <h2 id="selected-app-title">{selected.name}</h2>
+                  <h2 id="selected-app-title" data-i18n-skip>{selected.name}</h2>
                   <p>{selected.description}</p>
                 </div>
                 <span className={`app-status-badge ${selected.manageable ? (selected.protected ? "good" : "warn") : "neutral"}`}>
@@ -579,7 +588,7 @@ export function AppsPage({
                       <div key={`storage-${item.assetType}-${item.category}-${item.path}`}>
                         <span className="skill-symbol" aria-hidden="true">{item.assetType === "config" ? "CFG" : "DB"}</span>
                         <div>
-                          <strong>{item.name}</strong>
+                          <strong data-i18n-skip>{item.name}</strong>
                           <small>
                             {localStorageKindLabel(item)}
                             {item.client ? ` · 属于 ${item.client}` : ""}
@@ -646,7 +655,7 @@ export function AppsPage({
                       <div key={`plugin-${plugin.path}-${plugin.name}`}>
                         <span className="skill-symbol" aria-hidden="true">PLG</span>
                         <div>
-                          <strong>{plugin.name}</strong>
+                          <strong data-i18n-skip>{plugin.name}</strong>
                           <small>
                             插件{plugin.client ? ` · 来自 ${plugin.client}` : ""}
                             {plugin.skillCount ? ` · ${plugin.skillCount} 个技能` : ""}
@@ -668,7 +677,7 @@ export function AppsPage({
                       <div key={`${skill.path}-${skill.name}`}>
                         <span className="skill-symbol" aria-hidden="true">{"{ }"}</span>
                         <div>
-                          <strong>{skill.name}<SkillStatusBadge scanStatus={skill.scanStatus} riskLevel={skill.riskLevel} /></strong>
+                          <strong><span data-i18n-skip>{skill.name}</span><SkillStatusBadge scanStatus={skill.scanStatus} riskLevel={skill.riskLevel} /></strong>
                           <small>
                             {skill.scanSummary
                               ? skill.scanSummary

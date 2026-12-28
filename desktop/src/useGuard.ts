@@ -17,10 +17,15 @@ export function useGuard(): GuardState {
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const mounted = useRef(true);
   const inFlight = useRef(false);
+  const refreshQueued = useRef(false);
 
   const refresh = useCallback(async () => {
-    if (inFlight.current) return;
+    if (inFlight.current) {
+      refreshQueued.current = true;
+      return;
+    }
     inFlight.current = true;
+    refreshQueued.current = false;
     try {
       const next = await guardRequest<Snapshot>("/api/snapshot");
       if (!mounted.current) return;
@@ -33,6 +38,10 @@ export function useGuard(): GuardState {
     } finally {
       inFlight.current = false;
       if (mounted.current) setLoading(false);
+      if (mounted.current && refreshQueued.current) {
+        refreshQueued.current = false;
+        void refresh();
+      }
     }
   }, []);
 
@@ -46,11 +55,14 @@ export function useGuard(): GuardState {
       if (document.visibilityState === "visible") void refresh();
       timer = window.setInterval(() => void refresh(), delay);
     };
+    const handleRefreshRequest = () => void refresh();
     document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("agenticguard:refresh", handleRefreshRequest);
     return () => {
       mounted.current = false;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("agenticguard:refresh", handleRefreshRequest);
     };
   }, [refresh]);
 

@@ -79,11 +79,21 @@ func Analyze(
 			conversationFromJSON(requestBody, "request", "http"),
 			conversationFromJSON(responseBody, "response", "http")...,
 		)
+		result.Messages = append(
+			result.Messages,
+			jsonRPCConversation(requestBody, responseBody)...,
+		)
 		result.Prompt = firstRoleText(result.Messages, "user")
 		if result.Prompt == "" {
 			result.Prompt = ExtractRequestPrompt(requestBody)
 		}
 		result.Response = joinRoleText(result.Messages, "assistant")
+	}
+	if strings.Contains(contentType, "text/event-stream") {
+		result.Messages = append(
+			result.Messages,
+			jsonRPCSSEConversation(requestBody, responseBody)...,
+		)
 	}
 	result.Usage = usageFromPayloads(requestBody, responseBody, result.Messages)
 	protocolRequest, protocolResponse := requestBody, responseBody
@@ -529,6 +539,14 @@ func sseCompletionEvent(eventName, data string) string {
 	}
 	var event map[string]any
 	if json.Unmarshal([]byte(data), &event) == nil {
+		if result, ok := event["result"].(map[string]any); ok {
+			final, _ := result["final"].(bool)
+			status, _ := result["status"].(map[string]any)
+			state := strings.ToLower(strings.TrimSpace(stringValue(status["state"])))
+			if final || state == "completed" || state == "failed" || state == "canceled" {
+				return "jsonrpc_final"
+			}
+		}
 		eventType := strings.ToLower(strings.TrimSpace(stringValue(event["type"])))
 		switch eventType {
 		case "response.completed", "response.done", "response.failed",
@@ -1131,6 +1149,197 @@ func webSocketJSONPayloads(body []byte) []byte {
 		}
 	}
 	return payloads.Bytes()
+}
+
+// jsonRPCConversation turns strong MCP/A2A calls into content-bearing audit
+// units. Generic JSON-RPC control messages remain excluded; they are not AI
+// content merely because they use the same envelope.
+func jsonRPCConversation(requestBody, responseBody []byte) []Message {
+	var request map[string]any
+	if json.Unmarshal(bytes.TrimSpace(requestBody), &request) != nil {
+		return jsonRPCResponseOnlyConversation(responseBody)
+	}
+	method := strings.ToLower(strings.TrimSpace(stringValue(request["method"])))
+	params, _ := request["params"].(map[string]any)
+	var messages []Message
+	switch {
+	case method == "tools/call" || method == "sampling/createmessage":
+		if arguments, ok := params["arguments"]; ok {
+			if encoded, err := json.Marshal(arguments); err == nil {
+				messages = append(messages, Message{
+					Direction: "request", Role: "tool", Kind: "tool_call",
+					Event: "tool_call", Text: string(encoded), Bytes: len(encoded),
+					ToolName: stringValue(params["name"]),
+				})
+			}
+		}
+		var response map[string]any
+		if json.Unmarshal(bytes.TrimSpace(responseBody), &response) == nil {
+			if result, ok := response["result"].(map[string]any); ok {
+				if content, ok := result["content"].([]any); ok {
+					for _, item := range content {
+						entry, _ := item.(map[string]any)
+						if strings.EqualFold(strings.TrimSpace(stringValue(entry["type"])), "text") {
+							if text := stringValue(entry["text"]); text != "" {
+								messages = append(messages, Message{
+									Direction: "response", Role: "tool", Kind: "tool_result",
+									Event: "tool_result", Text: text, Bytes: len(text),
+									ToolName: stringValue(params["name"]),
+								})
+							}
+						}
+					}
+				}
+			}
+		}
+	case isA2ACallMethod(method):
+		if message, ok := params["message"].(map[string]any); ok {
+			for _, text := range a2aPartTexts(message["parts"]) {
+				messages = append(messages, Message{
+					Direction: "request", Role: "user", Kind: "http",
+					Text: text, Bytes: len(text),
+				})
+			}
+		}
+		var response map[string]any
+		if json.Unmarshal(bytes.TrimSpace(responseBody), &response) == nil {
+			if result, ok := response["result"].(map[string]any); ok {
+				messages = appendA2AResponseMessages(messages, result)
+			}
+		}
+	}
+	return messages
+}
+
+func jsonRPCResponseOnlyConversation(responseBody []byte) []Message {
+	var response map[string]any
+	if json.Unmarshal(bytes.TrimSpace(responseBody), &response) != nil {
+		return nil
+	}
+	result, _ := response["result"].(map[string]any)
+	if result == nil {
+		return nil
+	}
+	var messages []Message
+	if content, ok := result["content"].([]any); ok {
+		for _, item := range content {
+			entry, _ := item.(map[string]any)
+			if !strings.EqualFold(strings.TrimSpace(stringValue(entry["type"])), "text") {
+				continue
+			}
+			if text := stringValue(entry["text"]); text != "" {
+				messages = append(messages, Message{
+					Direction: "response", Role: "tool", Kind: "tool_result",
+					Event: "tool_result", Text: text, Bytes: len(text),
+				})
+			}
+		}
+	}
+	return appendA2AResponseMessages(messages, result)
+}
+
+func jsonRPCSSEConversation(requestBody, responseBody []byte) []Message {
+	var request map[string]any
+	requestAvailable := json.Unmarshal(bytes.TrimSpace(requestBody), &request) == nil
+	method := strings.ToLower(strings.TrimSpace(stringValue(request["method"])))
+	recognized := isA2ACallMethod(method) || method == "tools/call" ||
+		method == "sampling/createmessage"
+	if requestAvailable && !recognized {
+		return nil
+	}
+	var messages []Message
+	params, _ := request["params"].(map[string]any)
+	if recognized && isA2ACallMethod(method) {
+		if message, ok := params["message"].(map[string]any); ok {
+			for _, text := range a2aPartTexts(message["parts"]) {
+				messages = append(messages, Message{
+					Direction: "request", Role: "user", Kind: "http",
+					Text: text, Bytes: len(text),
+				})
+			}
+		}
+	} else if recognized {
+		if arguments, ok := params["arguments"]; ok {
+			if encoded, err := json.Marshal(arguments); err == nil {
+				messages = append(messages, Message{
+					Direction: "request", Role: "tool", Kind: "tool_call",
+					Event: "tool_call", Text: string(encoded), Bytes: len(encoded),
+					ToolName: stringValue(params["name"]),
+				})
+			}
+		}
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(responseBody))
+	scanner.Buffer(make([]byte, 64*1024), maxDecodedFrameBytes)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := []byte(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		messages = append(messages, jsonRPCResponseOnlyConversation(payload)...)
+	}
+	return messages
+}
+
+func appendA2AResponseMessages(messages []Message, result map[string]any) []Message {
+	texts := a2aPartTexts(result["parts"])
+	if artifacts, ok := result["artifacts"].([]any); ok {
+		for _, item := range artifacts {
+			artifact, _ := item.(map[string]any)
+			texts = append(texts, a2aPartTexts(artifact["parts"])...)
+		}
+	}
+	if artifact, ok := result["artifact"].(map[string]any); ok {
+		texts = append(texts, a2aPartTexts(artifact["parts"])...)
+	}
+	for _, text := range texts {
+		messages = append(messages, Message{
+			Direction: "response", Role: "assistant", Kind: "http",
+			Text: text, Bytes: len(text),
+		})
+	}
+	return messages
+}
+
+func a2aPartTexts(value any) []string {
+	parts, _ := value.([]any)
+	texts := make([]string, 0, len(parts))
+	for _, value := range parts {
+		part, _ := value.(map[string]any)
+		kind := a2aPartKind(part)
+		if kind != "" && kind != "text" {
+			continue
+		}
+		if text := stringValue(part["text"]); strings.TrimSpace(text) != "" {
+			texts = append(texts, text)
+		}
+	}
+	return texts
+}
+
+func a2aPartKind(part map[string]any) string {
+	kind := strings.ToLower(strings.TrimSpace(stringValue(part["kind"])))
+	if kind == "" {
+		kind = strings.ToLower(strings.TrimSpace(stringValue(part["type"])))
+	}
+	if kind != "" {
+		return kind
+	}
+	switch {
+	case part["file"] != nil:
+		return "file"
+	case part["data"] != nil:
+		return "data"
+	case part["text"] != nil:
+		return "text"
+	default:
+		return ""
+	}
+}
+
+func isA2ACallMethod(method string) bool {
+	return method == "message/send" || method == "message/stream"
 }
 
 func conversationFromJSON(body []byte, direction, kind string) []Message {

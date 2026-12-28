@@ -16,6 +16,19 @@ import type { Snapshot } from "../types";
 
 type ActivityFilter = "all" | "reviewed" | "attention";
 
+function translateWithProtectedValues(value: string, values: string[], locale: ReturnType<typeof currentLocale>): string {
+  const protectedValues = Array.from(new Set(values.filter(Boolean))).sort((left, right) => right.length - left.length);
+  const replacements = protectedValues.map((entity, index) => ({
+    entity,
+    marker: `\uE000${String.fromCharCode(0xE100 + index)}\uE001`,
+  }));
+  let source = value;
+  for (const replacement of replacements) source = source.replaceAll(replacement.entity, replacement.marker);
+  let translated = translateText(source, locale);
+  for (const replacement of replacements) translated = translated.replaceAll(replacement.marker, replacement.entity);
+  return translated;
+}
+
 function dayLabel(timestamp: string): string {
   const labeled = formatTime(timestamp);
   return labeled === "—" ? "时间未知" : labeled.slice(0, 10);
@@ -58,6 +71,7 @@ export function ActivityPage({
   }, new Map<string, AIActivityGroup[]>()).entries());
   const reviewed = groupedEvents.filter(event => matchesFilter(event, "reviewed")).length;
   const attention = groupedEvents.filter(event => matchesFilter(event, "attention")).length;
+  const missingFromSnapshot = Math.max(0, traffic.sessions - events.length);
   const locale = currentLocale();
 
   return (
@@ -71,9 +85,24 @@ export function ActivityPage({
       </header>
 
       <section className="activity-overview" aria-label="近期 AI 使用概览" data-testid="activity-overview">
-        <div><span data-i18n-skip>{translateText(`近 ${traffic.windowHours} 小时 AI 连接`, locale)}</span><strong>{traffic.sessions}</strong><small>同一对话可能连接多次</small></div>
+        <div>
+          <span data-i18n-skip>{translateText(`近 ${traffic.windowHours} 小时 AI 连接`, locale)}</span>
+          <strong>{traffic.sessions}</strong>
+          <small>
+            {missingFromSnapshot
+              ? `本页可浏览 ${events.length} 条，其余请查看高级控制台`
+              : "同一对话可能连接多次"}
+          </small>
+        </div>
         <div><span>正在使用</span><strong>{traffic.activeSessions}</strong><small>当前仍活动的 AI 连接</small></div>
-        <div><span>使用的 AI 应用</span><strong>{usedApps.length}</strong><small>{usedApps.slice(0, 4).map(app => app.name).join("、") || "等待新的 AI 使用"}</small></div>
+        <div>
+          <span>使用的 AI 应用</span><strong>{usedApps.length}</strong>
+          <small>
+            {usedApps.length
+              ? <span data-i18n-skip>{usedApps.slice(0, 4).map(app => app.name).join("、")}</span>
+              : "等待新的 AI 使用"}
+          </small>
+        </div>
         <div className={center.stats.attention ? "warn activity-overview-risk" : "good activity-overview-risk"}>
           <span>需要确认的安全线索</span>
           <strong>{center.stats.attention}</strong>
@@ -85,9 +114,17 @@ export function ActivityPage({
       </section>
       <p className="activity-scope-note" data-testid="activity-scope-note" data-i18n-skip>
         {translateText(
-          `上方统计的是最近 ${traffic.windowHours} 小时的 AI 连接；下方会把相同应用、网站和结果合并显示，所以数量可能不同。`,
+          missingFromSnapshot
+            ? `上方统计最近 ${traffic.windowHours} 小时共 ${traffic.sessions} 条 AI 连接；本页快照仅可浏览 ${events.length} 条，另有 ${missingFromSnapshot} 条未载入下方列表。可前往高级控制台查看完整记录。`
+            : `上方统计的是最近 ${traffic.windowHours} 小时的 AI 连接；下方会把相同应用、网站和结果合并显示，所以数量可能不同。`,
           locale,
         )}
+        {missingFromSnapshot ? (
+          <>
+            {" "}
+            <button type="button" className="text-action" onClick={onOpenAdvanced}>查看高级控制台</button>
+          </>
+        ) : null}
       </p>
 
       {featuredTrail ? (
@@ -96,9 +133,9 @@ export function ActivityPage({
             <div>
               <span className="consumer-kicker">最近一次操作</span>
               <h2 id="featured-trail-title" data-i18n-skip>
-                {translateText(`${featuredTrail.app} 最近做了什么`, locale)}
+                {translateWithProtectedValues(`${featuredTrail.app} 最近做了什么`, [featuredTrail.app], locale)}
               </h2>
-              <p>{featuredTrail.stageDetail}</p>
+              <p data-i18n-skip>{featuredTrail.stageDetail}</p>
             </div>
             <div className="agent-trail-stage">
               <span>{featuredTrail.toolStepCount ? `${featuredTrail.toolStepCount} 个工具步骤` : "无工具步骤"}</span>
@@ -143,7 +180,7 @@ export function ActivityPage({
           <span>应用</span>
           <select value={appFilter} onChange={event => setAppFilter(event.target.value)} aria-label="按 AI 应用筛选">
             <option value="all">全部应用</option>
-            {appNames.map(name => <option value={name} key={name}>{name}</option>)}
+            {appNames.map(name => <option value={name} key={name} data-i18n-skip>{name}</option>)}
           </select>
         </label>
       </div>
@@ -166,9 +203,9 @@ export function ActivityPage({
                       <div className="activity-entry-main">
                         <div className="activity-entry-head">
                           <div>
-                            <h3>{event.headline}</h3>
+                            <h3 data-i18n-skip>{translateWithProtectedValues(event.headline, [event.app, event.target], locale)}</h3>
                             <p>
-                              {event.target}
+                              <span data-i18n-skip>{event.target}</span>
                               {ranged ? <span className="activity-count-badge">{event.count} 次连接</span> : null}
                               {trail ? <span className="activity-trail-hint">{trail.toolStepCount ? `${trail.toolStepCount} 步工具轨迹` : "包含行动结构"}</span> : null}
                             </p>
@@ -192,8 +229,8 @@ export function ActivityPage({
                               </div>
                             ) : null}
                             <dl className="activity-evidence">
-                              <div><dt>应用</dt><dd>{event.app}</dd></div>
-                              <div><dt>网站</dt><dd>{event.target}</dd></div>
+                              <div><dt>应用</dt><dd data-i18n-skip>{event.app}</dd></div>
+                              <div><dt>网站</dt><dd data-i18n-skip>{event.target}</dd></div>
                               <div><dt>发生时间</dt><dd>{formatTime(event.timestamp)}</dd></div>
                               <div><dt>连接状态</dt><dd>{sessionStateLabel(event.state)}</dd></div>
                               <div><dt>处理方式</dt><dd>{sessionRouteLabel(event.route)}</dd></div>

@@ -364,7 +364,14 @@ export function HomePage({
         </header>
         <div className="home-usage-metrics">
           <div><span>AI 连接</span><strong>{traffic.sessions}</strong><small>完整分析汇总 · 最近 {traffic.windowHours} 小时（同一对话可有多次连接）</small></div>
-          <div><span>用过的 AI 应用</span><strong>{usedApps.length}</strong><small>{usedApps.slice(0, 3).map(app => app.name).join("、") || "等待首次使用"}</small></div>
+          <div>
+            <span>用过的 AI 应用</span><strong>{usedApps.length}</strong>
+            <small>
+              {usedApps.length
+                ? <span data-i18n-skip>{usedApps.slice(0, 3).map(app => app.name).join("、")}</span>
+                : "等待首次使用"}
+            </small>
+          </div>
           <div className={value.uncheckedConnections ? "warn" : "good"}>
             <span>安全检查结果</span>
             <strong>{checkedConnections} 次已检查</strong>

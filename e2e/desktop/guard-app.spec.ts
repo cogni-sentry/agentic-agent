@@ -273,6 +273,26 @@ test("consumer home, apps, activity, and plain-language controls work together",
   await expect(page.getByRole("heading", { name: "本机 AI 安全状态" })).toBeVisible();
 });
 
+test("recent activity discloses a truncated session snapshot", async ({ page }) => {
+  await page.route("**/api/snapshot", async route => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    const visible = snapshot.sessions.filter((session: { traffic_class?: string }) => (
+      session.traffic_class === "ai"
+    )).length;
+    snapshot.analytics.traffic.ai_sessions = visible + 126;
+    await route.fulfill({ response, json: snapshot });
+  });
+
+  await page.goto("/activity");
+  const overview = page.getByTestId("activity-overview");
+  const scope = page.getByTestId("activity-scope-note");
+  await expect(overview).toContainText("本页可浏览");
+  await expect(overview).toContainText("其余请查看高级控制台");
+  await expect(scope).toContainText("另有 126 条未载入下方列表");
+  await expect(scope.getByRole("button", { name: "查看高级控制台" })).toBeVisible();
+});
+
 test("other agent applications keep independent identity, sites, and protection controls", async ({ page, request }) => {
   const response = await request.get("http://127.0.0.1:18091/api/snapshot");
   const snapshot = await response.json();
@@ -603,6 +623,11 @@ test("security center explains regex, skill, and management platform results tog
   await expect(page.getByTestId("security-finding-platform")).not.toContainText("等 9 类线索");
   await expect(page.getByTestId("security-finding-platform")).not.toContainText("管理平台结合上下文认为，这段代码审查请求提到了内部路径");
   await expect(page.getByTestId("security-finding-platform")).not.toContainText("页面不显示请求原话");
+  await page.getByTestId("security-finding-regex").getByTestId("security-finding-open").click();
+  const findingDetail = page.getByTestId("page-security-alert-detail");
+  await expect(findingDetail).toContainText("本机保存的原始内容（未脱敏）");
+  await expect(findingDetail).toContainText("sk-fixture-raw-7F2A");
+  await findingDetail.getByRole("button", { name: "返回安全检查" }).first().click();
   await page.getByRole("tab", { name: /综合分析/ }).click();
   await expect(page.getByTestId("security-finding-platform")).toHaveCount(1);
   await expect(page.getByTestId("security-finding-regex")).toHaveCount(0);
@@ -1184,6 +1209,53 @@ test("AI assets, MCP detail, Skill preview, and proxy action", async ({ page }) 
   await page.getByRole("button", { name: "关闭 Skill 预览" }).click();
 });
 
+test("discovered entity names that match UI words stay literal in English views", async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("agenticguard-locale", "en-US");
+  });
+  await page.route("**/api/snapshot", async route => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    snapshot.assets = snapshot.assets.map((asset: Record<string, unknown>) => (
+      asset.id === "asset-codex"
+        ? { ...asset, name: "安全检查", display_name: "安全检查" }
+        : asset
+    ));
+    await route.fulfill({ response, json: snapshot });
+  });
+  await page.route("**/api/skills/**", async route => {
+    const response = await route.fetch();
+    const preview = await response.json();
+    preview.skill = { ...preview.skill, name: "安全检查" };
+    preview.html = "<p>安全检查</p>";
+    await route.fulfill({ response, json: preview });
+  });
+
+  await page.goto("/advanced/assets");
+  const assetRow = page.locator(".asset-table tbody tr").filter({ hasText: "安全检查" }).first();
+  await expect(assetRow).toContainText("安全检查");
+  await expect(assetRow.getByText("Security", { exact: true })).toHaveCount(0);
+  await assetRow.click();
+  await expect(page.getByTestId("asset-inspector").locator("h2")).toHaveText("安全检查");
+
+  await page.goto("/advanced/overview");
+  const focus = page.getByTestId("overview-focus-assets");
+  await expect(focus.getByText("安全检查", { exact: true })).toBeVisible();
+  await expect(focus.getByText("Security", { exact: true })).toHaveCount(0);
+
+  await page.goto("/apps");
+  const appList = page.getByTestId("page-apps").locator(".app-list-item");
+  await expect(appList.getByText("安全检查", { exact: true })).toBeVisible();
+  await expect(appList.getByText("Security", { exact: true })).toHaveCount(0);
+
+  await page.goto("/advanced/assets");
+  await page.getByTestId("asset-skill-tab").click();
+  await page.getByRole("button", { name: /预览|Preview/ }).first().click();
+  const preview = page.getByTestId("skill-preview-dialog");
+  await expect(preview.locator("h2")).toHaveText("安全检查");
+  await expect(preview.getByTestId("skill-markdown")).toContainText("安全检查");
+});
+
 test("protocol-only MCP calls stay visible across translated protocol details and compact layouts", async ({ page, request }) => {
   await request.post("http://127.0.0.1:18091/__test/reset");
   await page.addInitScript(() => {
@@ -1591,6 +1663,41 @@ test("an AI host shows its installed plugins and skills with separate counts", a
   await expect(page.getByTestId("app-detail")).toContainText("skill-18");
 });
 
+test("dialogs trap focus and ARIA tabs support arrow, Home, and End keys", async ({ page }) => {
+  await page.goto("/advanced/network");
+  await page.getByTestId("segment-sessions").click();
+  const trigger = page.getByTestId("session-row").first().getByRole("button", { name: "查看详情" });
+  await trigger.click();
+  const dialog = page.getByTestId("session-detail-dialog");
+  await expect(dialog).toBeVisible();
+  await expect.poll(() => dialog.evaluate(element => element.contains(document.activeElement))).toBe(true);
+  for (let index = 0; index < 8; index += 1) {
+    await page.keyboard.press("Tab");
+    expect(await dialog.evaluate(element => element.contains(document.activeElement))).toBe(true);
+  }
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+
+  await page.goto("/apps");
+  const overview = page.getByTestId("app-detail-tab-overview");
+  const history = page.getByTestId("app-detail-tab-history");
+  await overview.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(history).toHaveAttribute("aria-selected", "true");
+  await expect(history).toBeFocused();
+  await expect(history).toHaveAttribute("tabindex", "0");
+  await expect(overview).toHaveAttribute("tabindex", "-1");
+  await page.keyboard.press("Home");
+  await expect(overview).toHaveAttribute("aria-selected", "true");
+
+  await page.goto("/security");
+  const all = page.getByRole("tab", { name: /全部结果/ });
+  await all.focus();
+  await page.keyboard.press("End");
+  await expect(page.getByRole("tab", { name: /综合分析/ })).toHaveAttribute("aria-selected", "true");
+});
+
 test("compact window keeps primary navigation and actions usable", async ({ page }) => {
   await page.setViewportSize({ width: 1000, height: 720 });
   await page.goto("/");
@@ -1604,6 +1711,7 @@ test("compact window keeps primary navigation and actions usable", async ({ page
 });
 
 test("normalized asset state keeps overview, policy, and diagnostics consistent", async ({ page }) => {
+  let globallyPaused = false;
   await page.route("**/api/snapshot", async route => {
     const response = await route.fetch();
     const snapshot = await response.json();
@@ -1616,9 +1724,15 @@ test("normalized asset state keeps overview, policy, and diagnostics consistent"
     });
     snapshot.assets = snapshot.assets.map((asset: Record<string, unknown>) => (
       asset.policy_id === "app-codex" || asset.policy_id === "app-cursor"
-        ? { ...asset, running: true, proxy_enabled: true, proxy_manageable: true }
+        ? {
+            ...asset,
+            running: true,
+            proxy_enabled: true,
+            proxy_manageable: true,
+          }
         : asset
     ));
+    if (globallyPaused) snapshot.guard.proxy_enabled = false;
     snapshot.asset_scan.last_mode = "process-user";
     snapshot.asset_scan.next_delay_ms = 0;
     await route.fulfill({ response, json: snapshot });
@@ -1631,6 +1745,14 @@ test("normalized asset state keeps overview, policy, and diagnostics consistent"
   await page.getByTestId("nav-policy").click();
   await expect(page.getByTestId("quick-protect")).toContainText("1 个应用正在受保护");
   await expect(page.getByTestId("quick-protect")).toContainText("1 个应用暂停了检查");
+
+  globallyPaused = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("agenticguard:refresh")));
+  await expect(page.getByTestId("quick-protect")).toHaveAttribute("data-state", "paused");
+  await expect(page.getByTestId("quick-protect")).toContainText("保护已暂停");
+  await expect(page.getByTestId("quick-protect")).not.toContainText("正在使用的 AI 已全部保护");
+  await expect(page.getByTestId("quick-protect")).not.toContainText("保护已就绪");
+  globallyPaused = false;
 
   await page.getByTestId("nav-diagnostics").click();
   await expect(page.getByTestId("page-diagnostics")).toContainText("未配置");
@@ -1708,6 +1830,21 @@ test("active AI details refresh to completion and paginate large message sets", 
     data: { id: "session-active-1", complete: false },
   });
   let responseComplete = false;
+  let delayedHistoryReleased = false;
+  await page.route("**/api/sessions/session-active-1/history?*", async route => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get("preferred") === "response") {
+      await route.continue();
+      return;
+    }
+    // Capture the in-progress response before completion, but deliver it
+    // after the dialog has switched to its completed snapshot. An older
+    // request finishing late must not overwrite newer completed history.
+    const response = await route.fetch();
+    await new Promise(resolve => setTimeout(resolve, 4000));
+    delayedHistoryReleased = true;
+    await route.fulfill({ response });
+  });
   await page.route(url => (
     url.pathname === "/api/sessions/session-active-1/ai-content" &&
     url.searchParams.get("direction") === "timeline"
@@ -1759,7 +1896,10 @@ test("active AI details refresh to completion and paginate large message sets", 
   await request.post("http://127.0.0.1:18091/__test/session-response", {
     data: { id: "session-active-1", complete: true },
   });
-  await expect(dialog).toContainText("1 条模型响应", { timeout: 7000 });
+  await expect(dialog).toContainText("1 条模型响应", { timeout: 12000 });
+  await expect.poll(() => delayedHistoryReleased, { timeout: 8000 }).toBe(true);
+  await page.waitForTimeout(500);
+  await expect(dialog).toContainText("1 条模型响应");
   await dialog.getByTestId("detail-ai-timeline-pagination").getByRole("button", { name: "末页" }).click();
   await expect(dialog.getByTestId("detail-ai-timeline")).toContainText("合并后的模型响应");
 });

@@ -570,6 +570,155 @@ func ResponseStructure(body []byte, preview string) *AIContentStructure {
 	}, body)
 }
 
+// ResponseStructureWithProtocol retains the paired request dialect. JSON-RPC
+// responses deliberately omit the method, so response-only detection cannot
+// tell MCP and A2A apart and may also mistake an envelope number for content.
+func ResponseStructureWithProtocol(
+	body []byte,
+	preview string,
+	requestAPI sessionproto.API,
+) *AIContentStructure {
+	structure := ResponseStructure(body, preview)
+	if requestAPI == sessionproto.APIUnknown {
+		return structure
+	}
+	contentType := "application/json"
+	if bytes.Contains(body, []byte("data:")) {
+		contentType = "text/event-stream"
+	}
+	analysis := sessionproto.AnalyzeResponseWithHint(body, contentType, 0, requestAPI)
+	if analysis.API != sessionproto.APIUnknown {
+		if structure == nil {
+			structure = &AIContentStructure{
+				Format: responseWireFormatName(body), Stream: responseWireFormatStream(body),
+			}
+		}
+		structure.Protocol = &analysis
+	}
+	if requestAPI != sessionproto.APIMCP && requestAPI != sessionproto.APIA2A {
+		return structure
+	}
+	if structure == nil {
+		structure = &AIContentStructure{
+			Format: responseWireFormatName(body), Stream: responseWireFormatStream(body),
+		}
+	}
+	// A JSON-RPC envelope has no generic chat "message". Replacing the
+	// generic decoder's guesses with protocol-derived content prevents values
+	// such as the JSON-RPC version from being presented as model output.
+	structure.Messages = boundedMessages(jsonRPCResponseMessages(body, requestAPI))
+	return structure
+}
+
+func responseWireFormatName(body []byte) string {
+	format, _ := responseWireFormat(body)
+	return format
+}
+
+func responseWireFormatStream(body []byte) bool {
+	_, stream := responseWireFormat(body)
+	return stream
+}
+
+func jsonRPCResponseMessages(body []byte, api sessionproto.API) []AIMessagePreview {
+	var envelope map[string]any
+	if json.Unmarshal(bytes.TrimSpace(body), &envelope) != nil {
+		var messages []AIMessagePreview
+		for _, line := range strings.Split(string(body), "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			messages = append(messages, jsonRPCResponseMessages(
+				[]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), api,
+			)...)
+		}
+		return messages
+	}
+	result, _ := envelope["result"].(map[string]any)
+	if result == nil {
+		return nil
+	}
+	var messages []AIMessagePreview
+	switch api {
+	case sessionproto.APIMCP:
+		content, _ := result["content"].([]any)
+		for _, item := range content {
+			entry, _ := item.(map[string]any)
+			if !strings.EqualFold(strings.TrimSpace(jsonRPCStringValue(entry["type"])), "text") {
+				continue
+			}
+			if text := strings.TrimSpace(jsonRPCStringValue(entry["text"])); text != "" {
+				messages = append(messages, AIMessagePreview{Role: "tool", Content: text})
+			}
+		}
+	case sessionproto.APIA2A:
+		messages = append(messages, a2aResponseMessagePreviews(result)...)
+	}
+	return messages
+}
+
+func a2aResponseMessagePreviews(result map[string]any) []AIMessagePreview {
+	parts := a2aResponseParts(result["parts"])
+	if artifacts, ok := result["artifacts"].([]any); ok {
+		for _, artifactValue := range artifacts {
+			artifact, _ := artifactValue.(map[string]any)
+			parts = append(parts, a2aResponseParts(artifact["parts"])...)
+		}
+	}
+	if artifact, ok := result["artifact"].(map[string]any); ok {
+		parts = append(parts, a2aResponseParts(artifact["parts"])...)
+	}
+	messages := make([]AIMessagePreview, 0, len(parts))
+	for _, text := range parts {
+		messages = append(messages, AIMessagePreview{
+			Role: "assistant", Content: text,
+		})
+	}
+	return messages
+}
+
+func a2aResponseParts(value any) []string {
+	parts, _ := value.([]any)
+	texts := make([]string, 0, len(parts))
+	for _, partValue := range parts {
+		part, _ := partValue.(map[string]any)
+		kind := a2aPartKind(part)
+		if kind != "" && kind != "text" {
+			continue
+		}
+		if text := strings.TrimSpace(jsonRPCStringValue(part["text"])); text != "" {
+			texts = append(texts, text)
+		}
+	}
+	return texts
+}
+
+func a2aPartKind(part map[string]any) string {
+	kind := strings.ToLower(strings.TrimSpace(jsonRPCStringValue(part["kind"])))
+	if kind == "" {
+		kind = strings.ToLower(strings.TrimSpace(jsonRPCStringValue(part["type"])))
+	}
+	if kind != "" {
+		return kind
+	}
+	switch {
+	case part["file"] != nil:
+		return "file"
+	case part["data"] != nil:
+		return "data"
+	case part["text"] != nil:
+		return "text"
+	default:
+		return ""
+	}
+}
+
+func jsonRPCStringValue(value any) string {
+	text, _ := value.(string)
+	return text
+}
+
 func attachRequestProtocol(structure *AIContentStructure, decoded map[string]any) {
 	if structure == nil || len(decoded) == 0 {
 		return

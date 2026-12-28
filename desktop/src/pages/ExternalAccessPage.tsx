@@ -340,8 +340,8 @@ export function ExternalAccessPage({
                 >
                   <AppAvatar name={group.profile.name} />
                   <span>
-                    <strong>{group.profile.name}</strong>
-                    <small className="external-agent-description">{group.profile.description}</small>
+                    <strong data-i18n-skip>{group.profile.name}</strong>
+                    <small className="external-agent-description" data-i18n-skip>{group.profile.description}</small>
                     <em>{group.domainCount} 个域名 · {group.networks.length} 个网络</em>
                   </span>
                   <i
@@ -359,9 +359,9 @@ export function ExternalAccessPage({
               <header className="app-detail-head external-agent-detail-head">
                 <AppAvatar name={selected.profile.name} />
                 <div>
-                  <h2 id="selected-external-agent-title">{selected.profile.name}</h2>
-                  <p>{selected.profile.description}</p>
-                  <code>{translateText(selected.profile.identity, currentLocale())}</code>
+                  <h2 id="selected-external-agent-title" data-i18n-skip>{selected.profile.name}</h2>
+                  <p data-i18n-skip>{selected.profile.description}</p>
+                  <code data-i18n-skip>{selected.profile.identity}</code>
                 </div>
                 <div className="external-agent-head-actions">
                   <span className={`app-status-badge ${selectedAgentBlocked || selected.blockedCount ? "warn" : selected.pendingCount ? "warn" : "good"}`}>
@@ -488,7 +488,7 @@ export function ExternalAccessPage({
                           <tr key={network.id}>
                             <td>
                               <div className="external-network-target">
-                                <strong className="mono">{network.host}</strong>
+                                <strong className="mono" data-i18n-skip>{network.host}</strong>
                                 <span className="external-network-scope">{domainOnly ? "仅域名" : "精确 API"}</span>
                               </div>
                               <code>{domainOnly ? "未取得明文方法或 API" : `${network.method} ${network.apiPath}`}</code>
@@ -507,7 +507,12 @@ export function ExternalAccessPage({
                               <div className="external-decision-groups">
                                 <div className="external-decision-group">
                                   <span>整个域名</span>
-                                  <div className="external-decision-buttons" role="group" aria-label={`${selected.profile.name} ${network.host} 域名决策`}>
+                                  <div
+                                    className="external-decision-buttons"
+                                    role="group"
+                                    aria-label={`${selected.profile.name} ${network.host} ${translateText("域名决策", currentLocale())}`}
+                                    data-i18n-skip
+                                  >
                                     <button
                                       type="button"
                                       className={`button button-secondary ${domainAllowRule && !domainBlockRule ? "is-selected is-allow" : ""}`}
@@ -531,7 +536,12 @@ export function ExternalAccessPage({
                                 {!domainOnly ? (
                                   <div className="external-decision-group">
                                     <span>仅当前 URL</span>
-                                    <div className="external-decision-buttons" role="group" aria-label={`${selected.profile.name} ${network.host} ${network.apiPath} URL 决策`}>
+                                    <div
+                                      className="external-decision-buttons"
+                                      role="group"
+                                      aria-label={`${selected.profile.name} ${network.host} ${network.apiPath} ${translateText("URL 决策", currentLocale())}`}
+                                      data-i18n-skip
+                                    >
                                       <button
                                         type="button"
                                         className={`button button-secondary ${urlAllowRule && !urlBlockRule ? "is-selected is-allow" : ""}`}

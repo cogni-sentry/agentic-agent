@@ -1,6 +1,7 @@
 import { useMemo, useState, type MouseEvent } from "react";
 import { SecurityFindingDetailPage } from "./SecurityFindingDetailPage";
 import { Pagination } from "../components/Primitives";
+import { handleTabKeyboard } from "../components/tabKeyboard";
 import { formatTime } from "../lib";
 import type { AlertDisposition } from "../alertDispositions";
 import {
@@ -273,12 +274,24 @@ export function SecurityPage({
             <button
               type="button"
               role="tab"
+              id={`security-tab-${value}`}
               aria-selected={tab === value}
+              aria-controls="security-results-panel"
+              tabIndex={tab === value ? 0 : -1}
               className={tab === value ? "active" : ""}
               onClick={() => {
                 setTab(value);
                 setPage(1);
               }}
+              onKeyDown={event => handleTabKeyboard(
+                event,
+                ["overview", "regex", "skill", "platform"] as const,
+                tab,
+                next => {
+                  setTab(next);
+                  setPage(1);
+                },
+              )}
               key={value}
             >
               {label}<span>{count}</span>
@@ -352,6 +365,11 @@ export function SecurityPage({
         </div>
       </div>
 
+      <div
+        id="security-results-panel"
+        role="tabpanel"
+        aria-labelledby={`security-tab-${tab}`}
+      >
       {visible.length ? (
         <>
           <div className="security-findings">
@@ -398,6 +416,7 @@ export function SecurityPage({
           ) : null}
         </section>
       )}
+      </div>
 
       <footer className="consumer-page-footer security-footnote">
         <div>

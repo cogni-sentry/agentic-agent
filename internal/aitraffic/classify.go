@@ -56,7 +56,7 @@ var staticExtensions = map[string]struct{}{
 // operation. Provider ownership alone or an arbitrary model-like field is not
 // evidence.
 func Classify(request Request) Result {
-	if match := classifyAIBody(request.Body, request.ContentType); match.Found {
+	if match := classifyAIBody(request); match.Found {
 		return Result{
 			Class: ClassAI, Confidence: ConfidenceConfirmed,
 			Reason: match.Reason, Evidence: []string{match.Evidence},
@@ -91,9 +91,23 @@ type aiBodyMatch struct {
 	Protocol string
 }
 
-func classifyAIBody(body []byte, contentType string) aiBodyMatch {
+type aiClassifyContext struct {
+	mcpEndpoint bool
+	a2aEndpoint bool
+}
+
+func classifyAIBody(request Request) aiBodyMatch {
+	body := request.Body
+	contentType := request.ContentType
 	if len(body) == 0 {
 		return aiBodyMatch{}
+	}
+	context := aiClassifyContext{
+		mcpEndpoint: hasProtocolToken(request.Host, "mcp") ||
+			hasProtocolToken(request.Path, "mcp") ||
+			hasProtocolToken(request.Path, "modelcontextprotocol"),
+		a2aEndpoint: hasProtocolToken(request.Host, "a2a") ||
+			hasProtocolToken(request.Path, "a2a"),
 	}
 	lowerType := strings.ToLower(strings.TrimSpace(contentType))
 	trimmed := bytes.TrimSpace(body)
@@ -104,7 +118,7 @@ func classifyAIBody(body []byte, contentType string) aiBodyMatch {
 		bytes.HasPrefix(trimmed, []byte("data:")) ||
 		bytes.HasPrefix(trimmed, []byte("event:")) {
 		for _, payload := range decodeSSEPayloads(trimmed) {
-			if match := classifyJSONPayload(payload); match.Found {
+			if match := classifyJSONPayload(payload, context); match.Found {
 				match.Reason = "SSE-reconstructed " + match.Reason
 				match.Evidence = "SSE " + match.Evidence
 				return match
@@ -116,20 +130,20 @@ func classifyAIBody(body []byte, contentType string) aiBodyMatch {
 		trimmed[0] != '{' && trimmed[0] != '[' {
 		return aiBodyMatch{}
 	}
-	return classifyJSONPayload(trimmed)
+	return classifyJSONPayload(trimmed, context)
 }
 
-func classifyJSONPayload(payload []byte) aiBodyMatch {
+func classifyJSONPayload(payload []byte, context aiClassifyContext) aiBodyMatch {
 	trimmed := bytes.TrimSpace(payload)
 	var value any
 	if json.Unmarshal(trimmed, &value) == nil {
-		return classifyJSON(value)
+		return classifyJSON(value, context)
 	}
 	repaired := closeTruncatedJSON(trimmed)
 	if len(repaired) > 0 && json.Unmarshal(repaired, &value) == nil {
-		return classifyJSON(value)
+		return classifyJSON(value, context)
 	}
-	return classifyCompletedJSONPrefix(trimmed)
+	return classifyCompletedJSONPrefix(trimmed, context)
 }
 
 // classifyCompletedJSONPrefix handles a sample whose inspection boundary
@@ -138,7 +152,7 @@ func classifyJSONPayload(payload []byte) aiBodyMatch {
 // at the boundary. Walk back a bounded number of token endings instead of
 // scanning the sample repeatedly, then require the repaired prefix to be
 // valid JSON before applying the normal classifier.
-func classifyCompletedJSONPrefix(raw []byte) aiBodyMatch {
+func classifyCompletedJSONPrefix(raw []byte, context aiClassifyContext) aiBodyMatch {
 	candidates := 0
 	for end := len(raw) - 1; end > 0 && candidates < 64; end-- {
 		switch raw[end] {
@@ -155,7 +169,7 @@ func classifyCompletedJSONPrefix(raw []byte) aiBodyMatch {
 		if json.Unmarshal(repaired, &value) != nil {
 			continue
 		}
-		if match := classifyJSON(value); match.Found {
+		if match := classifyJSON(value, context); match.Found {
 			return match
 		}
 	}
@@ -232,11 +246,11 @@ func closeTruncatedJSON(raw []byte) []byte {
 	return repaired
 }
 
-func classifyJSON(value any) aiBodyMatch {
+func classifyJSON(value any, context aiClassifyContext) aiBodyMatch {
 	switch typed := value.(type) {
 	case []any:
 		for _, item := range typed {
-			if match := classifyJSON(item); match.Found {
+			if match := classifyJSON(item, context); match.Found {
 				return match
 			}
 		}
@@ -246,9 +260,9 @@ func classifyJSON(value any) aiBodyMatch {
 		if method, _ := lower["method"].(string); jsonRPC && method != "" {
 			method = strings.ToLower(strings.TrimSpace(method))
 			switch {
-			case isMCPMethod(method):
+			case isMCPMethod(method, context.mcpEndpoint):
 				return aiMessageMatch("JSON-RPC MCP method", "method="+method, "mcp")
-			case isA2AMethod(method):
+			case isA2AMethod(method, context.a2aEndpoint):
 				return aiMessageMatch("JSON-RPC A2A method", "method="+method, "a2a")
 			}
 		}
@@ -277,7 +291,7 @@ func classifyJSON(value any) aiBodyMatch {
 			if _, ok := nonEmptyString(lower["prompt"]); ok {
 				return aiMessageMatch("LLM completion request schema", "model+prompt", "llm_http")
 			}
-			if inputHasAIPayload(lower["input"]) {
+			if inputHasAIPayload(lower["input"], context) {
 				return aiMessageMatch("LLM model input request schema", "model+input", "llm_http")
 			}
 			if tools, ok := lower["tools"].([]any); ok && len(tools) > 0 {
@@ -300,7 +314,7 @@ func classifyJSON(value any) aiBodyMatch {
 			}
 		}
 		for _, item := range typed {
-			if match := classifyJSON(item); match.Found {
+			if match := classifyJSON(item, context); match.Found {
 				return match
 			}
 		}
@@ -322,21 +336,51 @@ func aiMessageMatch(reason, evidence, protocol string) aiBodyMatch {
 	}
 }
 
-func isMCPMethod(method string) bool {
+func isMCPMethod(method string, contextual bool) bool {
 	switch method {
-	case "initialize", "ping", "tools/list", "tools/call",
+	case "tools/call", "sampling/createMessage", "completion/complete":
+		return true
+	}
+	if !contextual {
+		return false
+	}
+	switch method {
+	case "initialize", "ping", "tools/list",
 		"resources/list", "resources/read", "resources/templates/list",
-		"prompts/list", "prompts/get", "sampling/createMessage",
-		"roots/list", "completion/complete":
+		"prompts/list", "prompts/get", "roots/list":
 		return true
 	}
 	return strings.HasPrefix(method, "notifications/")
 }
 
-func isA2AMethod(method string) bool {
-	return strings.HasPrefix(method, "message/") ||
-		strings.HasPrefix(method, "tasks/") ||
-		method == "agent/getAuthenticatedExtendedCard"
+func isA2AMethod(method string, contextual bool) bool {
+	switch method {
+	case "message/send", "message/stream", "agent/getauthenticatedextendedcard":
+		return true
+	}
+	if !contextual {
+		return false
+	}
+	return method == "tasks/get" || method == "tasks/list" ||
+		method == "tasks/cancel" ||
+		strings.HasPrefix(method, "tasks/pushnotificationconfig/")
+}
+
+func hasProtocolToken(value, token string) bool {
+	fields := strings.FieldsFunc(strings.ToLower(value), func(current rune) bool {
+		switch current {
+		case '/', '\\', '.', '-', ':', '_':
+			return true
+		default:
+			return false
+		}
+	})
+	for _, field := range fields {
+		if field == token {
+			return true
+		}
+	}
+	return false
 }
 
 func isLLMRole(value string) bool {
@@ -525,7 +569,7 @@ func nonEmptyString(value any) (string, bool) {
 	return text, ok && text != ""
 }
 
-func inputHasAIPayload(value any) bool {
+func inputHasAIPayload(value any, context aiClassifyContext) bool {
 	switch typed := value.(type) {
 	case string:
 		return strings.TrimSpace(typed) != ""
@@ -538,14 +582,14 @@ func inputHasAIPayload(value any) bool {
 			if _, ok := nonEmptyString(item); !ok {
 				embeddingInputs = false
 			}
-			if match := classifyJSON(item); match.Found ||
+			if classifyJSON(item, context).Found ||
 				isResponsesInputItem(item) {
 				return true
 			}
 		}
 		return embeddingInputs
 	case map[string]any:
-		return classifyJSON(typed).Found || isResponsesInputItem(typed)
+		return classifyJSON(typed, context).Found || isResponsesInputItem(typed)
 	}
 	return false
 }

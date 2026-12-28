@@ -717,6 +717,10 @@ function applicationGroupKey(asset: Asset, assets: Asset[]): string {
 export function consumerApps(snapshot: Snapshot): ConsumerApp[] {
   const assetApps = snapshot.assets.filter(asset => {
     if (assetKind(asset) !== "agent") return false;
+    const assetCategory = normalized(`${asset.asset_type} ${asset.asset_class} ${asset.category}`);
+    if (assetCategory.includes("ide_extension") || assetCategory.includes("editor_extension")) {
+      return false;
+    }
     const confidence = normalized(asset.confidence);
     const identifiable = Boolean(
       asset.executable

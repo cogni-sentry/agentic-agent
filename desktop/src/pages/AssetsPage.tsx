@@ -291,7 +291,13 @@ export function AssetsPage({
                           <td>
                             <div className="asset-cell">
                               <span className={`asset-icon ${kind}`}>{kind === "mcp" ? "M" : kind === "service" ? "服" : kind === "skill" ? "S" : "A"}</span>
-                              <div><strong>{asset.display_name || asset.name}</strong><span>{assetTypeLabel(asset)} · {asset.version || asset.confidence}</span></div>
+                              <div>
+                                <strong data-i18n-skip>{asset.display_name || asset.name}</strong>
+                                <span>
+                                  {assetTypeLabel(asset)} ·{" "}
+                                  <span data-i18n-skip>{asset.version || asset.confidence}</span>
+                                </span>
+                              </div>
                             </div>
                           </td>
                           <td><Badge tone={asset.running ? "good" : "neutral"}>{asset.running ? "运行中" : "未运行"}</Badge></td>
@@ -299,13 +305,13 @@ export function AssetsPage({
                           <td><strong className="tabular">{asset.network_requests || 0}</strong><span className="cell-sub">{formatBytes(asset.network_bytes)}</span></td>
                           <td>
                             <div className="domain-chip-list">
-                              {(aiDomainsByAsset.get(asset.id) || []).slice(0, 2).map(domain => <span className="domain-chip" key={domain}>{domain}</span>)}
+                              {(aiDomainsByAsset.get(asset.id) || []).slice(0, 2).map(domain => <span className="domain-chip" key={domain} data-i18n-skip>{domain}</span>)}
                               {(aiDomainsByAsset.get(asset.id)?.length || 0) > 2 ? <span className="domain-chip more">+{(aiDomainsByAsset.get(asset.id)?.length || 0) - 2}</span> : null}
                               {!aiDomainsByAsset.get(asset.id)?.length ? <span className="muted">—</span> : null}
                             </div>
                           </td>
                           <td><strong className="tabular">{asset.skill_count}</strong></td>
-                          <td><span>{formatTime(asset.last_seen)}</span><span className="cell-sub truncate">{asset.executable || asset.identity || asset.install_path || "—"}</span></td>
+                          <td><span>{formatTime(asset.last_seen)}</span><span className="cell-sub truncate" data-i18n-skip>{asset.executable || asset.identity || asset.install_path || "—"}</span></td>
                         </tr>
                       );
                     })}
@@ -381,8 +387,8 @@ function SkillTable({
             return (
               <Fragment key={skill.id}>
                 <tr data-testid="skill-row">
-                  <td><div className="cell-primary">{skill.name}</div><span className="cell-sub truncate">{skill.file_path}</span></td>
-                  <td>{skill.agent_name || skill.host_name || "—"}</td>
+                  <td><div className="cell-primary" data-i18n-skip>{skill.name}</div><span className="cell-sub truncate" data-i18n-skip>{skill.file_path}</span></td>
+                  <td><span data-i18n-skip>{skill.agent_name || skill.host_name || "—"}</span></td>
                   <td>
                     <Badge tone={scanTone(skill.scan_status)}>{scanLabel(skill.scan_status)}</Badge>
                     <time
@@ -392,10 +398,10 @@ function SkillTable({
                     >
                       {formatTime(skill.scanned_at)}
                     </time>
-                    {skill.scan_message ? <span className="cell-sub skill-scan-note">{skill.scan_message}</span> : null}
+                    {skill.scan_message ? <span className="cell-sub skill-scan-note" data-i18n-skip>{skill.scan_message}</span> : null}
                   </td>
                   <td><Badge tone={riskTone(skill.risk_level)}>{riskLabel(skill.risk_level)}</Badge></td>
-                  <td><span className="truncate">{skill.tools?.join(" · ") || "—"}</span></td>
+                  <td><span className="truncate" data-i18n-skip>{skill.tools?.join(" · ") || "—"}</span></td>
                   <td className="skill-row-actions">
                     {hasResult ? (
                       <button
@@ -471,7 +477,7 @@ export function SkillScanResult({ skill }: { skill: SkillSummary }) {
           <article key={`${alert.id || alert.file || "alert"}-${alert.line || index}`} className={`skill-alert severity-${alert.severity || "unknown"}`}>
             <div className="skill-alert-top">
               <Badge tone={alertTone(alert.severity)}>{severityLabel(alert.severity)}</Badge>
-              <strong>{alert.description}</strong>
+              <strong data-i18n-skip>{alert.description}</strong>
             </div>
             <div className="skill-alert-location">
               <span>{alert.stage || "扫描分析"}</span>

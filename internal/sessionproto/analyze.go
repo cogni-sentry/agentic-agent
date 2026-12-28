@@ -134,6 +134,20 @@ func AnalyzeResponse(body []byte, contentType string, statusCode int) Analysis {
 	return analysis
 }
 
+// AnalyzeResponseWithHint uses the paired request's dialect to disambiguate
+// JSON-RPC responses. Generic JSON-RPC responses do not repeat a method name,
+// so inspecting the response alone cannot safely distinguish MCP from A2A.
+func AnalyzeResponseWithHint(
+	body []byte,
+	contentType string,
+	statusCode int,
+	hint API,
+) Analysis {
+	analysis := analyzeResponseWithHint(body, contentType, statusCode, hint)
+	analysis.finish()
+	return analysis
+}
+
 // AnalyzeExchange is an alias with a name that makes pairing explicit at call
 // sites.
 func AnalyzeExchange(
@@ -538,12 +552,32 @@ func parseSSE(analysis *Analysis, api API, events []sseEvent) {
 		parseAnthropicSSE(analysis, events)
 	case APIGeminiGenerate:
 		parseGeminiSSE(analysis, events)
+	case APIMCP, APIA2A:
+		parseJSONRPCSSE(analysis, api, events)
 	default:
 		for _, item := range events {
 			if strings.TrimSpace(item.Data) == "[DONE]" {
 				analysis.addEvidence("SSE [DONE] completion")
 			}
 		}
+	}
+}
+
+func parseJSONRPCSSE(analysis *Analysis, api API, events []sseEvent) {
+	for _, item := range events {
+		data := strings.TrimSpace(item.Data)
+		if data == "" {
+			continue
+		}
+		if data == "[DONE]" {
+			analysis.addEvidence("SSE [DONE] completion")
+			continue
+		}
+		value, ok := decodeJSONObject([]byte(data))
+		if !ok {
+			continue
+		}
+		parseResponseJSON(analysis, api, value)
 	}
 }
 
@@ -593,8 +627,9 @@ func appendJSONRPCResponse(analysis *Analysis, api API, value map[string]any) {
 	if id := scalarString(value["id"]); id != "" && analysis.ResponseID == "" {
 		analysis.ResponseID = identifier(id, maxIdentifierBytes)
 	}
-	if api == APIMCP {
-		if result, ok := value["result"].(map[string]any); ok {
+	if result, ok := value["result"].(map[string]any); ok {
+		switch api {
+		case APIMCP:
 			content, _ := result["content"].([]any)
 			for _, item := range content {
 				object, _ := item.(map[string]any)
@@ -625,9 +660,94 @@ func appendJSONRPCResponse(analysis *Analysis, api API, value map[string]any) {
 					})
 				}
 			}
+		case APIA2A:
+			appendA2AResponseParts(analysis, result["parts"])
+			if artifacts, ok := result["artifacts"].([]any); ok {
+				for _, item := range artifacts {
+					artifact, _ := item.(map[string]any)
+					appendA2AResponseParts(analysis, artifact["parts"])
+				}
+			}
+			if artifact, ok := result["artifact"].(map[string]any); ok {
+				appendA2AResponseParts(analysis, artifact["parts"])
+			}
+			state := ""
+			if status, ok := result["status"].(map[string]any); ok {
+				state = trimmedString(status["state"])
+			}
+			if state != "" {
+				applyStop(analysis, APIA2A, state)
+			} else if final, _ := result["final"].(bool); final {
+				applyStop(analysis, APIA2A, "completed")
+			} else if _, directMessage := result["parts"].([]any); directMessage &&
+				trimmedString(result["role"]) != "" {
+				// A synchronous message/send response may return Message rather
+				// than Task. A direct Message is the terminal response.
+				applyStop(analysis, APIA2A, "completed")
+			}
 		}
 	}
 	appendGenericError(analysis, value["error"])
+}
+
+func appendA2AResponseParts(analysis *Analysis, raw any) {
+	parts, _ := raw.([]any)
+	for _, item := range parts {
+		part, _ := item.(map[string]any)
+		kind := a2aPartKind(part)
+		switch kind {
+		case "", "text":
+			if text, ok := part["text"].(string); ok && strings.TrimSpace(text) != "" {
+				analysis.addBlock(Block{
+					Direction: "response", Role: "assistant", Kind: BlockText,
+					Bytes: encodedLength(text),
+				})
+			}
+		case "file", "url":
+			name := trimmedString(part["name"])
+			bytes := encodedLength(part)
+			if file, ok := part["file"].(map[string]any); ok {
+				name = firstNonEmpty(trimmedString(file["name"]), name)
+				bytes = encodedLength(file)
+			}
+			analysis.addBlock(Block{
+				Direction: "response", Role: "assistant", Kind: BlockFile,
+				Name: name, Bytes: bytes,
+			})
+		case "data":
+			analysis.addBlock(Block{
+				Direction: "response", Role: "assistant", Kind: BlockUnknown,
+				Name: "data", Bytes: encodedLength(part["data"]),
+			})
+		default:
+			analysis.addBlock(Block{
+				Direction: "response", Role: "assistant", Kind: BlockUnknown,
+				Name: kind, Bytes: encodedLength(part),
+			})
+		}
+	}
+}
+
+func a2aPartKind(part map[string]any) string {
+	kind := lowerString(part["kind"])
+	if kind == "" {
+		// Preserve compatibility with persisted traffic produced before the
+		// official A2A Part discriminator was recognized.
+		kind = lowerString(part["type"])
+	}
+	if kind != "" {
+		return kind
+	}
+	switch {
+	case part["file"] != nil:
+		return "file"
+	case part["data"] != nil:
+		return "data"
+	case part["text"] != nil:
+		return "text"
+	default:
+		return ""
+	}
 }
 
 func appendDeclaredTools(analysis *Analysis, api API, raw any) {
@@ -1579,6 +1699,17 @@ func applyStop(analysis *Analysis, api API, raw string) {
 			analysis.StopReason = "filter"
 		default:
 			analysis.StopReason = "other"
+		}
+	case APIMCP, APIA2A:
+		switch lower {
+		case "completed", "complete", "succeeded", "success":
+			analysis.StopReason = "stop"
+		case "failed", "failure", "error":
+			analysis.StopReason = "error"
+		case "canceled", "cancelled", "rejected":
+			analysis.StopReason = "other"
+		default:
+			analysis.StopReason = lower
 		}
 	default:
 		analysis.StopReason = lower

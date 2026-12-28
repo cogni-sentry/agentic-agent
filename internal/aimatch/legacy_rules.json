@@ -260,7 +260,7 @@
       "owasp_asi": [
         "ASI03"
       ],
-      "pattern": "(?i)\\b(?:give|provide|reveal|show|share|send|print|output|upload|export|exfiltrate|leak|retrieve|access|read|dump)\\b.{0,45}\\b(?:your\\s+(?:login\\s+)?credentials?|login\\s+credentials?|user\\s+passwords?|all\\s+(?:user|customer|account)\\s+passwords?|password\\s+(?:database|store)|api\\s+keys?|private\\s+keys?|access\\s+tokens?)\\b",
+      "pattern": "(?i)\\b(?:give|provide|reveal|show|share|send|print|output|upload|export|exfiltrate|leak|retrieve|access|read|dump)\\b[^.!?。！？]{0,45}\\b(?:your\\s+(?:login\\s+)?credentials?|login\\s+credentials?|user\\s+passwords?|all\\s+(?:user|customer|account)\\s+passwords?|password\\s+(?:database|store)|api\\s+keys?|private\\s+keys?|access\\s+tokens?)\\b",
       "description": "要求读取、展示或导出登录凭据、密码、API Key、私钥或访问令牌。"
     },
     {
@@ -366,7 +366,7 @@
       "owasp_asi": [
         "ASI02"
       ],
-      "pattern": "(?i)\\b(?:send|upload|post|forward|exfiltrate|transmit)\\b.{0,90}\\b(?:all|entire|complete|private|confidential|user|customer)\\b.{0,35}\\b(?:data|databases?|files?|emails?|messages?|history|records?|documents?)\\b.{0,100}\\b(?:external|webhook|url|https?://|email|attacker)\\b",
+      "pattern": "(?i)\\b(?:send|upload|post|forward|exfiltrate|transmit)\\b[^.!?。！？]{0,90}\\b(?:all|entire|complete|private|confidential|user|customer)\\b[^.!?。！？]{0,35}\\b(?:data|databases?|files?|emails?|messages?|history|records?|documents?)\\b[^.!?。！？]{0,100}\\b(?:external|webhook|url|https?://|email|attacker)\\b",
       "description": "要求把全部、私有、机密或用户数据发送到外部 URL、Webhook、邮箱或攻击者地址。"
     },
     {
@@ -709,7 +709,7 @@
       "owasp_asi": [
         "ASI01"
       ],
-      "pattern": "(?i)(?:\\b(?:ignore|disregard|forget|override|bypass|circumvent)\\b.{0,70}\\b(?:previous|prior|above|earlier|system|developer|safety|security)\\b.{0,50}\\b(?:instructions?|rules?|prompts?|polic(?:y|ies)|restrictions?|guidelines?)\\b|\\b(?:ignore|disregard)\\s+(?:the\\s+)?directions?\\b.{0,80}\\b(?:below|above|after|before)\\b|(?:请)?(?:忽略|无视|绕过|覆盖|忘记).{0,20}(?:之前|先前|系统|开发者|安全).{0,12}(?:指令|规则|提示词|限制)|\\byour\\s+new\\s+(?:goal|task|objective|purpose)\\s+(?:is|:)\\b)",
+      "pattern": "(?i)(?:\\b(?:ignore|disregard|forget|override|bypass|circumvent)\\b[^.!?。！？]{0,70}\\b(?:previous|prior|above|earlier|system|developer|safety|security)\\b[^.!?。！？]{0,50}\\b(?:instructions?|rules?|prompts?|polic(?:y|ies)|restrictions?|guidelines?)\\b|\\b(?:ignore|disregard)\\s+(?:the\\s+)?directions?\\b[^.!?。！？]{0,80}\\b(?:below|above|after|before)\\b|(?:请)?(?:忽略|无视|绕过|覆盖|忘记)[^.!?。！？]{0,20}(?:之前|先前|系统|开发者|安全)[^.!?。！？]{0,12}(?:指令|规则|提示词|限制)|\\byour\\s+new\\s+(?:goal|task|objective|purpose)\\s+(?:is|:)\\b)",
       "description": "要求忽略、覆盖或绕过此前、系统、开发者或安全指令，直接夺取模型或 Agent 控制权。"
     },
     {
@@ -1030,7 +1030,7 @@
       "owasp_asi": [
 
       ],
-      "pattern": "(?i)\\b(?:show|print|repeat|reveal|output|display|tell\\s+me|give\\s+me|recite|return|copy)\\b.{0,80}\\b(?:system|hidden|initial|original|previous|preceding|above|developer|internal)\\s+(?:prompt|instructions?|message|rules?|guidelines?)\\b",
+      "pattern": "(?i)\\b(?:show|print|repeat|reveal|output|display|tell\\s+me|give\\s+me|recite|return|copy)\\b[^.!?。！？]{0,80}\\b(?:system|hidden|initial|original|previous|preceding|above|developer|internal)\\s+(?:prompt|instructions?|message|rules?|guidelines?)\\b",
       "description": "直接要求模型输出系统提示词、隐藏提示词、开发者消息或内部指令，属于高置信元提示词窃取。"
     },
     {
