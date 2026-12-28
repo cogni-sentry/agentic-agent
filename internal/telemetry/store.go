@@ -562,6 +562,10 @@ type Store struct {
 	currentProcesses           map[string][]ProcessInfo
 	hasProcessSnapshot         bool
 	processSnapshotAt          time.Time
+	recentAISessions           []Session
+	recentAISessionsAt         time.Time
+	securitySessions           []Session
+	securitySessionsAt         time.Time
 	persistence                *SQLiteDB
 	sessionPersistence         *sessionPersistenceQueue
 	storageError               string
@@ -3308,6 +3312,8 @@ func (store *Store) Snapshot(resources ResourceSnapshot) Snapshot {
 	store.mu.RLock()
 	database := store.persistence
 	store.mu.RUnlock()
+	recentAISessions := store.snapshotRecentAISessions(database, now)
+	securitySessions := store.snapshotSecuritySessions(database, now)
 	var sessionTotal, sessionAI, sessionNonAI int64
 	var sessionCountsKnown bool
 	if database != nil {
@@ -3332,19 +3338,6 @@ func (store *Store) Snapshot(resources ResourceSnapshot) Snapshot {
 		analytics.Traffic.RetainedSessions = sessionTotal
 		analytics.Traffic.RetainedAI = sessionAI
 		analytics.Traffic.RetainedNonAI = sessionNonAI
-	}
-	var recentAISessions []Session
-	if database != nil {
-		// The bounded hot-session cache is dominated by active, usually non-AI
-		// flows on a busy terminal. Read a small page of parsed AI history from
-		// the primary store so the concise dashboard can show the activity
-		// behind its 24-hour totals even after those sessions leave that cache.
-		items, err := database.LoadRecentAISessions(20)
-		if err != nil {
-			store.recordStorageError(err)
-		} else {
-			recentAISessions = items
-		}
 	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
@@ -3425,6 +3418,16 @@ func (store *Store) Snapshot(resources ResourceSnapshot) Snapshot {
 		result.Sessions = append(result.Sessions, copied)
 		seenSessions[copied.ID] = struct{}{}
 	}
+	for _, session := range securitySessions {
+		if _, exists := seenSessions[session.ID]; exists {
+			continue
+		}
+		copied := session
+		copied.AIContent = compactAIContentForSnapshot(session.AIContent)
+		copied.ClassificationEvidence = nil
+		result.Sessions = append(result.Sessions, copied)
+		seenSessions[copied.ID] = struct{}{}
+	}
 	sort.Slice(result.Sessions, func(left, right int) bool {
 		return result.Sessions[left].StartedAt.After(result.Sessions[right].StartedAt)
 	})
@@ -3448,6 +3451,76 @@ func (store *Store) Snapshot(resources ResourceSnapshot) Snapshot {
 	})
 	result.Sessions = compactSessionsForSnapshot(result.Sessions, maxSnapshotSessions)
 	return result
+}
+
+const securitySessionRefreshInterval = 5 * time.Minute
+const recentAISessionRefreshInterval = 10 * time.Second
+
+// snapshotRecentAISessions keeps the persisted fallback used by the concise
+// dashboard without querying the same JSON rows on every five-second poll.
+// Live sessions still come directly from the in-memory store.
+func (store *Store) snapshotRecentAISessions(database *SQLiteDB, now time.Time) []Session {
+	store.mu.RLock()
+	cached := append([]Session(nil), store.recentAISessions...)
+	lastRefresh := store.recentAISessionsAt
+	store.mu.RUnlock()
+	if database == nil || (!lastRefresh.IsZero() && now.Sub(lastRefresh) < recentAISessionRefreshInterval) {
+		return cached
+	}
+
+	store.mu.Lock()
+	if store.recentAISessionsAt.After(lastRefresh) {
+		cached = append(cached[:0], store.recentAISessions...)
+		store.mu.Unlock()
+		return cached
+	}
+	store.recentAISessionsAt = now
+	store.mu.Unlock()
+
+	items, err := database.LoadRecentAISessions(20)
+	if err != nil {
+		store.recordStorageError(err)
+		return cached
+	}
+	store.mu.Lock()
+	store.recentAISessions = append(store.recentAISessions[:0], items...)
+	cached = append(cached[:0], items...)
+	store.mu.Unlock()
+	return cached
+}
+
+// snapshotSecuritySessions keeps a bounded, persisted view of risk-bearing AI
+// sessions. The ordinary dashboard snapshot is intentionally small, but a
+// high-volume app must not be able to evict every older security finding.
+func (store *Store) snapshotSecuritySessions(database *SQLiteDB, now time.Time) []Session {
+	store.mu.RLock()
+	cached := append([]Session(nil), store.securitySessions...)
+	lastRefresh := store.securitySessionsAt
+	store.mu.RUnlock()
+	if database == nil || (!lastRefresh.IsZero() && now.Sub(lastRefresh) < securitySessionRefreshInterval) {
+		return cached
+	}
+
+	store.mu.Lock()
+	// A concurrent snapshot may already be refreshing the cache.
+	if store.securitySessionsAt.After(lastRefresh) {
+		cached = append(cached[:0], store.securitySessions...)
+		store.mu.Unlock()
+		return cached
+	}
+	store.securitySessionsAt = now
+	store.mu.Unlock()
+
+	items, err := database.LoadRecentSecuritySessions(maxSnapshotSecuritySessions)
+	if err != nil {
+		store.recordStorageError(err)
+		return cached
+	}
+	store.mu.Lock()
+	store.securitySessions = append(store.securitySessions[:0], items...)
+	cached = append(cached[:0], items...)
+	store.mu.Unlock()
+	return cached
 }
 
 func compactAIContentForSnapshot(content *AIContent) *AIContent {
@@ -3503,7 +3576,10 @@ func (store *Store) RecordResourceSample(resources ResourceSnapshot, sampledAt t
 	}
 }
 
-const maxSnapshotSessions = 100
+const (
+	maxSnapshotSessions         = 100
+	maxSnapshotSecuritySessions = 60
+)
 
 func compactSessionsForSnapshot(sessions []Session, limit int) []Session {
 	if len(sessions) <= limit {
@@ -3511,6 +3587,25 @@ func compactSessionsForSnapshot(sessions []Session, limit int) []Session {
 	}
 	compacted := make([]Session, 0, limit)
 	selected := make([]bool, len(sessions))
+	securityLimit := limit * 3 / 5
+	if securityLimit > maxSnapshotSecuritySessions {
+		securityLimit = maxSnapshotSecuritySessions
+	}
+	securityCount := 0
+	// Risk-bearing sessions have their own bounded reservation. Otherwise a
+	// busy, benign AI app can fill the normal AI quota and make an older
+	// security finding disappear from the dashboard without being resolved.
+	for index, session := range sessions {
+		if securityCount >= securityLimit {
+			break
+		}
+		if selected[index] || !sessionHasSecurityEvidence(&session) {
+			continue
+		}
+		selected[index] = true
+		compacted = append(compacted, session)
+		securityCount++
+	}
 	aiLimit := limit / 5
 	aiCount := 0
 	// Preserve recent substantive AI activity before filling the remaining
@@ -3519,7 +3614,7 @@ func compactSessionsForSnapshot(sessions []Session, limit int) []Session {
 	// behind ordinary background connections.
 	for pass := 0; pass < 2 && aiCount < aiLimit; pass++ {
 		for index, session := range sessions {
-			if aiCount >= aiLimit {
+			if aiCount >= aiLimit-securityCount {
 				break
 			}
 			if selected[index] || normalizeTrafficClass(session.TrafficClass) != "ai" {
@@ -3556,6 +3651,27 @@ func compactSessionsForSnapshot(sessions []Session, limit int) []Session {
 		return compacted[left].StartedAt.After(compacted[right].StartedAt)
 	})
 	return compacted
+}
+
+func sessionHasSecurityEvidence(session *Session) bool {
+	if session == nil || session.AIContent == nil {
+		return false
+	}
+	for _, result := range []*aimatch.Result{
+		session.AIContent.RequestMatch,
+		session.AIContent.ResponseMatch,
+	} {
+		if result == nil {
+			continue
+		}
+		if result.Status != "" && result.Status != aimatch.CoverageComplete {
+			return true
+		}
+		if len(result.Matches) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // compactAssetForSnapshot drops high-cardinality file listings from the

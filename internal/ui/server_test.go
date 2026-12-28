@@ -415,14 +415,15 @@ func TestControlEndpointsRequireTokenAndMutateProxy(t *testing.T) {
 		t.Fatalf("domain control status = %d pattern = %q enabled = %v", recorder.Code, controller.domainPattern, controller.domainState)
 	}
 
-	controller.reproxyResult = reproxy.Result{Inspected: 4, Matched: 2, Reset: 2}
+	controller.reproxyResult = reproxy.Result{Inspected: 4, Matched: 2, Reset: 1, Unsupported: 1}
 	request = httptest.NewRequest(http.MethodPost, "/api/reproxy", strings.NewReader(`{"policy_id":"chrome"}`))
 	request.Header.Set("X-AgenticGuard-UI-Token", server.token)
 	request.Header.Set("Content-Type", "application/json")
 	recorder = httptest.NewRecorder()
 	server.Handler().ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusOK ||
-		!strings.Contains(recorder.Body.String(), `"reset":2`) ||
+		!strings.Contains(recorder.Body.String(), `"reset":1`) ||
+		!strings.Contains(recorder.Body.String(), `"unsupported":1`) ||
 		controller.reproxyPolicy != "chrome" {
 		t.Fatalf("reproxy status = %d policy = %q body = %s", recorder.Code, controller.reproxyPolicy, recorder.Body.String())
 	}

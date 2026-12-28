@@ -2221,10 +2221,6 @@ func (reader *localMITMCompleteResponseCapture) finish(readComplete bool) {
 	reader.once.Do(func() {
 		complete := readComplete && reader.writeErr == nil && reader.stage != nil
 		if reader.stage != nil {
-			if syncErr := reader.stage.Sync(); syncErr != nil {
-				complete = false
-				reader.writeErr = syncErr
-			}
 			if closeErr := reader.stage.Close(); closeErr != nil {
 				complete = false
 				reader.writeErr = closeErr

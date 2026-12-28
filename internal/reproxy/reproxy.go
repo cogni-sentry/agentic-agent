@@ -29,6 +29,7 @@ type Result struct {
 	Inspected       int      `json:"inspected"`
 	Matched         int      `json:"matched"`
 	Reset           int      `json:"reset"`
+	Unsupported     int      `json:"unsupported,omitempty"`
 	NetworkServices int      `json:"network_services"`
 	Targets         []string `json:"targets,omitempty"`
 	Errors          []string `json:"errors,omitempty"`
@@ -47,6 +48,7 @@ type connection = Connection
 
 type resetOutcome struct {
 	Reset          bool
+	Unsupported    bool
 	NetworkService bool
 }
 
@@ -117,6 +119,9 @@ func Reapply(ctx context.Context, config Config) (Result, error) {
 		outcome, resetErr := resetConnection(ctx, connection, process)
 		if outcome.Reset {
 			result.Reset++
+		}
+		if outcome.Unsupported {
+			result.Unsupported++
 		}
 		if outcome.NetworkService {
 			result.NetworkServices++

@@ -963,11 +963,12 @@ func (p *Proxy) reapplyExistingConnectionsAsync(reason string) {
 			return
 		}
 		log.Printf(
-			"reproxy existing connections after %s: inspected=%d matched=%d reset=%d network_services=%d",
+			"reproxy existing connections after %s: inspected=%d matched=%d reset=%d unsupported=%d network_services=%d",
 			reason,
 			result.Inspected,
 			result.Matched,
 			result.Reset,
+			result.Unsupported,
 			result.NetworkServices,
 		)
 	}()

@@ -232,7 +232,7 @@ export function RuntimePage({
       notify("网络连接已断开", "success");
       await refresh();
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause), "error");
+      notify(guardErrorMessage(cause), "error");
     }
   };
 

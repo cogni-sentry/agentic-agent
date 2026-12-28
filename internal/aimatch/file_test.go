@@ -1,11 +1,57 @@
 package aimatch
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func BenchmarkAnalyzeFileUnchangedLongConversation(b *testing.B) {
+	clearAnalyzedUnitCache()
+	messages := make([]map[string]string, 0, 120)
+	for index := 0; index < 120; index++ {
+		messages = append(messages, map[string]string{
+			"role": "user",
+			"content": fmt.Sprintf(
+				"message-%03d %s",
+				index,
+				strings.Repeat("ordinary conversation content ", 1200),
+			),
+		})
+	}
+	body, err := json.Marshal(map[string]any{
+		"model":    "synthetic-model",
+		"messages": messages,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	path := filepath.Join(b.TempDir(), "conversation.json")
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		b.Fatal(err)
+	}
+	capture := Capture{
+		ID: "long-conversation", Direction: DirectionRequest, Complete: true,
+		ContentType: "application/json",
+	}
+	if _, err := AnalyzeFile(path, capture); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(len(body)))
+	b.ResetTimer()
+	for index := 0; index < b.N; index++ {
+		result, err := AnalyzeFile(path, capture)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if result.Status != CoverageComplete {
+			b.Fatalf("status = %s", result.Status)
+		}
+	}
+}
 
 func TestAnalyzeFileFindsMatchAtLargeOffsetWithoutInlineUnit(t *testing.T) {
 	content := strings.Repeat("ordinary response text ", 100_000) +

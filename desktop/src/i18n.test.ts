@@ -45,6 +45,11 @@ describe("desktop localization", () => {
     expect(translateText("5 个网络待决策", "en-US")).toBe("5 networks awaiting a decision");
     expect(translateText("在 Google Chrome 中确认使用了 DeepSeek", "en-US"))
       .toBe("Confirmed DeepSeek use in Google Chrome");
+    expect(translateText("已关闭", "en-US")).toBe("Closed");
+    expect(translateText("正在使用 · 3 个网站", "en-US")).toBe("In use · 3 sites");
+    expect(translateText("正在使用 · 会话在详情中查看", "en-US"))
+      .toBe("In use · View sessions in details");
+    expect(translateText("等 4 个连接目标", "en-US")).toBe("and 4 more connection targets");
   });
 
   it("translates dynamic security, activity, and pagination copy without mixed fragments", () => {
@@ -102,6 +107,21 @@ describe("desktop localization", () => {
       "AI 外链管控",
       "每条决策都绑定当前智能体与该目标；放行一个网络不会放行其它网络，阻断一个网络也不会改变其它智能体。",
       "仅当前网络 · 本机持久化",
+      "本机守护中",
+      "已完成检查",
+      "有 17 个 AI 插件没有完成检查",
+      "待手动扫描：17 个",
+      "还有 17 个 AI 扩展等待手动扫描",
+      "没有发现相关插件或技能",
+      "这不表示应用没有其他能力，只是当前本机清点没有找到对应内容。",
+      "Guard 已在本机完成 AI 消息识别和本地规则检查，然后直接访问目标服务；当前管理平台不可达，平台侧综合判断暂不可用。管理平台不可达不代表没有进行识别，也不等于已经发生风险。",
+      "已检查 22 条现有连接，其中 22 条需要重新连接；macOS 不允许强制中断其中 22 条，关闭并重新打开对应应用后新连接会接受检查",
+      "尚未配置管理平台连接；当前以独立模式运行，本地保护不受影响。",
+      "17 项等待手动扫描",
+      "应用标识 · com.openai.codex",
+      "独立保护运行中",
+      "未连接管理平台；本机继续接管业务 TCP、识别 AI 与非 AI 会话，不能取得明文的协议立即从本机回源。",
+      "终端 MITM 根证书已受系统信任，流量可通过本地 MITM 正常检查。",
     ];
     for (const message of messages) {
       expect(translateText(message, "en-US"), message).not.toMatch(/[\u3400-\u9fff]/);

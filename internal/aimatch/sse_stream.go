@@ -271,9 +271,6 @@ func normalizeSSEContent(path string) (*normalizedContentFile, error) {
 			start: start, end: start + accumulator.size,
 		})
 	}
-	if err := output.Sync(); err != nil {
-		return nil, err
-	}
 	if err := output.Close(); err != nil {
 		return nil, err
 	}

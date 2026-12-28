@@ -92,9 +92,6 @@ func (p *Proxy) captureCompleteRequestBody(
 	}()
 	_, copyErr := io.Copy(stage, body)
 	_ = body.Close()
-	if copyErr == nil {
-		copyErr = stage.Sync()
-	}
 	if closeErr := stage.Close(); copyErr == nil {
 		copyErr = closeErr
 	}
@@ -154,9 +151,6 @@ func (p *Proxy) captureCompleteResponseBeforeDelivery(
 		buffer: &rawPreview, limit: previewLimit,
 	}), response.Body)
 	_ = response.Body.Close()
-	if copyErr == nil {
-		copyErr = stage.Sync()
-	}
 	if closeErr := stage.Close(); copyErr == nil {
 		copyErr = closeErr
 	}

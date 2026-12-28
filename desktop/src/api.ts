@@ -62,7 +62,7 @@ export async function guardRequest<T>(path: string, method = "GET", body?: unkno
       if (response.status >= 200 && response.status < 300) {
         return response.body ? (JSON.parse(response.body) as T) : (undefined as T);
       }
-      const failure = new Error(response.body.trim() || `HTTP ${response.status}`);
+      const failure = new Error(controlErrorMessage(response.body, response.status));
       if (!canRetry || ![502, 503, 504].includes(response.status)) throw failure;
       lastError = failure;
     } catch (cause) {
@@ -74,8 +74,33 @@ export async function guardRequest<T>(path: string, method = "GET", body?: unkno
   throw lastError instanceof Error ? lastError : new Error(String(lastError || "Guard request failed"));
 }
 
+function controlErrorMessage(body: string, status: number): string {
+  const raw = body.trim();
+  if (!raw) return `HTTP ${status}`;
+  try {
+    const payload = JSON.parse(raw) as { error?: unknown; message?: unknown };
+    const message = typeof payload.error === "string"
+      ? payload.error
+      : typeof payload.message === "string"
+        ? payload.message
+        : "";
+    return message.trim() || raw;
+  } catch {
+    return raw;
+  }
+}
+
 export function guardErrorMessage(cause: unknown): string {
   const raw = cause instanceof Error ? cause.message : String(cause);
+  if (/management platform is not configured|terminal is running in local-only mode|management (?:transport CA|client credentials) (?:is|are) unavailable/i.test(raw)) {
+    return "尚未配置管理平台连接；当前以独立模式运行，本地保护不受影响。";
+  }
+  if (/guard traffic is paused/i.test(raw)) {
+    return "保护当前已暂停；恢复保护后再检查连接。";
+  }
+  if (/local MITM data plane is not ready/i.test(raw)) {
+    return "本机检查通道尚未就绪，请稍后重试或到“连接与修复”查看原因。";
+  }
   if (/local guard request failed|error sending request|failed to fetch|load failed|connection refused|ECONNREFUSED/i.test(raw)) {
     return isTauri
       ? "本机 Guard 暂时不可达。桌面端正在尝试恢复并会自动重连；如果长时间未恢复，请到“检查与修复”查看状态。"

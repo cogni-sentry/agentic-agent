@@ -103,10 +103,6 @@ func AnalyzeFile(path string, capture Capture) (Result, error) {
 		return result, err
 	}
 	defer file.Close()
-	literalCache, err := active.literals.matchFile(analysisPath)
-	if err != nil {
-		return result, err
-	}
 	result.UnitsEvaluated = len(units)
 	for _, unit := range units {
 		digest, digestErr := fileUnitDigest(file, unit.start, unit.end)
@@ -119,6 +115,12 @@ func AnalyzeFile(path string, capture Capture) (Result, error) {
 			result.Matches = append(result.Matches, cached...)
 			continue
 		}
+		// Only scan units that missed the analyzed-content cache. Scanning the
+		// complete normalized file here made every turn rescan the full,
+		// mostly unchanged conversation before reusing those cached units.
+		literalCache := active.literals.matchReader(
+			io.NewSectionReader(file, unit.start, unit.end-unit.start),
+		)
 		unitMatches := make([]Match, 0)
 		for _, candidate := range active.rules {
 			if candidate.direction != "" && candidate.direction != capture.Direction {

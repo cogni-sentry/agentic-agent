@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { guardRequest } from "../api";
+import { guardErrorMessage, guardRequest } from "../api";
 import { formatBytes, paginateItems, policySimulation, processLabel, proxyReadiness, sortBy, type SortDirection } from "../lib";
 import type { DomainSummary, PageResult, Snapshot } from "../types";
 import { Badge, EmptyState, Pagination, Section, Spinner, Switch } from "../components/Primitives";
@@ -86,7 +86,7 @@ export function PolicyPage({
       await refresh();
       setDomainRefresh(value => value + 1);
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause), "error");
+      notify(guardErrorMessage(cause), "error");
     } finally {
       setQuickBusy(false);
     }
@@ -98,7 +98,7 @@ export function PolicyPage({
       notify("管理平台连接正常", "success");
       await refresh();
     } catch (cause) {
-      notify(`连接检查失败：${cause instanceof Error ? cause.message : String(cause)}`, "error");
+      notify(`连接检查失败：${guardErrorMessage(cause)}`, "error");
     }
   };
 

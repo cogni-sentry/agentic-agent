@@ -29,9 +29,8 @@ func resetConnection(
 	}
 	// macOS does not expose a per-socket TCB reset API. Waiting here only
 	// delays network-wide reconciliation while leaving this live socket
-	// untouched; return immediately so later connections can still be handled.
-	return resetOutcome{}, fmt.Errorf(
-		"established macOS connection cannot be reset without PF; restart the app (pid %d)",
-		target.PID,
-	)
+	// untouched. Report the platform limitation instead of turning every
+	// ordinary established socket into a failed reproxy operation; the user
+	// can restart the owning app if an immediate reconnection is required.
+	return resetOutcome{Unsupported: true}, nil
 }

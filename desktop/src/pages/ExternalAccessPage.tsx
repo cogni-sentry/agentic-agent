@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { guardRequest } from "../api";
+import { guardErrorMessage, guardRequest } from "../api";
+import { currentLocale, translateText } from "../i18n";
 import { formatBytes, formatTime, paginateItems } from "../lib";
 import { consumerApps, type ConsumerApp } from "../consumer";
 import type { Snapshot } from "../types";
@@ -153,7 +154,7 @@ export function ExternalAccessPage({
       notify("本机外链策略已保存并立即生效", "success");
       await refresh();
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause), "error");
+      notify(guardErrorMessage(cause), "error");
     } finally {
       setBusy(false);
     }
@@ -360,7 +361,7 @@ export function ExternalAccessPage({
                 <div>
                   <h2 id="selected-external-agent-title">{selected.profile.name}</h2>
                   <p>{selected.profile.description}</p>
-                  <code>{selected.profile.identity}</code>
+                  <code>{translateText(selected.profile.identity, currentLocale())}</code>
                 </div>
                 <div className="external-agent-head-actions">
                   <span className={`app-status-badge ${selectedAgentBlocked || selected.blockedCount ? "warn" : selected.pendingCount ? "warn" : "good"}`}>

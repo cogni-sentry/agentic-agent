@@ -72,7 +72,7 @@ const exactTranslations: Record<string, string> = {
   "未保护": "Unprotected",
   "已暂停": "Paused",
   "已开启": "Enabled",
-  "已关闭": "Disabled",
+  "已关闭": "Closed",
   "已停用": "Disabled",
   "已启用": "Enabled",
   "已安装": "Installed",
@@ -969,7 +969,28 @@ const templateTranslations: Array<[RegExp, string]> = [
   [/^进程名称 · (.+)$/, "Process name · $1"],
   [/^(.+) 域名 决策$/, "$1 domain decision"],
   [/^(.+) (\/.+) 决策$/, "$1 $2 API decision"],
+  [/^(.+) (域名|URL)决策$/, "$1 $2 decision"],
   [/^(\d+) 秒前$/, "$1 sec ago"],
+  [/^有 (\d+) 个 AI 插件没有完成检查$/, "$1 AI plugins did not complete their check"],
+  [/^还有 (\d+) 个 AI 扩展等待手动扫描$/, "$1 AI extensions await a manual scan"],
+  [/^还有 (\d+) 个 AI 扩展等待检查$/, "$1 AI extensions are waiting for checks"],
+  [/^待手动扫描：(\d+) 个$/, "Awaiting manual scan: $1"],
+  [/^等待检查：(\d+) 个$/, "Waiting for check: $1"],
+  [/^已完成：(\d+) 个$/, "Completed: $1"],
+  [/^已识别插件：(\d+) 个$/, "Plugins discovered: $1"],
+  [/^检查失败：(\d+) 个$/, "Failed checks: $1"],
+  [/^正在使用 · (\d+) 个网站$/, "In use · $1 sites"],
+  [/^正在使用 · 会话在详情中查看$/, "In use · View sessions in details"],
+  [/^等 (\d+) 个连接目标$/, "and $1 more connection targets"],
+  [/^正在后台检查 (\d+) 个 AI 技能$/, "Checking $1 AI Skills in the background"],
+  [/^(\d+) 项等待手动扫描$/, "$1 awaiting manual scan"],
+  [/^(\d+) 项等待检查$/, "$1 awaiting a check"],
+  [/^连接检查失败：(.+)$/, "Connection check failed: $1"],
+  [/^已重新检查 (\d+) 条现有连接，共检查 (\d+) 条$/, "Rechecked $2 existing connections ($1 refreshed)"],
+  [/^已检查 (\d+) 条现有连接，其中 (\d+) 条需要重新连接；macOS 不允许强制中断其中 (\d+) 条，关闭并重新打开对应应用后新连接会接受检查$/,
+    "Checked $1 existing connections; $2 need to reconnect. macOS does not allow $3 of them to be interrupted, so close and reopen the app to inspect new connections"],
+  [/^已保护 (\d+) 个 AI 应用。Guard 会持续检查本机 AI 连接，目前没有发现需要你处理的安全事项。$/,
+    "$1 AI apps protected. Guard continues checking local AI connections and found no security items requiring action."],
 ];
 
 const supplementalTranslations: Record<string, string> = {
@@ -2009,6 +2030,70 @@ const supplementalTranslations: Record<string, string> = {
   "当前平台不通过 macOS System.keychain 校验 MITM 根证书。":
     "This platform does not verify the MITM root certificate through macOS System.keychain.",
   "第三方 Skill 扫描引擎地址": "Third-party Skill scan engine URL",
+  "本机守护中": "Local protection active",
+  "已完成检查": "Checks complete",
+  "正在本机守护你的 AI 应用": "Protecting your AI apps on this device",
+  "没有连接管理平台。Guard 仍会接管业务 TCP、识别 AI 与非 AI 流量；不能取得明文的协议会立即从本机回源。":
+    "No management service is connected. Guard still intercepts business TCP, identifies AI and non-AI traffic, and falls back locally for opaque protocols.",
+  "首次": "First seen",
+  "网站": "Website",
+  "在浏览器中访问的 AI 网站": "AI websites visited in the browser",
+  "下次启动后自动检查": "Checked automatically after the next launch",
+  "尚无确认的 AI 网站": "No confirmed AI websites yet",
+  "已确认的 AI 网站": "Confirmed AI websites",
+  "没有发现相关插件或技能": "No related plugins or Skills found",
+  "这不表示应用没有其他能力，只是当前本机清点没有找到对应内容。":
+    "This does not mean the app has no other capabilities; the local inventory simply found no matching items.",
+  "这里只显示浏览器流量结构已经确认的 AI 服务。仅访问域名不会被当作 AI 使用，也不会把同一公司域名下的其他网站混进来。":
+    "Only AI services confirmed from browser traffic structure appear here. A domain visit alone is not treated as AI use, and unrelated sites under the same company domain are not included.",
+  "Guard 已在本机完成 AI 消息识别和本地规则检查，然后直接访问目标服务；当前管理平台不可达，平台侧综合判断暂不可用。管理平台不可达不代表没有进行识别，也不等于已经发生风险。":
+    "Guard identified AI messages and completed local rule checks on this device before connecting directly to the destination. Comprehensive management analysis is temporarily unavailable, but local identification still ran and this does not mean a risk occurred.",
+  "会持续检查本机": "continuously checks this device's",
+  "目前没有发现需要你处理的安全事项": "No security items currently require your action",
+  "目前没有发现需要你处理的安全问题": "No security issues currently require your action",
+  "这是指当前已经完成检查和清点的范围内没有待处理问题，不代表任何情况下都绝对安全。":
+    "This applies to checks and inventory that have completed; it does not guarantee safety in every situation.",
+  "保护范围内没有保护缺口、未完整检查的连接或待确认的扫描线索":
+    "No protection gaps, incomplete connections, or scan findings need review in the covered scope",
+  "继续正常使用即可。新的可疑结果、未检查连接或扫描问题会显示在这里。":
+    "Keep working normally. New findings, unchecked connections, and scan issues will appear here.",
+  "应用标识": "App identity",
+  "按当前决策筛选": "Filter by current decision",
+  "按网络类型筛选": "Filter by network type",
+  "快速检查": "Quick check",
+  "根证书指纹": "Root certificate fingerprint",
+  "系统信任正常": "System trust is healthy",
+  "已受信任": "Trusted",
+  "系统 SSL 信任已通过": "System SSL trust verified",
+  "MITM 证书": "MITM certificate",
+  "终端 MITM 根证书已受系统信任。":
+    "The terminal MITM root certificate is trusted by the system.",
+  "终端 MITM 根证书信任检查未通过。":
+    "The terminal MITM root certificate did not pass the system trust check.",
+  "尚未配置管理平台连接；当前以独立模式运行，本地保护不受影响。":
+    "No management platform connection is configured. The terminal is running in standalone mode and local protection remains active.",
+  "保护当前已暂停；恢复保护后再检查连接。":
+    "Protection is paused. Resume protection before checking the connection.",
+  "本机检查通道尚未就绪，请稍后重试或到“连接与修复”查看原因。":
+    "The local inspection path is not ready. Try again later or review the reason under Connections and repair.",
+  "安全连接已记录完整过程": "The secure connection recorded the full process",
+  "安全连接正在记录过程": "The secure connection is recording the process",
+  "独立保护运行中": "Independent protection active",
+  "未连接管理平台；本机继续接管业务 TCP、识别 AI 与非 AI 会话，不能取得明文的协议立即从本机回源。":
+    "No management platform is connected. This device continues intercepting business TCP and identifying AI and non-AI sessions; protocols without readable content fall back locally.",
+  "豆包专业版": "Doubao Pro",
+  "发现": "Discovered",
+  "个对象": "objects",
+  "个域名": "domains",
+  "个域名 ·": "domains ·",
+  "次": "requests",
+  "企业微信": "WeCom",
+  "应用标识 ·": "App identity ·",
+  "域名决策": "Domain decision",
+  "项等待": " awaiting",
+  "可信": "Trusted",
+  "终端 MITM 根证书已受系统信任，流量可通过本地 MITM 正常检查。":
+    "The terminal MITM root certificate is trusted by the system, so traffic can be inspected normally through local MITM.",
 };
 
 export function translateText(value: string, locale: AppLocale): string {

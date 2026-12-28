@@ -10,6 +10,7 @@ export type ReproxyResult = {
   inspected: number;
   matched: number;
   reset: number;
+  unsupported?: number;
   network_services: number;
   targets?: string[];
   errors?: string[];

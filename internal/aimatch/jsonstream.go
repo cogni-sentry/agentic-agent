@@ -118,9 +118,6 @@ func normalizeJSONContent(path string) (*normalizedContentFile, error) {
 	if err := stream.writer.Flush(); err != nil {
 		return nil, err
 	}
-	if err := output.Sync(); err != nil {
-		return nil, err
-	}
 	stream.applyMetadataRoles()
 	normalized.units = append(normalized.units, stream.units...)
 	normalized.metadata = stream.metadata

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   completeMacOSAccessOnboarding,
   configureUpstream,
+  guardErrorMessage,
   guardRequest,
   isTauri,
   localConversationWatchState,
@@ -447,7 +448,7 @@ export default function App() {
       notify(success, "success");
       await refresh();
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause), "error");
+      notify(guardErrorMessage(cause), "error");
     } finally {
       setBusy(false);
     }
@@ -488,7 +489,7 @@ export default function App() {
       }
       notify(`已完善保护：${gaps.apps.length} 个应用`, "success");
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause), "error");
+      notify(guardErrorMessage(cause), "error");
     } finally {
       await refresh();
       setBusy(false);
@@ -499,10 +500,16 @@ export default function App() {
     setBusy(true);
     try {
       const result = await guardRequest<ReproxyResult>("/api/reproxy", "POST");
-      notify(`已重新检查 ${result.reset} 条现有连接，共检查 ${result.inspected} 条`, "success");
+      const unsupported = result.unsupported || 0;
+      notify(
+        unsupported > 0
+          ? `已检查 ${result.inspected} 条现有连接，其中 ${result.matched} 条需要重新连接；macOS 不允许强制中断其中 ${unsupported} 条，关闭并重新打开对应应用后新连接会接受检查`
+          : `已重新检查 ${result.reset} 条现有连接，共检查 ${result.inspected} 条`,
+        "success",
+      );
       await refresh();
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause), "error");
+      notify(guardErrorMessage(cause), "error");
     } finally {
       setBusy(false);
     }
