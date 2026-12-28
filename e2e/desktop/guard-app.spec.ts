@@ -614,6 +614,30 @@ test("security center explains regex, skill, and management platform results tog
     .toContainText("首次检查尚未完成");
 });
 
+test("new actionable alerts pop up in the bottom-right and are not repeated", async ({ page }) => {
+  await page.goto("/");
+  const toast = page.getByTestId("security-alert-toast");
+  await expect(toast).toHaveCount(1);
+  await expect(toast).toContainText("新告警");
+  await expect(toast).toContainText(/高风险线索|需要确认/);
+
+  const box = await toast.boundingBox();
+  const viewport = page.viewportSize();
+  expect(box).not.toBeNull();
+  expect(viewport).not.toBeNull();
+  expect(viewport!.width - (box!.x + box!.width)).toBeLessThanOrEqual(24);
+  expect(viewport!.height - (box!.y + box!.height)).toBeLessThanOrEqual(24);
+
+  await toast.getByRole("button", { name: "查看告警" }).click();
+  await expect(page).toHaveURL(/\/security\?alert=/);
+  await expect(page.getByTestId("page-security-alert-detail")).toBeVisible();
+
+  await page.reload();
+  await expect(page.locator("main")).toBeVisible();
+  await page.waitForTimeout(5500);
+  await expect(page.getByTestId("security-alert-toast")).toHaveCount(0);
+});
+
 test("security findings paginate, search, and filter without losing context", async ({ page, request }) => {
   const response = await request.get("http://127.0.0.1:18091/api/snapshot");
   const snapshot = await response.json();

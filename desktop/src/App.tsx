@@ -16,9 +16,20 @@ import {
   setAlertDisposition,
   type AlertDisposition,
 } from "./alertDispositions";
+import {
+  actionableAlertFindings,
+  readAlertNotificationIDs,
+  rememberAlertNotificationIDs,
+  saveAlertNotificationIDs,
+  unseenAlertFindings,
+} from "./alertNotifications";
 import { consumerProtectionState, recommendedProtection } from "./consumer";
 import { securityNavigationCount } from "./securityOverview";
-import type { SecurityFinding } from "./securityCenter";
+import {
+  securityCenter,
+  securityLevelLabel,
+  type SecurityFinding,
+} from "./securityCenter";
 import { formatTime } from "./lib";
 import type { Asset, ReproxyResult, Snapshot } from "./types";
 import { useGuard } from "./useGuard";
@@ -46,7 +57,15 @@ type RuntimeView = "agents" | "sessions";
 type ConsumerPage = "home" | "security" | "activity" | "apps";
 type AdvancedPage = "overview" | "alerts" | "assets" | "runtime" | "policy" | "external" | "diagnostics";
 type AppArea = "consumer" | "advanced";
-type Toast = { id: number; message: string; tone: "success" | "error" };
+type Toast = {
+  id: number;
+  message: string;
+  tone: "success" | "error" | "alert";
+  title?: string;
+  severity?: "high" | "medium";
+  actionLabel?: string;
+  onAction?: () => void;
+};
 
 const consumerNav: Array<{ id: ConsumerPage; label: string; icon: string }> = [
   { id: "home", label: "首页", icon: "M4 11.5L12 5l8 6.5V20h-5v-6H9v6H4z" },
@@ -116,6 +135,7 @@ export default function App() {
   const [runtimeAsset, setRuntimeAsset] = useState("");
   const [selectedAlertId, setSelectedAlertId] = useState(alertIDForLocation);
   const [alertDispositions, setAlertDispositions] = useState(readAlertDispositions);
+  const [notifiedAlertIDs, setNotifiedAlertIDs] = useState(readAlertNotificationIDs);
   const [theme, setTheme] = useState(() => localStorage.getItem("agenticguard-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
   const [locale, setLocaleState] = useState<AppLocale>(() => readLocale());
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -315,10 +335,14 @@ export default function App() {
     };
   }, [macOSAccess.deferScan, macOSAccess.pending, refresh, userScanRequest]);
 
+  const dismissToast = (id: number) => {
+    setToasts(current => current.filter(item => item.id !== id));
+  };
+
   const notify = (message: string, tone: "success" | "error" = "success") => {
     const id = Date.now() + Math.random();
     setToasts(current => [...current, { id, message, tone }]);
-    window.setTimeout(() => setToasts(current => current.filter(item => item.id !== id)), 4500);
+    window.setTimeout(() => dismissToast(id), 4500);
   };
 
   const syncPath = (
@@ -357,6 +381,41 @@ export default function App() {
     setSelectedAlertId(finding.id);
     syncPath("consumer", "security", advancedPage, finding.id);
   };
+
+  useEffect(() => {
+    if (!visibleSnapshot) return;
+    const freshAlerts = unseenAlertFindings(
+      actionableAlertFindings(securityCenter(visibleSnapshot).findings),
+      notifiedAlertIDs,
+    );
+    if (!freshAlerts.length) return;
+
+    const nextNotifiedIDs = rememberAlertNotificationIDs(notifiedAlertIDs, freshAlerts);
+    setNotifiedAlertIDs(nextNotifiedIDs);
+    saveAlertNotificationIDs(nextNotifiedIDs);
+
+    const primary = freshAlerts[0];
+    const toastID = Date.now() + Math.random();
+    const message = freshAlerts.length === 1
+      ? primary.title
+      : `${primary.title}；另有 ${freshAlerts.length - 1} 条新告警`;
+    setToasts(current => [
+      ...current.filter(item => item.tone !== "alert"),
+      {
+        id: toastID,
+        tone: "alert",
+        title: "新告警",
+        message,
+        severity: primary.level === "high" ? "high" : "medium",
+        actionLabel: "查看告警",
+        onAction: () => {
+          dismissToast(toastID);
+          openSecurityAlert(primary);
+        },
+      },
+    ]);
+    window.setTimeout(() => dismissToast(toastID), 12_000);
+  }, [notifiedAlertIDs, visibleSnapshot]);
 
   const closeSecurityAlert = () => {
     setSelectedAlertId("");
@@ -779,7 +838,43 @@ export default function App() {
       </main>
 
       <div className="toast-stack" aria-live="polite">
-        {toasts.map(toast => <div key={toast.id} className={`toast toast-${toast.tone}`}>{toast.message}</div>)}
+        {toasts.map(toast => {
+          const alertToast = toast.tone === "alert";
+          return (
+            <div
+              key={toast.id}
+              className={`toast toast-${toast.tone}${toast.severity ? ` toast-alert-${toast.severity}` : ""}${alertToast ? " toast-actionable" : ""}`}
+              role={alertToast ? "alert" : "status"}
+              data-testid={alertToast ? "security-alert-toast" : undefined}
+            >
+              <div className="toast-copy">
+                {toast.title ? (
+                  <div className="toast-alert-heading">
+                    <span>{securityLevelLabel(toast.severity || "medium")}</span>
+                    <strong>{toast.title}</strong>
+                  </div>
+                ) : null}
+                <span>{toast.message}</span>
+              </div>
+              {toast.actionLabel && toast.onAction ? (
+                <button type="button" className="toast-action" onClick={toast.onAction}>
+                  {toast.actionLabel}
+                </button>
+              ) : null}
+              {alertToast ? (
+                <button
+                  type="button"
+                  className="toast-dismiss"
+                  aria-label="关闭告警弹窗"
+                  title="关闭告警弹窗"
+                  onClick={() => dismissToast(toast.id)}
+                >
+                  ×
+                </button>
+              ) : null}
+            </div>
+          );
+        })}
       </div>
       {macOSAccess.pending && macOSAccessDialogOpen ? (
         <MacOSAccessDialog
