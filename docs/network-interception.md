@@ -93,6 +93,20 @@ Provider、协议（HTTP 模型 API、MCP、A2A、Embedding、WebSocket）、进
 展示分类原因、本地路由和流量；因策略直连或客户端证书拒绝而产生的历史 bypass
 仍单独标记，但不会基于非 AI 结论缓存整台主机。
 
+## QUIC 与原生客户端覆盖
+
+当前 macOS PF、Linux eBPF/nftables 和 Windows WinDivert 主路径接管的是 TCP。
+原生 AI 客户端可能通过 UDP/443 使用 QUIC/HTTP3 承载模型请求，因此“看到控制接口、
+历史接口或普通 HTTPS 流量”不等于模型对话已经进入 MITM。
+
+Guard 不默认阻断 UDP/443，也不使用全局丢包强迫客户端改走 TCP。QUIC 无法检查时，
+业务继续沿原网络路径联网，传输状态必须如实显示，并由本地历史适配器在不重复 MITM
+内容的前提下回退。需要完整模型覆盖的终端必须启用本地 QUIC MITM；显式开启、健康检查
+失败自动恢复原网络的受管 TCP 代理只能作为受控过渡模式。
+
+原生豆包的应用身份归并、传输状态、受管 TCP 代理、QUIC MITM 范围、实施顺序和验收门禁
+见[原生豆包 QUIC 对话覆盖整改方案](doubao-quic-coverage.md)。
+
 ## macOS
 
 - PF 把业务 TCP 的目标端口 `1:65535` 重定向到回环桥；完整审核规则不得增加
