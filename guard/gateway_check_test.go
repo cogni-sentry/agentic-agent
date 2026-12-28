@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -129,14 +130,28 @@ func TestCheckGatewayMTLS(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	err := checkGatewayMTLS(context.Background(), gatewayCheckOptions{
-		Gateway:    server.Listener.Addr().String(),
-		ServerName: "localhost",
-		CAFile:     caPath,
-		ClientCert: certPath,
-		ClientKey:  keyPath,
-		Timeout:    2 * time.Second,
-	})
+	var err error
+	// Windows can return a transient loopback dial error while other package
+	// tests are starting. Retry only TCP dial failures; TLS and HTTP checks
+	// must still fail on their first real error.
+	for attempt := 0; attempt < 5; attempt++ {
+		err = checkGatewayMTLS(context.Background(), gatewayCheckOptions{
+			Gateway:    server.Listener.Addr().String(),
+			ServerName: "localhost",
+			CAFile:     caPath,
+			ClientCert: certPath,
+			ClientKey:  keyPath,
+			Timeout:    10 * time.Second,
+		})
+		if err == nil {
+			break
+		}
+		var operationError *net.OpError
+		if !errors.As(err, &operationError) || operationError.Op != "dial" {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * 100 * time.Millisecond)
+	}
 	if err != nil {
 		t.Fatalf("mTLS gateway check failed: %v", err)
 	}

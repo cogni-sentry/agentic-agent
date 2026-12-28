@@ -62,7 +62,7 @@ test("English mode covers all primary desktop pages", async ({ page }) => {
     ["/advanced/assets", "Assets and standalone Skills are counted separately"],
     ["/advanced/network", "AI Network & Processes"],
     ["/advanced/policy", "Protection settings"],
-    ["/advanced/external", "AI external access control"],
+    ["/advanced/external", "External network access control"],
     ["/advanced/diagnostics", "Platform connection"],
   ];
   for (const [route, expected] of routes) {

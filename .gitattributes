@@ -1,0 +1,5 @@
+# POSIX shell scripts and Makefile recipes require LF on Windows checkouts.
+.gitattributes text eol=lf
+*.sh text eol=lf
+Makefile text eol=lf
+internal/aimatchbridge/testdata/aimatch_rule_regression.json text eol=lf

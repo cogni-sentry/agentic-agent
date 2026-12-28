@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -44,12 +46,14 @@ func TestUploadADRBatchMetadata(t *testing.T) {
 		healthClient: server.Client(),
 		healthURL:    server.URL + "/healthz",
 	}
-	receipt, err := proxy.UploadADRBatch(context.Background(), protocol.ADRBatchMetadata{
-		BatchID: "batch-1", TerminalID: "terminal-1", Host: "host-1",
-		EventCount: 2, UncompressedBytes: 100, CompressedBytes: int64(len(payload)),
-		SHA256:    "0000000000000000000000000000000000000000000000000000000000000000",
-		StartedAt: now.Add(-3 * time.Second), EndedAt: now,
-	}, path)
+	receipt, err := uploadADRBatchWithTransientRetry(func() (protocol.ADRBatchReceipt, error) {
+		return proxy.UploadADRBatch(context.Background(), protocol.ADRBatchMetadata{
+			BatchID: "batch-1", TerminalID: "terminal-1", Host: "host-1",
+			EventCount: 2, UncompressedBytes: 100, CompressedBytes: int64(len(payload)),
+			SHA256:    "0000000000000000000000000000000000000000000000000000000000000000",
+			StartedAt: now.Add(-3 * time.Second), EndedAt: now,
+		}, path)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,15 +88,40 @@ func TestUploadSysmonBatchUsesRuntimeEndpoint(t *testing.T) {
 		healthClient: server.Client(),
 		healthURL:    server.URL + "/healthz",
 	}
-	receipt, err := proxy.UploadADRBatch(context.Background(), protocol.ADRBatchMetadata{
-		BatchID: "batch-sysmon", TerminalID: "terminal-1",
-		Collector: "sysmon", Platform: "windows", CollectorVersion: "15.22.0.0",
-		CompressedBytes: int64(len("zstd-payload")),
-	}, path)
+	receipt, err := uploadADRBatchWithTransientRetry(func() (protocol.ADRBatchReceipt, error) {
+		return proxy.UploadADRBatch(context.Background(), protocol.ADRBatchMetadata{
+			BatchID: "batch-sysmon", TerminalID: "terminal-1",
+			Collector: "sysmon", Platform: "windows", CollectorVersion: "15.22.0.0",
+			CompressedBytes: int64(len("zstd-payload")),
+		}, path)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if receipt.BatchID != "batch-sysmon" || receipt.Events != 1 {
 		t.Fatalf("receipt = %#v", receipt)
 	}
+}
+
+func uploadADRBatchWithTransientRetry(
+	upload func() (protocol.ADRBatchReceipt, error),
+) (protocol.ADRBatchReceipt, error) {
+	var receipt protocol.ADRBatchReceipt
+	var err error
+	// Only retry transient Windows loopback dial failures. Upload status,
+	// authentication, and protocol errors must never be retried or hidden.
+	for attempt := 0; attempt < 5; attempt++ {
+		receipt, err = upload()
+		if err == nil {
+			return receipt, nil
+		}
+		var operationError *net.OpError
+		if !errors.As(err, &operationError) || operationError.Op != "dial" {
+			return receipt, err
+		}
+		if attempt < 4 {
+			time.Sleep(time.Duration(attempt+1) * 150 * time.Millisecond)
+		}
+	}
+	return receipt, err
 }

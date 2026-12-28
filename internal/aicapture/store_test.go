@@ -118,8 +118,12 @@ func TestStoreWriteNeverPrunesTheJustPublishedCapture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Open(capture.ID); err != nil {
+	captureFile, err := store.Open(capture.ID)
+	if err != nil {
 		t.Fatalf("just-published complete capture was pruned: %v", err)
+	}
+	if err := captureFile.Close(); err != nil {
+		t.Fatalf("close just-published complete capture: %v", err)
 	}
 	for _, path := range paths {
 		if _, err := os.Stat(path); err != nil {

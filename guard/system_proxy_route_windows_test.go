@@ -9,30 +9,30 @@ import (
 	"time"
 )
 
-func TestWindowsProxyBypassMatchesResolvedPrivateAddress(t *testing.T) {
+func TestWindowsProxyBypassMatchesResolvedDestination(t *testing.T) {
 	patterns := parseWindowsProxyBypassPatterns(
-		"localhost;127.*;192.168.*;10.*;<local>",
+		"localhost;127.*;198.51.100.*;203.0.113.0/24;<local>",
 	)
 	if !windowsProxyBypassMatchesHost(
 		"chat.deepseek.com",
 		"203.0.113.181:443",
 		patterns,
 	) {
-		t.Fatal("10.* proxy bypass did not match the resolved VPN destination")
+		t.Fatal("CIDR proxy bypass did not match the resolved destination")
 	}
 	if windowsProxyBypassMatchesHost(
 		"chat.deepseek.com",
-		"203.0.113.114:443",
+		"192.0.2.114:443",
 		patterns,
 	) {
-		t.Fatal("public destination unexpectedly matched the private-address bypass")
+		t.Fatal("unrelated destination unexpectedly matched the configured bypass")
 	}
 	if !windowsProxyBypassMatchesHost(
 		"",
-		"203.0.113.221:443",
+		"198.51.100.221:443",
 		patterns,
 	) {
-		t.Fatal("IP-only native bypass did not match the resolved private destination")
+		t.Fatal("IP-only native bypass did not match the configured wildcard")
 	}
 }
 

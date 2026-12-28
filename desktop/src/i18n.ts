@@ -669,6 +669,7 @@ const exactTranslations: Record<string, string> = {
   "查看范围": "View scope",
   "告警队列": "Alert queue",
   "当前筛选条件": "Current filters",
+  "按当前筛选读取会话": "Loading sessions for the current filters",
   "已完成检查没有形成待处置事项，尚未完成的检查会单独列出。没有告警不等于所有检查都已覆盖。":
     "Completed checks did not create anything for review. Unfinished checks are listed separately; no alerts does not mean every check is covered.",
   "当前检查覆盖": "Current check coverage",

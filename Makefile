@@ -4,6 +4,12 @@ AGENTICGUARD_VERSION ?= $(shell cat packaging/macos/VERSION)
 DOCKER_BUILD_ARGS ?=
 DOCKER_OUTPUT_DIR ?= $(CURDIR)/dist
 
+ifeq ($(OS),Windows_NT)
+PACKAGE_BASH := $(dir $(SHELL))bash.exe
+else
+PACKAGE_BASH := bash
+endif
+
 .PHONY: build build-linux-bpf build-guard-linux build-windows \
 	test test-linux test-windows test-race test-desktop desktop-install desktop-build \
 	desktop-test desktop-e2e desktop-package package package-linux package-windows \
@@ -79,13 +85,13 @@ desktop-package:
 	cd desktop && PATH="$$HOME/.cargo/bin:$$PATH" npm run tauri:app
 
 package:
-	PLATFORM='$(PLATFORM)' ./scripts/package.sh
+	PLATFORM='$(PLATFORM)' "$(PACKAGE_BASH)" ./scripts/package.sh
 
 package-linux:
 	./scripts/package.sh --platform linux
 
 package-windows:
-	./scripts/package.sh --platform windows
+	"$(PACKAGE_BASH)" ./scripts/package.sh --platform windows
 
 package-macos:
 	./packaging/macos/build-pkg.sh

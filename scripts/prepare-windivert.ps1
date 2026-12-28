@@ -16,17 +16,33 @@ if (-not $OutputDirectory) {
     $OutputDirectory = Join-Path $root '.gotmp\windivert'
 }
 $OutputDirectory = [System.IO.Path]::GetFullPath($OutputDirectory)
+$cacheDirectory = Join-Path $root ".gotmp\windivert-$version"
+$cachedArchive = Join-Path $cacheDirectory $archiveName
 $work = Join-Path ([System.IO.Path]::GetTempPath()) (
     "agenticguard-windivert-$([System.Guid]::NewGuid().ToString('N'))")
 
 try {
     New-Item -ItemType Directory -Path $work -Force | Out-Null
-    $archive = Join-Path $work $archiveName
-    Invoke-WebRequest -Uri $downloadUrl -OutFile $archive
-
-    $actualSha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actualSha256 -ne $expectedSha256) {
-        throw "WinDivert archive SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+    New-Item -ItemType Directory -Path $cacheDirectory -Force | Out-Null
+    $archive = ''
+    if (Test-Path -LiteralPath $cachedArchive -PathType Leaf) {
+        $cachedSha256 = (Get-FileHash -LiteralPath $cachedArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($cachedSha256 -eq $expectedSha256) {
+            $archive = $cachedArchive
+            Write-Host "Reusing verified WinDivert $version archive"
+        } else {
+            Write-Warning 'Cached WinDivert archive checksum mismatch; downloading a fresh copy'
+        }
+    }
+    if (-not $archive) {
+        $downloadedArchive = Join-Path $work $archiveName
+        Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadedArchive
+        $actualSha256 = (Get-FileHash -LiteralPath $downloadedArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualSha256 -ne $expectedSha256) {
+            throw "WinDivert archive SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+        }
+        Copy-Item -LiteralPath $downloadedArchive -Destination $cachedArchive -Force
+        $archive = $cachedArchive
     }
 
     $expanded = Join-Path $work 'expanded'

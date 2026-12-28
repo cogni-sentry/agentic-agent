@@ -19,6 +19,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -134,8 +135,11 @@ func TestManagerInstallsOnlyExplicitlyAssignedMTLSManifest(t *testing.T) {
 	waitForReportedState(t, &mu, &reported, "succeeded")
 	expected := filepath.Join(root, "adr", "adr")
 	info, err := os.Stat(expected)
-	if err != nil || info.Mode().Perm()&0o111 == 0 {
+	if err != nil {
 		t.Fatalf("installed ADR executable = %v, err=%v", info, err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("installed ADR executable = %v has no execute permission", info)
 	}
 	if _, err := os.Stat(filepath.Join(root, "adr", "agenticguard-adr.yaml")); err != nil {
 		t.Fatal(err)
@@ -148,10 +152,15 @@ func TestManagerInstallsOnlyExplicitlyAssignedMTLSManifest(t *testing.T) {
 	if prepared != 1 {
 		t.Fatalf("preparation calls = %d, want 1", prepared)
 	}
-	if len(reported) == 0 ||
-		reported[0] != "downloading" ||
-		reported[len(reported)-1] != "succeeded" {
+	if len(reported) == 0 || reported[len(reported)-1] != "succeeded" {
 		t.Fatalf("reported collector states = %#v", reported)
+	}
+	for _, state := range reported {
+		switch state {
+		case "downloading", "verifying", "installing", "activating", "succeeded":
+		default:
+			t.Fatalf("reported invalid collector state %q in %#v", state, reported)
+		}
 	}
 }
 

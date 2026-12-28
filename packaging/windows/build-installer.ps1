@@ -42,7 +42,7 @@ if (-not $WinDivertDirectory) {
     foreach ($candidate in @(
         (Join-Path $root 'bin'),
         (Join-Path $root 'WinDivert'),
-        (Join-Path $root '.gotmp\windows-package-stage\bin')
+        (Join-Path $root '.gotmp\windivert')
     )) {
         if (Test-Path -LiteralPath (Join-Path $candidate 'WinDivert.dll') -PathType Leaf) {
             $WinDivertDirectory = $candidate
@@ -50,9 +50,15 @@ if (-not $WinDivertDirectory) {
         }
     }
 }
-if (-not $WinDivertDirectory -or
-    -not (Test-Path -LiteralPath $WinDivertDirectory -PathType Container)) {
-    throw 'WinDivert_Directory is required; pass -WinDivertDirectory or set AGENTICGUARD_WINDIVERT_DIR'
+if (-not $WinDivertDirectory) {
+    $preparedWinDivert = Join-Path $root '.gotmp\windivert'
+    Write-Host '[package] Preparing pinned WinDivert 2.2.2 runtime'
+    & (Join-Path $root 'scripts\prepare-windivert.ps1') `
+        -OutputDirectory $preparedWinDivert
+    $WinDivertDirectory = $preparedWinDivert
+}
+if (-not (Test-Path -LiteralPath $WinDivertDirectory -PathType Container)) {
+    throw 'WinDivert directory does not exist; pass -WinDivertDirectory or set AGENTICGUARD_WINDIVERT_DIR'
 }
 $WinDivertDirectory = (Resolve-Path -LiteralPath $WinDivertDirectory).Path
 $WinDivertRuntimeFiles = @('WinDivert.dll', 'WinDivert64.sys')

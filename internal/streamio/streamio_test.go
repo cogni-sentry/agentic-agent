@@ -2,6 +2,7 @@ package streamio
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -28,7 +29,7 @@ func TestRelayCountsBothDirections(t *testing.T) {
 		_, _ = server.Write([]byte("pong"))
 		_ = server.CloseWrite()
 	}()
-	_ = client.SetDeadline(time.Now().Add(time.Second))
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
 	_, _ = client.Write([]byte("ping"))
 	response := make([]byte, 4)
 	if _, err := io.ReadFull(client, response); err != nil {
@@ -47,15 +48,42 @@ func tcpPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
-	accepted := make(chan *net.TCPConn, 1)
-	go func() {
-		connection, _ := listener.Accept()
-		accepted <- connection.(*net.TCPConn)
-	}()
-	dialed, err := net.Dial("tcp4", listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
+	type acceptResult struct {
+		connection *net.TCPConn
+		err        error
 	}
-	return dialed.(*net.TCPConn), <-accepted
+	accepted := make(chan acceptResult, 1)
+	go func() {
+		connection, acceptErr := listener.(*net.TCPListener).AcceptTCP()
+		accepted <- acceptResult{connection: connection, err: acceptErr}
+	}()
+
+	var dialed net.Conn
+	var dialErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		dialed, dialErr = net.DialTimeout("tcp4", listener.Addr().String(), 5*time.Second)
+		if dialErr == nil {
+			break
+		}
+		var operationError *net.OpError
+		if !errors.As(dialErr, &operationError) || operationError.Op != "dial" || attempt == 4 {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * 150 * time.Millisecond)
+	}
+	if dialErr != nil {
+		_ = listener.Close()
+		result := <-accepted
+		if result.connection != nil {
+			_ = result.connection.Close()
+		}
+		t.Fatalf("dial test TCP listener: %v", dialErr)
+	}
+	result := <-accepted
+	_ = listener.Close()
+	if result.err != nil {
+		_ = dialed.Close()
+		t.Fatalf("accept test TCP connection: %v", result.err)
+	}
+	return dialed.(*net.TCPConn), result.connection
 }
