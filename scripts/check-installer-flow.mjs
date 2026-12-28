@@ -192,7 +192,8 @@ requireText(
   "'/UNINSTALL'",
   "Windows installer uninstall mode documentation",
 );
-const windowsInstallerE2E = read("e2e/windows/installer-mode-e2e.ps1");
+const windowsInstallerE2E = read("e2e/windows/installer-mode-e2e.ps1")
+  .replace(/\r\n/g, "\n");
 requireText(
   "e2e/windows/installer-mode-e2e.ps1",
   windowsInstallerE2E,
