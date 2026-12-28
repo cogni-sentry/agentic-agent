@@ -146,6 +146,28 @@ function Get-CAThumbprints {
 function Test-GuardProxyString([string]$value) {
     return $value -match '(?i)(127\.0\.0\.1|localhost):18080'
 }
+function Get-TemporaryProductPaths {
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+    if (-not (Test-Path -LiteralPath $tempRoot -PathType Container)) {
+        return @()
+    }
+    # Only remove paths with product-owned names directly under the user's
+    # temporary directory. Never use a broad AgenticGuard* recursive wildcard.
+    return @(Get-ChildItem -LiteralPath $tempRoot -Force -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.Name -match (
+                '^(?i:agenticguard-(ai-captures|deepskills-cache|sysmon-download|' +
+                'credentials-[0-9a-f-]+|skill-cache-.*|windivert-[0-9a-f]+|' +
+                'export-.*|indexeddb-.*)|' +
+                'AgenticGuard-installer-uninstall\.log|' +
+                'agenticguard-uninstall-[0-9a-f]+\.(exe|log))$') -and
+            [string]::Equals(
+                [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($_.FullName)),
+                $tempRoot,
+                [StringComparison]::OrdinalIgnoreCase)
+        } |
+        ForEach-Object { [IO.Path]::GetFullPath($_.FullName) })
+}
 
 $tasks = @()
 if (-not $KeepSteerTask) {
@@ -165,6 +187,7 @@ foreach ($directory in @(
 )) {
     if ($directory) { [void]$installDirs.Add([IO.Path]::GetFullPath($directory)) }
 }
+$temporaryProductPaths = @(Get-TemporaryProductPaths)
 
 $firewallRules = @()
 try { $firewallRules = @(Get-NetFirewallRule -Group 'AgenticGuard' -ErrorAction SilentlyContinue) } catch { }
@@ -233,6 +256,7 @@ if ($DryRun) {
     Write-Step ("  若 SSL_CERT_DIR 包含托管目录，则" + $(if ($sslDirOriginal) { "恢复为 $sslDirOriginal" } else { '清除' }))
     Write-Step ("  若 SSL_CERT_FILE 指向托管 bundle，则" + $(if ($sslFileOriginal) { "恢复为 $sslFileOriginal" } else { '清除' }))
     Write-Step ("  删除目录：" + $(if (-not $KeepFiles) { ($installDirs -join ', ') } else { '按参数保留' }))
+    Write-Step ("  删除临时缓存与日志：" + $(if (-not $KeepFiles -and $temporaryProductPaths.Count) { ($temporaryProductPaths -join ', ') } else { '无/按参数保留' }))
     return
 }
 
@@ -632,6 +656,15 @@ if (-not $KeepFiles) {
             Add-CleanupError ("删除目录 " + $directory) $_
         }
     }
+    foreach ($temporaryPath in $temporaryProductPaths) {
+        if (-not (Test-Path -LiteralPath $temporaryPath)) { continue }
+        try {
+            Write-Step ("删除临时缓存或日志 " + $temporaryPath)
+            Remove-Item -LiteralPath $temporaryPath -Recurse -Force -ErrorAction Stop
+        } catch {
+            Add-CleanupError ("删除临时缓存或日志 " + $temporaryPath) $_
+        }
+    }
 }
 
 Start-Sleep -Milliseconds 500
@@ -656,6 +689,7 @@ $residualProcesses = @(
     $residualWatchdogs
 )
 $residualDirs = if ($KeepFiles) { @() } else { @($installDirs | Where-Object { Test-Path -LiteralPath $_ }) }
+$residualTemporaryPaths = if ($KeepFiles) { @() } else { @(Get-TemporaryProductPaths) }
 $residualRegistry = @($registryRoots | Where-Object { Test-Path $_ } | Select-Object -Unique)
 $residualRules = @()
 try { $residualRules = @(Get-NetFirewallRule -Group 'AgenticGuard' -ErrorAction SilentlyContinue) } catch { }
@@ -667,6 +701,7 @@ foreach ($check in @(
     @{ Name = '服务'; Items = $residualServices },
     @{ Name = 'guard/Desktop/看门狗进程'; Items = $residualProcesses },
     @{ Name = '安装目录'; Items = $residualDirs },
+    @{ Name = '临时缓存或日志'; Items = $residualTemporaryPaths },
     @{ Name = '注册表'; Items = $residualRegistry },
     @{ Name = '防火墙规则'; Items = $residualRules },
     @{ Name = 'NODE_EXTRA_CA_CERTS'; Items = @($residualNodeCA | Where-Object {

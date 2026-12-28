@@ -142,6 +142,82 @@ requireText(
   "不会请求 macOS 式完全磁盘访问或逐个文件夹权限",
   "Windows authorization guidance",
 );
+requireText(
+  "packaging/windows/installer.nsi.in",
+  normalizedWindowsInstaller,
+  "Page custom ModePageCreate ModePageLeave",
+  "Windows installer install/uninstall mode selection page",
+);
+requireBefore(
+  "packaging/windows/installer.nsi.in",
+  normalizedWindowsInstaller,
+  "Page custom ModePageCreate ModePageLeave",
+  "!insertmacro MUI_PAGE_WELCOME",
+  "Windows mode selection must appear before the installation pages",
+);
+requireText(
+  "packaging/windows/installer.nsi.in",
+  normalizedWindowsInstaller,
+  '"/UNINSTALL"',
+  "Windows silent installer uninstall switch",
+);
+requirePattern(
+  "packaging/windows/installer.nsi.in",
+  normalizedWindowsInstaller,
+  /\$\{If\} \$InstallMode == "uninstall"\s+Return/,
+  "Windows uninstall mode must bypass installation credential requirements",
+);
+requireText(
+  "packaging/windows/installer.nsi.in",
+  normalizedWindowsInstaller,
+  "$PLUGINSDIR\\installer-uninstall\\packaging\\windows\\uninstall-package.ps1",
+  "Windows installer uninstall mode must run the current package uninstaller",
+);
+requireText(
+  "packaging/windows/installer.nsi.in",
+  normalizedWindowsInstaller,
+  'File "${SOURCE_DIR}\\scripts\\uninstall-windows.ps1"',
+  "Windows installer uninstall mode must embed the current complete cleanup script",
+);
+requireText(
+  "packaging/windows/installer.nsi.in",
+  normalizedWindowsInstaller,
+  'File "${SOURCE_DIR}\\scripts\\undeploy-windows.ps1"',
+  "Windows installer uninstall mode must embed the complete undeploy implementation",
+);
+const windowsPackagingReadme = read("packaging/windows/README.md");
+requireText(
+  "packaging/windows/README.md",
+  windowsPackagingReadme,
+  "'/UNINSTALL'",
+  "Windows installer uninstall mode documentation",
+);
+const windowsInstallerE2E = read("e2e/windows/installer-mode-e2e.ps1");
+requireText(
+  "e2e/windows/installer-mode-e2e.ps1",
+  windowsInstallerE2E,
+  "Invoke-InstallerMode INSTALL",
+  "Windows installer E2E install-mode exercise",
+);
+requireText(
+  "e2e/windows/installer-mode-e2e.ps1",
+  windowsInstallerE2E,
+  "Invoke-InstallerMode UNINSTALL",
+  "Windows installer E2E uninstall-mode exercise",
+);
+requireBefore(
+  "e2e/windows/installer-mode-e2e.ps1",
+  windowsInstallerE2E,
+  "Invoke-InstallerMode INSTALL\n    $installed = $true",
+  "Wait-ForProductReady\n\n    Invoke-InstallerMode UNINSTALL",
+  "Windows installer E2E must install before selecting its uninstall mode",
+);
+requireText(
+  "e2e/windows/installer-mode-e2e.ps1",
+  windowsInstallerE2E,
+  "WINDOWS_INSTALLER_MODE_E2E_OK",
+  "Windows installer E2E success marker",
+);
 const windowsPackage = read("packaging/windows/install-package.ps1");
 requireBefore(
   "packaging/windows/install-package.ps1",
@@ -267,6 +343,30 @@ requireText(
   undeployWindows,
   "$browserQuicPolicyState",
   "Windows uninstall must restore managed Chromium QUIC policy state",
+);
+requireText(
+  "scripts/undeploy-windows.ps1",
+  undeployWindows,
+  "function Get-TemporaryProductPaths",
+  "Windows uninstall must identify product-owned temporary caches and logs",
+);
+requireText(
+  "scripts/undeploy-windows.ps1",
+  undeployWindows,
+  "ai-captures|",
+  "Windows uninstall must remove temporary AI capture bodies",
+);
+requireText(
+  "scripts/undeploy-windows.ps1",
+  undeployWindows,
+  "credentials-[0-9a-f-]+",
+  "Windows uninstall must remove temporary credential unpack directories",
+);
+requireText(
+  "scripts/undeploy-windows.ps1",
+  undeployWindows,
+  "$residualTemporaryPaths",
+  "Windows uninstall must verify temporary product data was removed",
 );
 const windowsUninstallPackage = read("packaging/windows/uninstall-package.ps1");
 requireBefore(

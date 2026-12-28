@@ -58,7 +58,14 @@ try {
         -PkiDirectory (Join-Path $packageRoot 'gateway-pki') `
         -LogPath $effectiveLogPath
 } catch {
+    $failureDetail = if ($_.Exception) {
+        $_.Exception.Message
+    } else {
+        [string]$_
+    }
     if (Test-Path -LiteralPath $effectiveLogPath) {
+        Add-Content -LiteralPath $effectiveLogPath -Encoding UTF8 -Value (
+            '[uninstall-package] failed: ' + $failureDetail)
         Get-Content -LiteralPath $effectiveLogPath -Tail 160 |
             ForEach-Object { Write-Output $_ }
         try {
@@ -68,6 +75,8 @@ try {
                 Copy-Item -LiteralPath $effectiveLogPath -Destination $LogPath -Force
             }
         } catch { }
+    } else {
+        Write-Output ('[uninstall-package] failed: ' + $failureDetail)
     }
     throw
 } finally {

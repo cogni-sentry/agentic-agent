@@ -32,6 +32,10 @@ Var CredentialPasswordProvided
 Var CredentialInstallArguments
 Var CAFile
 Var MTLSFile
+Var InstallMode
+Var ModePage
+Var ModeInstallRadio
+Var ModeUninstallRadio
 !if ${HAS_CREDENTIAL_PACKAGE}
 Var CredentialPasswordControl
 !endif
@@ -49,10 +53,14 @@ Var CredentialPasswordControl
 !define MUI_FINISHPAGE_TEXT "Guard、Desktop、WinDivert 与系统服务已部署。后续不需要再次输入管理员凭据，也不会弹出目录访问授权。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\desktop\AgenticGuard.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "启动 AgenticGuard"
+Page custom ModePageCreate ModePageLeave
+!define MUI_PAGE_CUSTOMFUNCTION_PRE WelcomePagePre
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPagePre
 !insertmacro MUI_PAGE_DIRECTORY
 Page custom CredentialPasswordPageCreate CredentialPasswordPageLeave
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_PRE FinishPagePre
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -66,8 +74,21 @@ Function .onInit
     StrCpy $CredentialPasswordProvided "0"
     StrCpy $CAFile ""
     StrCpy $MTLSFile ""
+    StrCpy $InstallMode "install"
 
     ${GetParameters} $R0
+    ClearErrors
+    ${GetOptions} $R0 "/UNINSTALL" $R1
+    ${IfNot} ${Errors}
+        StrCpy $InstallMode "uninstall"
+    ${EndIf}
+    ClearErrors
+    ${GetOptions} $R0 "/INSTALL" $R1
+    ${IfNot} ${Errors}
+        StrCpy $InstallMode "install"
+    ${EndIf}
+    ClearErrors
+
     ClearErrors
     ${GetOptions} $R0 "/CREDPASSWORDFILE=" $R1
     ${IfNot} ${Errors}
@@ -92,6 +113,11 @@ Function .onInit
         ${EndIf}
     ${EndIf}
     ClearErrors
+
+    ${If} $InstallMode == "uninstall"
+        Return
+    ${EndIf}
+
     ${If} $CAFile != ""
     ${AndIf} $MTLSFile == ""
         MessageBox MB_ICONSTOP "通过安装参数提供凭据时，必须同时指定 /CA=<CA文件> 和 /MTLS=<客户端证书及私钥文件>。"
@@ -119,7 +145,69 @@ Function .onInit
     !endif
 FunctionEnd
 
+Function ModePageCreate
+    ${If} ${Silent}
+        Abort
+    ${EndIf}
+    !insertmacro MUI_HEADER_TEXT "选择操作" "安装或卸载 AgenticGuard 终端"
+    nsDialogs::Create 1018
+    Pop $ModePage
+    ${If} $ModePage == error
+        Abort
+    ${EndIf}
+
+    ${NSD_CreateLabel} 0 0 100% 12u "请选择要对本机 AgenticGuard 执行的操作。"
+    Pop $0
+    ${NSD_CreateFirstRadioButton} 0 24u 100% 12u "安装或升级 AgenticGuard"
+    Pop $ModeInstallRadio
+    ${NSD_CreateLabel} 14u 37u 86% 20u "部署或升级 Guard、Desktop、WinDivert、系统服务和当前安装包内置的配置。"
+    Pop $0
+    ${NSD_CreateAdditionalRadioButton} 0 66u 100% 12u "卸载 AgenticGuard"
+    Pop $ModeUninstallRadio
+    ${NSD_CreateLabel} 14u 79u 86% 26u "停止本机保护并删除 Guard、Desktop、证书、网络接管配置、数据库、日志和用户缓存。"
+    Pop $0
+
+    ${If} $InstallMode == "uninstall"
+        ${NSD_SetState} $ModeUninstallRadio 1
+        ${NSD_SetFocus} $ModeUninstallRadio
+    ${Else}
+        ${NSD_SetState} $ModeInstallRadio 1
+        ${NSD_SetFocus} $ModeInstallRadio
+    ${EndIf}
+    nsDialogs::Show
+FunctionEnd
+
+Function ModePageLeave
+    ${NSD_GetState} $ModeUninstallRadio $0
+    ${If} $0 == 1
+        StrCpy $InstallMode "uninstall"
+    ${Else}
+        StrCpy $InstallMode "install"
+    ${EndIf}
+FunctionEnd
+
+Function WelcomePagePre
+    ${If} $InstallMode == "uninstall"
+        Abort
+    ${EndIf}
+FunctionEnd
+
+Function DirectoryPagePre
+    ${If} $InstallMode == "uninstall"
+        Abort
+    ${EndIf}
+FunctionEnd
+
+Function FinishPagePre
+    ${If} $InstallMode == "uninstall"
+        Abort
+    ${EndIf}
+FunctionEnd
+
 Function CredentialPasswordPageCreate
+    ${If} $InstallMode == "uninstall"
+        Abort
+    ${EndIf}
     !if ${HAS_CREDENTIAL_PACKAGE}
     ${If} $CredentialPasswordProvided == "1"
         Abort
@@ -180,6 +268,28 @@ Function .onGUIEnd
 FunctionEnd
 
 Section "AgenticGuard" SEC_MAIN
+    ${If} $InstallMode == "uninstall"
+        DetailPrint "移除 AgenticGuard、本机数据库、证书和网络接管配置"
+        SetOutPath "$PLUGINSDIR\installer-uninstall\packaging\windows"
+        File "${SOURCE_DIR}\packaging\windows\uninstall-package.ps1"
+        SetOutPath "$PLUGINSDIR\installer-uninstall\scripts"
+        File "${SOURCE_DIR}\scripts\uninstall-windows.ps1"
+        File "${SOURCE_DIR}\scripts\undeploy-windows.ps1"
+        SetOutPath "$TEMP"
+
+        nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\installer-uninstall\packaging\windows\uninstall-package.ps1" -InstallRoot "$INSTDIR" -LogPath "$TEMP\AgenticGuard-installer-uninstall.log"'
+        Pop $0
+        ${If} $0 != "0"
+            MessageBox MB_ICONSTOP "AgenticGuard 卸载未完整完成（exit $0）。请查看 $TEMP\AgenticGuard-installer-uninstall.log。"
+            SetErrorLevel 2
+            Abort
+        ${EndIf}
+
+        DeleteRegKey HKLM "${UNINSTALL_KEY}"
+        RMDir /r "$INSTDIR\app"
+        Delete "$INSTDIR\AgenticGuard-Uninstall.exe"
+        RMDir "$INSTDIR"
+    ${Else}
     SetOutPath "$INSTDIR\app"
     File /r "${SOURCE_DIR}\*.*"
 
@@ -215,6 +325,7 @@ Section "AgenticGuard" SEC_MAIN
     ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
     IntFmt $0 "0x%08X" $0
     WriteRegDWORD HKLM "${UNINSTALL_KEY}" "EstimatedSize" "$0"
+    ${EndIf}
 SectionEnd
 
 Section "Uninstall"

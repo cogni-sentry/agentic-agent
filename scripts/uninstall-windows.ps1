@@ -81,6 +81,16 @@ Start-Transcript -Path $LogPath -Force | Out-Null
 try {
     & (Join-Path $root 'scripts\undeploy-windows.ps1') @arguments -Yes
     Write-Host 'AGENTICGUARD_UNINSTALL_OK'
+} catch {
+    $failureLine = if ($_.InvocationInfo) {
+        [string]$_.InvocationInfo.ScriptLineNumber
+    } else {
+        '?'
+    }
+    Write-Host (
+        '[uninstall] 失败：' + $_.Exception.Message +
+        '（行 ' + $failureLine + '）')
+    throw
 } finally {
     Stop-Transcript | Out-Null
 }

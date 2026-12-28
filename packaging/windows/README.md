@@ -103,7 +103,18 @@ Get-Content 'C:\ProgramData\AgenticGuard\guard.stderr.log' -Tail 100
 Get-Content 'C:\ProgramData\AgenticGuard\install-package.log' -Tail 100
 ```
 
-升级时运行新版本安装器。卸载可从“设置 → 应用 → AgenticGuard”执行，或：
+升级时运行新版本安装器。新的安装包在首屏提供“安装或升级 AgenticGuard”和
+“卸载 AgenticGuard”两个选项。选择卸载会使用当前安装包内嵌的完整清理逻辑，
+不依赖旧版已安装卸载器是否包含最新修复。
+
+静默模式的默认行为仍是安装，以兼容现有自动化；显式卸载使用 `/UNINSTALL`：
+
+```powershell
+Start-Process .\dist\AgenticGuard-<version>-windows-x64-setup.exe `
+  -ArgumentList '/S', '/UNINSTALL' -Wait
+```
+
+卸载也可从“设置 → 应用 → AgenticGuard”执行，或：
 
 ```powershell
 Start-Process 'C:\ProgramData\AgenticGuard\AgenticGuard-Uninstall.exe'
@@ -124,3 +135,15 @@ if ($process.ExitCode -ne 0) { throw "卸载失败（exit $($process.ExitCode)�
 ```
 
 卸载器在内部失败时返回非零退出码，并保留卸载注册项，便于排查后重试。
+
+Windows 管理员级端到端验收使用同一安装包依次执行安装和卸载，并验证安装文件、
+任务、Guard 健康、数据库/配置目录以及卸载残留：
+
+```powershell
+pwsh -NoProfile -File .\e2e\windows\installer-mode-e2e.ps1 `
+  -Installer .\dist\AgenticGuard-<version>-windows-x64-setup.exe
+```
+
+该脚本要求管理员 PowerShell，默认拒绝覆盖已有 AgenticGuard 安装；测试机已有历史
+安装时可显式传入 `-ReplaceExisting`。脚本会用卸载模式先清理，再验证安装，最后
+验证卸载完成。

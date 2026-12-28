@@ -26,6 +26,9 @@ sudo -E bash e2e/linux/proxy-circuit.sh
 
 sudo ./e2e/macos/isolated-network-e2e.sh
 sudo ./e2e/macos/isolated-system-proxy-e2e.sh
+
+pwsh -NoProfile -File .\e2e\windows\installer-mode-e2e.ps1 `
+  -Installer .\dist\AgenticGuard-<version>-windows-x64-setup.exe
 ```
 
 没有现成管理平台时，macOS 隔离脚本可使用仓库内的最小 mTLS Gateway 夹具：

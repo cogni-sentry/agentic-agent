@@ -44,6 +44,7 @@ NSIS 安装包包含 Guard、Desktop、计划任务和 WinDivert，不包含外�
 构建机需要
 Go、Node/npm、Rust MSVC 工具链、Visual Studio C++ Build Tools 和 NSIS。WinDivert
 文件可由 `AGENTICGUARD_WINDIVERT_DIR` 或 `-WinDivertDirectory` 指定。
+安装包首屏可选择安装/升级或完整卸载；静默卸载使用 `/S /UNINSTALL`。
 
 详见 [Windows 安装包](../packaging/windows/README.md)。
 
