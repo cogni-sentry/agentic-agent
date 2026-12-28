@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -137,6 +138,197 @@ func TestLocalConversationFeedsMitmSecurityAndPlatformAudit(t *testing.T) {
 		second[0].RequestID == first[0].RequestID ||
 		second[0].ChatSessionID != first[0].ChatSessionID {
 		t.Fatalf("updated exchange identity = %+v", second[0])
+	}
+}
+
+func TestLocalConversationHistoryTruncationDoesNotInvalidateCompleteRetainedMessages(t *testing.T) {
+	store := newLocalConversationTestStore(t)
+	proxy := &Proxy{config: Config{Telemetry: store}}
+	snapshot := assets.LocalConversationSnapshot{
+		Home: "/Users/test", Source: "codex-local-session",
+		CaptureSource: "local-app-data", AppID: "com.openai.codex",
+		AppName: "chatgpt-desktop", Provider: "chatgpt",
+		TargetHost: "codex-local-session.local", Protocol: "local-history",
+		SessionID: "long-history-complete-response",
+		// The adapter omitted older turns to bound the analysis window. The
+		// retained request and response below are nevertheless complete.
+		Truncated: true,
+		Messages: []telemetry.AIMessagePreview{
+			{Role: "user", Content: "inspect this request"},
+			{Role: "assistant", Content: "response contains sk-proj-abcdefghijklmnop1234"},
+		},
+	}
+
+	proxy.ConsumeLocalConversations(
+		context.Background(), []assets.LocalConversationSnapshot{snapshot},
+	)
+	page := store.QuerySessions(telemetry.SessionQuery{
+		AppIDs: []string{"com.openai.codex"}, Page: 1, PageSize: 10,
+	})
+	if page.Total != 1 || page.Items[0].AIContent == nil ||
+		page.Items[0].AIContent.RequestMatch == nil ||
+		page.Items[0].AIContent.ResponseMatch == nil {
+		t.Fatalf("local conversation results = %#v", page)
+	}
+	content := page.Items[0].AIContent
+	if content.RequestMatch.Status != aimatch.CoverageComplete ||
+		content.ResponseMatch.Status != aimatch.CoverageComplete ||
+		content.ResponseMatch.Reason != "" ||
+		!aimatchResultHasRule(*content.ResponseMatch, "secret.provider-token") {
+		t.Fatalf("complete retained messages inherited history truncation: %#v", content)
+	}
+	if !content.Truncated {
+		t.Fatal("history-window truncation was lost from display metadata")
+	}
+}
+
+func TestLocalConversationReprocessesPassesFromBeforeTheIntegrityRevision(t *testing.T) {
+	store := newLocalConversationTestStore(t)
+	proxy := &Proxy{config: Config{Telemetry: store}}
+	snapshot := assets.LocalConversationSnapshot{
+		Home: "/Users/test", Source: "codex-local-session",
+		CaptureSource: "local-app-data", AppID: "com.openai.codex",
+		AppName: "chatgpt-desktop", Provider: "chatgpt",
+		TargetHost: "codex-local-session.local", Protocol: "local-history",
+		SessionID: "previously-marked-incomplete", Truncated: true,
+		Messages: []telemetry.AIMessagePreview{
+			{Role: "user", Content: "inspect this request"},
+			{Role: "assistant", Content: "this retained response is complete"},
+		},
+	}
+	messages, _ := normalizedLocalConversationMessages(snapshot)
+	stateKey := "local-conversation-v1\x00" +
+		strings.TrimSpace(snapshot.Source) + "\x00" +
+		strings.TrimSpace(snapshot.Home) + "\x00" +
+		strings.TrimSpace(snapshot.AppID) + "\x00" +
+		strings.TrimSpace(snapshot.SessionID)
+	digest := localConversationContentDigest(snapshot, messages)
+	_, _, analysisRequestID := localConversationAuditIdentity(
+		snapshot, digest,
+		localConversationAuditRevision+":"+aimatch.CurrentRulesetVersion(),
+	)
+	flowID, _, previousRequestID := localConversationAuditIdentity(
+		snapshot, digest, aimatch.CurrentRulesetVersion(),
+	)
+	store.BeginWithOptions(flowID, telemetry.BeginOptions{
+		Mode: localConversationMode, Route: localConversationRoute,
+		Protocol: localConversationProtocol, Source: snapshot.Source,
+		Destination: "local-app-data", Method: "LOCAL",
+		Host: snapshot.TargetHost, Path: "/local-history/" + snapshot.Source,
+		Process: telemetry.ProcessInfo{
+			AppID: snapshot.AppID, Name: snapshot.AppName,
+		},
+	})
+	store.SetAIResponseMatch(flowID, &aimatch.Result{
+		SchemaVersion: aimatch.ResultSchemaVersion,
+		CaptureID:     previousRequestID + ":response",
+		Direction:     aimatch.DirectionResponse,
+		Status:        aimatch.CoverageIncomplete,
+		Reason:        "local_conversation_truncated",
+	})
+	store.End(flowID, telemetry.EndOptions{State: "closed"})
+	if err := store.SaveLocalConversationState(stateKey, telemetry.LocalConversationIngestionState{
+		Digest:         digest,
+		RulesetVersion: "local-only:" + aimatch.CurrentRulesetVersion(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	proxy.ConsumeLocalConversations(
+		context.Background(), []assets.LocalConversationSnapshot{snapshot},
+	)
+	page := store.QuerySessions(telemetry.SessionQuery{
+		AppIDs: []string{"com.openai.codex"}, Page: 1, PageSize: 10,
+	})
+	if page.Total != 1 || page.Items[0].AIContent == nil ||
+		page.Items[0].AIContent.ResponseMatch == nil ||
+		page.Items[0].AIContent.ResponseMatch.Status != aimatch.CoverageComplete {
+		t.Fatalf("old coverage state suppressed repaired analysis: %#v", page)
+	}
+	if page.Items[0].ID != flowID {
+		t.Fatalf("repaired analysis created a duplicate session: got=%q want=%q", page.Items[0].ID, flowID)
+	}
+	if page.Items[0].AIContent.ResponseMatch.CaptureID != analysisRequestID+":response" {
+		t.Fatalf(
+			"repaired report reused the completed platform identity: got=%q old=%q",
+			page.Items[0].AIContent.ResponseMatch.CaptureID,
+			previousRequestID+":response",
+		)
+	}
+}
+
+func TestLocalConversationMarksOnlyTheSideWithAClippedMessageIncomplete(t *testing.T) {
+	store := newLocalConversationTestStore(t)
+	proxy := &Proxy{config: Config{Telemetry: store}}
+	snapshot := assets.LocalConversationSnapshot{
+		Home: "/Users/test", Source: "codex-local-session",
+		CaptureSource: "local-app-data", AppID: "com.openai.codex",
+		AppName: "chatgpt-desktop", Provider: "chatgpt",
+		TargetHost: "codex-local-session.local", Protocol: "local-history",
+		SessionID: "clipped-current-response",
+		Messages: []telemetry.AIMessagePreview{
+			{Role: "user", Content: "inspect this request"},
+			{
+				Role: "assistant", Content: "only the retained prefix",
+				Truncated: true,
+			},
+		},
+	}
+
+	proxy.ConsumeLocalConversations(
+		context.Background(), []assets.LocalConversationSnapshot{snapshot},
+	)
+	page := store.QuerySessions(telemetry.SessionQuery{
+		AppIDs: []string{"com.openai.codex"}, Page: 1, PageSize: 10,
+	})
+	if page.Total != 1 || page.Items[0].AIContent == nil ||
+		page.Items[0].AIContent.RequestMatch == nil ||
+		page.Items[0].AIContent.ResponseMatch == nil {
+		t.Fatalf("local conversation results = %#v", page)
+	}
+	content := page.Items[0].AIContent
+	if content.RequestMatch.Status != aimatch.CoverageComplete {
+		t.Fatalf("complete request was invalidated by response clipping: %#v", content.RequestMatch)
+	}
+	if content.ResponseMatch.Status != aimatch.CoverageIncomplete ||
+		content.ResponseMatch.Reason != "local_conversation_truncated" ||
+		len(content.ResponseMatch.Matches) != 0 {
+		t.Fatalf("clipped response was treated as final: %#v", content.ResponseMatch)
+	}
+}
+
+func TestLocalConversationKeepsCoverageGapWhenClippingLeavesNoMessageText(t *testing.T) {
+	store := newLocalConversationTestStore(t)
+	proxy := &Proxy{config: Config{Telemetry: store}}
+	snapshot := assets.LocalConversationSnapshot{
+		Home: "/Users/test", Source: "doubao-local-conversation",
+		CaptureSource: "local-app-data", AppID: "com.bytedance.doubao",
+		AppName: "Doubao", Provider: "doubao",
+		TargetHost: "doubao.local", Protocol: "local-doubao",
+		SessionID: "clipped-tool-call",
+		Messages: []telemetry.AIMessagePreview{
+			{Role: "user", Content: "inspect this request"},
+			{
+				Role: "assistant", Event: "tool_use", Truncated: true,
+			},
+		},
+	}
+
+	proxy.ConsumeLocalConversations(
+		context.Background(), []assets.LocalConversationSnapshot{snapshot},
+	)
+	page := store.QuerySessions(telemetry.SessionQuery{
+		AppIDs: []string{"com.bytedance.doubao"}, Page: 1, PageSize: 10,
+	})
+	if page.Total != 1 || page.Items[0].AIContent == nil ||
+		page.Items[0].AIContent.ResponseMatch == nil {
+		t.Fatalf("clipped message disappeared without a coverage result: %#v", page)
+	}
+	result := page.Items[0].AIContent.ResponseMatch
+	if result.Status != aimatch.CoverageIncomplete ||
+		result.Reason != "local_conversation_truncated" ||
+		len(result.Matches) != 0 {
+		t.Fatalf("clipped message was treated as safely checked: %#v", result)
 	}
 }
 

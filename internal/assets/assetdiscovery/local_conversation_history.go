@@ -144,6 +144,9 @@ func boundLocalConversationAnalysis(
 		for _, call := range message.ToolCalls {
 			size += len(call)
 		}
+		for _, call := range message.ToolCallDetails {
+			size += len(call.ID) + len(call.Name) + len(call.Arguments)
+		}
 		if size > remaining {
 			if len(kept) > 0 {
 				truncated = true
@@ -157,9 +160,10 @@ func boundLocalConversationAnalysis(
 				message.Content = localConversationBytePrefix(
 					message.Content, contentLimit,
 				)
-				message.Truncated = true
 			}
+			message.Truncated = true
 			message.ToolCalls = nil
+			message.ToolCallDetails = nil
 			truncated = true
 			size = len(message.Role) + len(message.Content)
 		}

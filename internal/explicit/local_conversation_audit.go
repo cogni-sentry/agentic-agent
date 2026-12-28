@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	localConversationMode      = "local_history"
-	localConversationRoute     = "local_history"
-	localConversationProtocol  = "local-history"
-	localConversationSeenLimit = 1024
+	localConversationMode          = "local_history"
+	localConversationRoute         = "local_history"
+	localConversationProtocol      = "local-history"
+	localConversationAuditRevision = "integrity-v2"
+	localConversationSeenLimit     = 1024
 )
 
 type localConversationSeenState struct {
@@ -81,7 +82,7 @@ func (p *Proxy) consumeLocalConversation(
 	ctx context.Context,
 	snapshot assets.LocalConversationSnapshot,
 ) {
-	messages, truncated := normalizedLocalConversationMessages(snapshot)
+	messages, retainedTruncated := normalizedLocalConversationMessages(snapshot)
 	if len(messages) == 0 || strings.TrimSpace(snapshot.SessionID) == "" {
 		return
 	}
@@ -99,8 +100,10 @@ func (p *Proxy) consumeLocalConversation(
 		strings.TrimSpace(snapshot.SessionID)
 	digest := localConversationContentDigest(snapshot, messages)
 	rulesetVersion := aimatch.CurrentRulesetVersion()
+	analysisVersion := localConversationAuditRevision + ":" + rulesetVersion
+	processedVersion := analysisVersion
 	flowID, chatSessionID, requestID := localConversationAuditIdentity(
-		snapshot, digest, rulesetVersion,
+		snapshot, digest, analysisVersion,
 	)
 	backfillMetadata := func() {
 		if p.config.Telemetry != nil {
@@ -109,12 +112,11 @@ func (p *Proxy) consumeLocalConversation(
 			)
 		}
 	}
-	processedVersion := rulesetVersion
 	if p.gatewayForwardTransport == nil {
 		// Standalone mode has no report sink. Mark the local-only pass
 		// differently so a later authenticated Guard configuration uploads the
 		// same transcript instead of mistaking it for an acknowledged report.
-		processedVersion = "local-only:" + rulesetVersion
+		processedVersion = "local-only:" + processedVersion
 	}
 
 	p.localConversationMu.Lock()
@@ -140,6 +142,8 @@ func (p *Proxy) consumeLocalConversation(
 		}
 	}
 	requestMessages, responseMessages := splitLocalConversationMessages(messages)
+	requestTruncated := localConversationMessagesTruncated(requestMessages)
+	responseTruncated := localConversationMessagesTruncated(responseMessages)
 	requestBody, err := marshalLocalConversationBody(
 		snapshot.Model, requestMessages,
 	)
@@ -155,13 +159,21 @@ func (p *Proxy) consumeLocalConversation(
 			return
 		}
 	}
-	requestComplete := !truncated
-	responseComplete := !truncated
+	// snapshot.Truncated describes the history window: an adapter may have
+	// omitted older turns before this exchange was selected. Those turns are
+	// not part of the current request or response, so they must not invalidate
+	// every retained message. Only a clipped message that will actually be
+	// evaluated makes its own side incomplete.
+	requestComplete := !requestTruncated
+	responseComplete := !responseTruncated
 	requestReason := ""
 	if !requestComplete {
 		requestReason = "local_conversation_truncated"
 	}
-	responseReason := requestReason
+	responseReason := ""
+	if !responseComplete {
+		responseReason = "local_conversation_truncated"
+	}
 	requestStructure := localConversationStructure(requestMessages, "messages")
 	var responseStructure *telemetry.AIContentStructure
 	if len(responseMessages) > 0 {
@@ -198,7 +210,7 @@ func (p *Proxy) consumeLocalConversation(
 		snapshot, requestStructure, responseStructure,
 		flowID, chatSessionID, requestID,
 		requestBody, responseBody, requestResult, responseResult,
-		truncated,
+		snapshot.Truncated || retainedTruncated,
 	) {
 		return
 	}
@@ -261,10 +273,10 @@ func normalizedLocalConversationMessages(
 	snapshot assets.LocalConversationSnapshot,
 ) ([]telemetry.AIMessagePreview, bool) {
 	result := make([]telemetry.AIMessagePreview, 0, len(snapshot.Messages))
-	truncated := snapshot.Truncated
+	retainedTruncated := false
 	for _, message := range snapshot.Messages {
 		if message.Truncated {
-			truncated = true
+			retainedTruncated = true
 		}
 		role := strings.ToLower(strings.TrimSpace(message.Role))
 		switch role {
@@ -276,7 +288,7 @@ func normalizedLocalConversationMessages(
 		default:
 			continue
 		}
-		if strings.TrimSpace(message.Content) == "" &&
+		if !message.Truncated && strings.TrimSpace(message.Content) == "" &&
 			len(message.ToolCalls) == 0 &&
 			len(message.ToolCallDetails) == 0 {
 			continue
@@ -307,7 +319,16 @@ func normalizedLocalConversationMessages(
 		}
 		result = append(result, copied)
 	}
-	return result, truncated
+	return result, retainedTruncated
+}
+
+func localConversationMessagesTruncated(messages []telemetry.AIMessagePreview) bool {
+	for _, message := range messages {
+		if message.Truncated {
+			return true
+		}
+	}
+	return false
 }
 
 func localConversationContentDigest(
@@ -430,13 +451,13 @@ func localConversationSnapshotKey(snapshot assets.LocalConversationSnapshot) str
 func localConversationAuditIdentity(
 	snapshot assets.LocalConversationSnapshot,
 	digest [sha256.Size]byte,
-	rulesetVersion string,
+	analysisVersion string,
 ) (flowID, chatSessionID, requestID string) {
 	scope := sha256.Sum256([]byte(localConversationSnapshotKey(snapshot)))
 	flowID = hex.EncodeToString(scope[:16])
 	chatSessionID = "local-history:" + strings.TrimSpace(snapshot.Source) +
 		":" + hex.EncodeToString(scope[:12])
-	policy := sha256.Sum256([]byte(strings.TrimSpace(rulesetVersion)))
+	policy := sha256.Sum256([]byte(strings.TrimSpace(analysisVersion)))
 	requestID = flowID + ":" + hex.EncodeToString(digest[:8]) +
 		":" + hex.EncodeToString(policy[:4])
 	return flowID, chatSessionID, requestID
