@@ -25,6 +25,25 @@ do next.
 > status, app session history, security findings, recent activity evidence, and
 > protection settings.
 
+## Try the unsigned preview
+
+AgenticGuard is currently an early, unsigned preview. Prebuilt macOS, Linux, and
+Windows packages and their published checksum files are available from
+[GitHub Releases](https://github.com/cogni-sentry/agentic-agent/releases). The
+current packages are marked `Unsigned Preview`: macOS uses ad-hoc signing and the
+Windows installer is not Authenticode-signed, so Gatekeeper or SmartScreen may
+warn.
+
+This preview is intended for evaluation, not as a production security boundary.
+Installation requires administrator or root privileges and configures system
+network interception, local certificate trust, services, and lifecycle controls.
+Read the [cross-platform installation flow and authorization boundaries](docs/installer-flow.md)
+before installing. The current system-level network scope covers compatible
+HTTP/TLS AI traffic and excludes UDP, DNS, and QUIC. Non-AI or unrecognized
+connections and capture failures follow the documented pass-through or fail-open
+behavior. AgenticGuard does not replace OS isolation, least-privilege access,
+scoped short-lived credentials, or approval gates for consequential actions.
+
 ## Why AgenticGuard
 
 - **Clear visibility**: automatically summarizes the AI apps, visited AI websites,

@@ -21,6 +21,20 @@ Agentic Agent 是 AgenticGuard 的终端独立仓库，包含 Guard 数据面、
 > 动图使用内置演示数据，循环展示保护状态、应用会话历史、安全检查结果、
 > 近期动态证据和保护设置等主要用户流程。
 
+## 试用未签名预览版
+
+AgenticGuard 目前处于早期未签名预览阶段。macOS、Linux 和 Windows 预构建安装包及
+对应的校验文件可从 [GitHub Releases](https://github.com/cogni-sentry/agentic-agent/releases)
+获取。当前安装包标记为 `Unsigned Preview`：macOS 使用 ad-hoc 签名，Windows 安装器
+没有 Authenticode 签名，因此 Gatekeeper 或 SmartScreen 可能会警告。
+
+本预览版用于评估，不应作为生产环境的安全边界。安装需要管理员或 root 权限，并会配置
+系统级网络接管、本地证书信任、服务和生命周期控制。请在安装前阅读
+[跨平台安装流程与授权边界](docs/installer-flow.md)。当前系统级网络检查范围覆盖兼容的
+HTTP/TLS AI 流量，不包括 UDP、DNS 和 QUIC。非 AI 或无法识别的连接，以及捕获后端
+故障，均按文档中的回源或 fail-open 规则处理。AgenticGuard 不能替代操作系统隔离、
+最小权限、短期最小范围凭据，或重要操作前的人工审批。
+
 ## 项目价值
 
 - **看得清**：自动汇总正在使用的 AI 应用、访问过的 AI 网站、会话和扩展，不需要
