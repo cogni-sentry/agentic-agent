@@ -3,9 +3,6 @@ package explicit
 import (
 	"bufio"
 	"bytes"
-	"compress/flate"
-	"compress/gzip"
-	"compress/zlib"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -25,7 +22,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
 	"golang.org/x/net/http2"
 
 	"agentic-agent/internal/aimatch"
@@ -1202,13 +1198,35 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		analysisRequired := incrementPlan == nil ||
 			len(incrementPlan.analysisIDs) > 0
 		if analysisRequired {
-			requestMatchBody, requestDecodeErr := decodeLocalAIReportBody(
-				requestAnalysisBody, requestMatchHeaders,
-			)
+			requestMatchBody := requestAnalysisBody
+			var requestDecodeErr error
+			if requestAnalysisDecoded {
+				// requestAnalysisBody already contains decoded transport bytes.
+				// Keeping the origin Content-Encoding here caused a second gzip or
+				// zstd pass over JSON and incorrectly reported incomplete coverage.
+				delete(requestMatchHeaders, "Content-Encoding")
+			} else {
+				requestMatchBody, requestDecodeErr = decodeLocalAIReportBody(
+					requestAnalysisBody, requestMatchHeaders,
+				)
+			}
+			if requestAnalysisTruncated && reason == "" {
+				reason = "request_capture_truncated"
+			}
+			if requestDecodeErr != nil && reason == "" {
+				reason = localAIDecodeFailureReason("request", requestDecodeErr)
+			}
 			if requestDecodeErr != nil {
-				reason = "request_decode_unavailable"
+				log.Printf(
+					"local AI request rule check could not decode host=%q process=%q encoding=%q error=%v; original request remains unchanged",
+					host,
+					meta.process.Executable,
+					request.Header.Get("Content-Encoding"),
+					requestDecodeErr,
+				)
 			}
 			requestMatchComplete := !requestAuditTruncated &&
+				!requestAnalysisTruncated &&
 				captureErr == nil && requestDecodeErr == nil
 			requestMatchSHA256 := ""
 			if requestMatchComplete {
@@ -2282,83 +2300,6 @@ func supportedAIResponseEncoding(value string) bool {
 func plainLocalMITMContentEncoding(value string) bool {
 	value = strings.ToLower(strings.TrimSpace(value))
 	return value == "" || value == "identity"
-}
-
-func decodeCapturedAIResponse(raw []byte, contentEncoding string) ([]byte, bool, bool) {
-	encodings := strings.Split(strings.ToLower(strings.TrimSpace(contentEncoding)), ",")
-	decoded := raw
-	truncated := false
-	for index := len(encodings) - 1; index >= 0; index-- {
-		encoding := strings.TrimSpace(encodings[index])
-		switch encoding {
-		case "", "identity":
-			continue
-		case "gzip", "x-gzip":
-			reader, err := gzip.NewReader(bytes.NewReader(decoded))
-			if err != nil {
-				return nil, false, false
-			}
-			next, cut, ok := readBoundedAIResponse(reader)
-			_ = reader.Close()
-			if !ok {
-				return nil, false, false
-			}
-			truncated = truncated || cut
-			decoded = next
-		case "deflate":
-			reader, err := zlib.NewReader(bytes.NewReader(decoded))
-			if err == nil {
-				next, cut, ok := readBoundedAIResponse(reader)
-				_ = reader.Close()
-				if ok {
-					truncated = truncated || cut
-					decoded = next
-					continue
-				}
-			}
-			rawReader := flate.NewReader(bytes.NewReader(decoded))
-			next, cut, ok := readBoundedAIResponse(rawReader)
-			_ = rawReader.Close()
-			if !ok {
-				return nil, false, false
-			}
-			truncated = truncated || cut
-			decoded = next
-		case "zstd":
-			reader, err := zstd.NewReader(
-				bytes.NewReader(decoded),
-				zstd.WithDecoderMaxMemory(64<<20),
-				zstd.WithDecoderConcurrency(1),
-			)
-			if err != nil {
-				return nil, false, false
-			}
-			next, cut, ok := readBoundedAIResponse(reader)
-			reader.Close()
-			if !ok {
-				return nil, false, false
-			}
-			truncated = truncated || cut
-			decoded = next
-		default:
-			return nil, false, false
-		}
-	}
-	return decoded, truncated, len(decoded) > 0
-}
-
-func readBoundedAIResponse(reader io.Reader) ([]byte, bool, bool) {
-	limited := io.LimitReader(reader, localMITMResponseDecodeBytes+1)
-	decoded, err := io.ReadAll(limited)
-	truncated := false
-	if len(decoded) > localMITMResponseDecodeBytes {
-		decoded = decoded[:localMITMResponseDecodeBytes]
-		truncated = true
-	}
-	if len(decoded) == 0 && err != nil {
-		return nil, false, false
-	}
-	return decoded, truncated, true
 }
 
 func (reader *localMITMRequestBodyCounter) Read(buffer []byte) (int, error) {

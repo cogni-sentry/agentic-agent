@@ -197,6 +197,62 @@ function plainText(value: string | undefined, fallback: string, max = 180): stri
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 
+function incompleteRegexExplanation(reason: string | undefined): {
+  label: string;
+  recommendation: string;
+  summary: string;
+} | undefined {
+  switch ((reason || "").trim().toLowerCase()) {
+    case "request_decode_failed":
+    case "response_decode_failed":
+    case "request_decode_unavailable":
+    case "response_decode_unavailable":
+      return {
+        label: "压缩内容损坏或解码失败",
+        recommendation: "稍后重试；如果持续出现，请检查应用是否更新了压缩格式或连接是否被中断。",
+        summary: "内容已捕获，但压缩内容损坏或解码失败，尚未完成规则检查。",
+      };
+    case "request_decode_incomplete":
+    case "response_decode_incomplete":
+      return {
+        label: "压缩内容未完整接收",
+        recommendation: "稍后重试；如果持续出现，请检查连接是否中断或应用是否传输了不完整内容。",
+        summary: "压缩内容未完整接收，尚未完成规则检查。",
+      };
+    case "request_decode_encoding_unsupported":
+    case "response_decode_encoding_unsupported":
+      return {
+        label: "当前 Guard 不支持该压缩编码",
+        recommendation: "请更新 Guard；如果应用支持，可关闭传输压缩后重试。",
+        summary: "当前 Guard 不支持该压缩编码，尚未完成规则检查。",
+      };
+    case "request_decode_limit_exceeded":
+    case "response_decode_limit_exceeded":
+      return {
+        label: "解压后的内容超过安全检查上限",
+        recommendation: "该内容超过本机安全检查上限，重试不会改变结果；请缩小单次请求或提高检查上限。",
+        summary: "解压后的内容超过安全检查上限，尚未完成规则检查。",
+      };
+    case "request_capture_truncated":
+    case "response_capture_truncated":
+      return {
+        label: "内容捕获被截断",
+        recommendation: "请检查连接是否中断；如果持续出现，请重试或更新应用与 Guard。",
+        summary: "内容捕获被截断，尚未完成规则检查。",
+      };
+    case "request_capture_error":
+    case "response_capture_error":
+    case "capture_file_read_failed":
+      return {
+        label: "内容捕获失败",
+        recommendation: "请检查连接是否中断；如果持续出现，请重试或更新应用与 Guard。",
+        summary: "内容捕获失败，尚未完成规则检查。",
+      };
+    default:
+      return undefined;
+  }
+}
+
 function compactText(value: string | undefined, max = 180): string {
   const clean = (value || "").replace(/\s+/g, " ").trim();
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
@@ -288,6 +344,7 @@ function incompleteRegexFinding(
   result: AIRegexMatchResult,
 ): SecurityFinding {
   const app = session.process.name || session.source || "AI 应用";
+  const explanation = incompleteRegexExplanation(result.reason);
   return {
     id: `regex-incomplete:${session.id}:${direction}`,
     suppressionKey: `regex-incomplete:${session.id}:${direction}`,
@@ -295,10 +352,16 @@ function incompleteRegexFinding(
     level: "attention",
     title: `${app} 的一段${direction === "发送请求" ? "发送内容" : "返回内容"}没有完成规则检查`,
     subject: `${app} → ${session.host || session.destination}`,
-    summary: `内容未完整取得，规则检查未完成：${plainText(result.reason, "内容覆盖不完整")}。`,
+    summary: explanation?.summary
+      || `内容未完整取得，规则检查未完成：${plainText(result.reason, "内容覆盖不完整")}。`,
     impact: "目前无法判断这一段是否安全。",
-    recommendation: "稍后重试；反复失败时检查连接方式。",
-    evidence: [`检查状态：${result.status || "未完成"}`, `规则版本：${result.ruleset_version || "未知"}`],
+    recommendation: explanation?.recommendation
+      || "稍后重试；反复失败时检查连接方式。",
+    evidence: [
+      `检查状态：${result.status || "未完成"}`,
+      `规则版本：${result.ruleset_version || "未知"}`,
+      ...(explanation ? [`未完成原因：${explanation.label}`] : []),
+    ],
     timestamp: session.updated_at,
   };
 }

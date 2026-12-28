@@ -181,7 +181,10 @@ func nestedModelName(value any, depth int) string {
 	if !ok {
 		return ""
 	}
-	for _, key := range []string{"model_item_key", "model_id", "model_name", "model"} {
+	for _, key := range []string{
+		"model_item_key", "model_id", "model_name", "model",
+		"modelVersion", "model_version",
+	} {
 		if name, ok := object[key].(string); ok {
 			if name = strings.TrimSpace(name); name != "" {
 				return name

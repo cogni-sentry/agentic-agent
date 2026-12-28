@@ -1,13 +1,8 @@
 package explicit
 
 import (
-	"bytes"
-	"compress/gzip"
-	"io"
 	"os"
 	"strings"
-
-	"github.com/klauspost/compress/zstd"
 
 	"agentic-agent/internal/aimatch"
 	"agentic-agent/internal/aimatchbridge"
@@ -44,62 +39,10 @@ func localAIReportRegexResult(
 	return result
 }
 
-// decodeLocalAIReportBody applies the same transport decoding as the
-// management platform for inline report bodies. Unknown encodings are left
-// untouched, matching the platform's audit decoder contract.
-func decodeLocalAIReportBody(
-	body []byte,
-	headers map[string][]string,
-) ([]byte, error) {
-	encoding := strings.ToLower(strings.TrimSpace(headerValueFold(headers, "Content-Encoding")))
-	if len(body) == 0 || encoding == "" || encoding == "identity" {
-		return body, nil
-	}
-	var reader io.Reader
-	var closeReader func() error
-	switch encoding {
-	case "gzip", "x-gzip":
-		decoded, err := gzip.NewReader(bytes.NewReader(body))
-		if err != nil {
-			return nil, err
-		}
-		reader = decoded
-		closeReader = decoded.Close
-	case "zstd":
-		decoded, err := zstd.NewReader(
-			bytes.NewReader(body),
-			zstd.WithDecoderConcurrency(1),
-			zstd.WithDecoderMaxMemory(64<<20),
-		)
-		if err != nil {
-			return nil, err
-		}
-		reader = decoded
-		closeReader = func() error {
-			decoded.Close()
-			return nil
-		}
-	default:
-		return body, nil
-	}
-	decoded, err := io.ReadAll(io.LimitReader(reader, localAIReportInlineLimit+1))
-	closeErr := closeReader()
-	if err != nil {
-		return nil, err
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	if int64(len(decoded)) > localAIReportInlineLimit {
-		decoded = decoded[:localAIReportInlineLimit]
-	}
-	return decoded, nil
-}
-
 func headerValueFold(headers map[string][]string, name string) string {
 	for key, values := range headers {
 		if strings.EqualFold(key, name) && len(values) > 0 {
-			return values[0]
+			return strings.Join(values, ", ")
 		}
 	}
 	return ""

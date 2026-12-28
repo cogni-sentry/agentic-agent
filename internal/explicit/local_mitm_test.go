@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"agentic-agent/internal/aimatch"
 	"agentic-agent/internal/aitraffic"
 	"agentic-agent/internal/assets"
 	"agentic-agent/internal/pki"
@@ -1152,6 +1153,14 @@ func TestWorkBuddyGzipMITMCaptureWinsOverLocalHistoryFallback(t *testing.T) {
 		len(session.AIContent.RequestStructure.Messages) == 0 ||
 		session.AIContent.RequestStructure.Messages[0].Role != "user" {
 		t.Fatalf("WorkBuddy MITM AI content = %#v", *session.AIContent)
+	}
+	if session.AIContent.RequestMatch == nil ||
+		session.AIContent.RequestMatch.Status != aimatch.CoverageComplete ||
+		session.AIContent.RequestMatch.Reason != "" {
+		t.Fatalf(
+			"WorkBuddy gzip request did not complete local rule checking: %#v",
+			session.AIContent.RequestMatch,
+		)
 	}
 
 	// A later asset refresh must not recreate the local-history copy.

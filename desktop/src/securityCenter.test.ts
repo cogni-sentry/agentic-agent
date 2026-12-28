@@ -526,6 +526,60 @@ describe("security center", () => {
     expect(finding?.evidence).toContain("平台处理：检查未完成");
   });
 
+  it("explains why locally captured AI content could not complete checking", () => {
+    const cases = [
+      {
+        reason: "request_decode_failed",
+        label: "压缩内容损坏或解码失败",
+        recommendation: "稍后重试；如果持续出现，请检查应用是否更新了压缩格式或连接是否被中断。",
+        summary: "内容已捕获，但压缩内容损坏或解码失败，尚未完成规则检查。",
+      },
+      {
+        reason: "request_decode_incomplete",
+        label: "压缩内容未完整接收",
+        recommendation: "稍后重试；如果持续出现，请检查连接是否中断或应用是否传输了不完整内容。",
+        summary: "压缩内容未完整接收，尚未完成规则检查。",
+      },
+      {
+        reason: "request_decode_encoding_unsupported",
+        label: "当前 Guard 不支持该压缩编码",
+        recommendation: "请更新 Guard；如果应用支持，可关闭传输压缩后重试。",
+        summary: "当前 Guard 不支持该压缩编码，尚未完成规则检查。",
+      },
+      {
+        reason: "request_decode_limit_exceeded",
+        label: "解压后的内容超过安全检查上限",
+        recommendation: "该内容超过本机安全检查上限，重试不会改变结果；请缩小单次请求或提高检查上限。",
+        summary: "解压后的内容超过安全检查上限，尚未完成规则检查。",
+      },
+      {
+        reason: "request_capture_truncated",
+        label: "内容捕获被截断",
+        recommendation: "请检查连接是否中断；如果持续出现，请重试或更新应用与 Guard。",
+        summary: "内容捕获被截断，尚未完成规则检查。",
+      },
+      {
+        reason: "request_capture_error",
+        label: "内容捕获失败",
+        recommendation: "请检查连接是否中断；如果持续出现，请重试或更新应用与 Guard。",
+        summary: "内容捕获失败，尚未完成规则检查。",
+      },
+    ];
+    for (const item of cases) {
+      const value = snapshot();
+      const match = value.sessions[0].ai_content!.request_match!;
+      match.status = "incomplete";
+      match.reason = item.reason;
+      match.matches = [];
+      const finding = securityCenter(value).findings.find(finding => (
+        finding.id.startsWith("regex-incomplete:")
+      ));
+      expect(finding?.summary, item.reason).toBe(item.summary);
+      expect(finding?.recommendation, item.reason).toBe(item.recommendation);
+      expect(finding?.evidence, item.reason).toContain(`未完成原因：${item.label}`);
+    }
+  });
+
   it("hides legacy payment-card fragments and shows corrected raw matches", () => {
     const legacy = snapshot();
     legacy.sessions[0].ai_content!.request_match!.matches = [{

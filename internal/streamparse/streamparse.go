@@ -540,10 +540,24 @@ func sseCompletionEvent(eventName, data string) string {
 				return "finish_reason:" + finish
 			}
 		}
+		if candidates, ok := event["candidates"].([]any); ok {
+			for _, rawCandidate := range candidates {
+				candidate, ok := rawCandidate.(map[string]any)
+				if !ok {
+					continue
+				}
+				finish := strings.ToLower(strings.TrimSpace(firstNonEmptyValue(
+					candidate["finishReason"], candidate["finish_reason"],
+				)))
+				if finish != "" && finish != "finish_reason_unspecified" {
+					return "gemini_finish_reason:" + finish
+				}
+			}
+		}
 	}
 	switch strings.ToLower(eventName) {
 	case "response.completed", "response.done", "response.failed",
-		"response.incomplete", "message_stop", "full_msg_notify":
+		"response.incomplete", "message_stop", "full_msg_notify", "sse_reply_end":
 		return strings.ToLower(eventName)
 	default:
 		return ""

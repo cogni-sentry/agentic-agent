@@ -518,7 +518,9 @@ func TestAnalyzeDoubaoSSE(t *testing.T) {
 		map[string][]string{"Content-Type": {"text/event-stream"}},
 		http.StatusOK,
 	)
-	if result.StreamType != "SSE" || result.Prompt != "你好，你是谁" || result.Response != "我是豆包。" {
+	if result.StreamType != "SSE" || result.Prompt != "你好，你是谁" ||
+		result.Response != "我是豆包。" || !result.Complete ||
+		result.CompletionEvent != "sse_reply_end" {
 		t.Fatalf("result = %#v", result)
 	}
 	if len(result.Messages) != 4 {
@@ -741,7 +743,7 @@ func TestAnalyzeGeminiGenerateContentJSONAndSSE(t *testing.T) {
 
 	sseResponse := []byte(
 		"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Gemini\"}]}}]}\n\n" +
-			"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\" SSE 回复\"}]}}]}\n\n",
+			"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\" SSE 回复\"}]},\"finishReason\":\"STOP\"}]}\n\n",
 	)
 	sseResult := Analyze(
 		requestBody,
@@ -750,7 +752,8 @@ func TestAnalyzeGeminiGenerateContentJSONAndSSE(t *testing.T) {
 		map[string][]string{"Content-Type": {"text/event-stream"}},
 		http.StatusOK,
 	)
-	if sseResult.Prompt != "Gemini 问题" || sseResult.Response != "Gemini SSE 回复" {
+	if sseResult.Prompt != "Gemini 问题" || sseResult.Response != "Gemini SSE 回复" ||
+		!sseResult.Complete || sseResult.CompletionEvent != "gemini_finish_reason:stop" {
 		t.Fatalf("Gemini SSE result = %#v", sseResult)
 	}
 }

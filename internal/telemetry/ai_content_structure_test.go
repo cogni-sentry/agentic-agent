@@ -151,6 +151,16 @@ func TestDoubaoResponseStructureMergesNotifyAndPatchChunks(t *testing.T) {
 	}
 }
 
+func TestResponseModelReadsGeminiModelVersionFromSSE(t *testing.T) {
+	body := []byte(
+		"data: {\"responseId\":\"g-1\",\"modelVersion\":\"gemini-test\"," +
+			"\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"answer\"}]}}]}\n\n",
+	)
+	if got := ResponseModel(body); got != "gemini-test" {
+		t.Fatalf("response model = %q", got)
+	}
+}
+
 func TestResponseStructureMergesStreamingDeltasIntoFinalMessages(t *testing.T) {
 	body := []byte(
 		"event: response.reasoning_text.delta\n" +

@@ -98,6 +98,8 @@ cd desktop && npm run test && npm run build
 - 主库与分析库分离，首页统计仅从分析库桶读取；
 - 会话增量、7 天保留和主库/分析库共享容量；
 - AI 内容长度、脱敏、SSE 提取，以及非 AI 内容不落库；
+- AI 请求的 gzip、deflate、zstd 和多层 Content-Encoding 必须使用同一有界解码路径；已解码内容不得二次解压，解码失败必须区分编码不支持、数据不完整、解压超限和解码错误；
+- 供应商协议矩阵必须通过终端本地 MITM 到受控 TLS 源站实测 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、DeepSeek、Gemini 和豆包；逐项验证源站线上字节不变、模型与双向消息解析、协议识别，以及请求和响应规则检查完整；
 - 单元测试不得探测或重置宿主机的真实网络连接；系统级副作用通过显式适配器注入，
   只有 Guard 守护进程装配真实实现；
 - Desktop 未打开时资源样本仍持久化；

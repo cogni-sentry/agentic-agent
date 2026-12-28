@@ -850,6 +850,7 @@ const templateTranslations: Array<[RegExp, string]> = [
     "$1 total: $2 with results, $3 matched or need review, $4 incomplete"],
   [/^筛选后 (\d+) \/ (\d+) 条$/, "$1 / $2 after filtering"],
   [/^(\d+) 条告警$/, "$1 alerts"],
+  [/^未完成原因：(.+)$/, "Incomplete reason: $1"],
   [/^(.+)；另有 (\d+) 条新告警$/, "$1; $2 more new alerts"],
   [/^查看告警详细说明：(.+)$/, "View alert details: $1"],
   [/^(\d+) 项依据$/, "$1 evidence items"],
@@ -1030,6 +1031,34 @@ const supplementalTranslations: Record<string, string> = {
   "内容分段": "content segments",
   "已扫描单元": "units scanned",
   "风险告警": "Risk alerts",
+  "压缩内容损坏或解码失败": "Compressed content is corrupt or could not be decoded",
+  "内容已捕获，但压缩内容损坏或解码失败，尚未完成规则检查。":
+    "Content was captured, but its compressed payload is corrupt or could not be decoded, so rule checks did not complete.",
+  "稍后重试；如果持续出现，请检查应用是否更新了压缩格式或连接是否被中断。":
+    "Try again later. If this persists, check whether the app changed its compression format or the connection was interrupted.",
+  "压缩内容未完整接收": "Compressed content was not received in full",
+  "压缩内容未完整接收，尚未完成规则检查。":
+    "Compressed content was not received in full, so rule checks did not complete.",
+  "稍后重试；如果持续出现，请检查连接是否中断或应用是否传输了不完整内容。":
+    "Try again later. If this persists, check whether the connection was interrupted or the app sent incomplete content.",
+  "当前 Guard 不支持该压缩编码": "Guard does not support this content encoding",
+  "当前 Guard 不支持该压缩编码，尚未完成规则检查。":
+    "Guard does not support this content encoding, so rule checks did not complete.",
+  "请更新 Guard；如果应用支持，可关闭传输压缩后重试。":
+    "Update Guard, or disable transport compression in the app and try again if supported.",
+  "解压后的内容超过安全检查上限": "Decoded content exceeds the security check limit",
+  "解压后的内容超过安全检查上限，尚未完成规则检查。":
+    "Decoded content exceeds the security check limit, so rule checks did not complete.",
+  "该内容超过本机安全检查上限，重试不会改变结果；请缩小单次请求或提高检查上限。":
+    "This content exceeds the local security check limit. Retrying will not change the result; reduce the request size or raise the check limit.",
+  "内容捕获被截断": "Content capture was truncated",
+  "内容捕获被截断，尚未完成规则检查。":
+    "Content capture was truncated, so rule checks did not complete.",
+  "内容捕获失败": "Content capture failed",
+  "内容捕获失败，尚未完成规则检查。":
+    "Content capture failed, so rule checks did not complete.",
+  "请检查连接是否中断；如果持续出现，请重试或更新应用与 Guard。":
+    "Check whether the connection was interrupted. If this persists, try again or update the app and Guard.",
   "新告警": "New alert",
   "查看告警": "View alert",
   "关闭告警弹窗": "Dismiss alert notification",

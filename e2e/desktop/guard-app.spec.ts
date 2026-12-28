@@ -638,6 +638,35 @@ test("new actionable alerts pop up in the bottom-right and are not repeated", as
   await expect(page.getByTestId("security-alert-toast")).toHaveCount(0);
 });
 
+test("compressed request decode gaps explain the exact incomplete reason", async ({ page, request }) => {
+  const response = await request.get("http://127.0.0.1:18091/api/snapshot");
+  const snapshot = await response.json();
+  const target = snapshot.sessions.find((session: { ai_content?: { request_match?: { matches?: unknown[] } } }) => (
+    session.ai_content?.request_match
+  ));
+  target.ai_content.request_match = {
+    ...target.ai_content.request_match,
+    status: "incomplete",
+    reason: "request_decode_failed",
+    matches: [],
+  };
+  await page.route("**/api/snapshot", route => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify(snapshot),
+  }));
+
+  await page.goto("/security");
+  const incomplete = page.getByTestId("security-finding-regex").filter({
+    hasText: "没有完成规则检查",
+  });
+  await expect(incomplete).toContainText("内容已捕获，但压缩内容损坏或解码失败，尚未完成规则检查。");
+  await incomplete.getByTestId("security-finding-open").click();
+  const detail = page.getByTestId("page-security-alert-detail");
+  await expect(detail).toContainText("内容已捕获，但压缩内容损坏或解码失败，尚未完成规则检查。");
+  await expect(detail).toContainText("未完成原因：压缩内容损坏或解码失败");
+});
+
 test("security findings paginate, search, and filter without losing context", async ({ page, request }) => {
   const response = await request.get("http://127.0.0.1:18091/api/snapshot");
   const snapshot = await response.json();
