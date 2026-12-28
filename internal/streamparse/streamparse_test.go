@@ -99,6 +99,30 @@ func TestAnalyzeSSE(t *testing.T) {
 	}
 }
 
+func TestAnalyzeOpenAISSEDoesNotTurnDoneSentinelIntoAssistantText(t *testing.T) {
+	responseBody := []byte(
+		"data: {\"model\":\"gpt-test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"answer\"}}]}\n\n" +
+			"data: [DONE]\n\n",
+	)
+	result := Analyze(
+		[]byte(`{"model":"gpt-test","messages":[{"role":"user","content":"question"}]}`),
+		responseBody,
+		nil,
+		map[string][]string{"Content-Type": {"text/event-stream"}},
+		http.StatusOK,
+	)
+	if result.Response != "answer" || !result.Complete ||
+		result.CompletionEvent != "[DONE]" {
+		t.Fatalf("OpenAI SSE result = %#v", result)
+	}
+	for _, message := range result.Messages {
+		if message.Direction == "response" &&
+			strings.Contains(message.Text, "[DONE]") {
+			t.Fatalf("completion sentinel became a message: %#v", result.Messages)
+		}
+	}
+}
+
 func TestAnalyzeExtractsBusinessModelUsage(t *testing.T) {
 	requestBody := []byte(`{"model":"gpt-4.1-mini","messages":[{"role":"user","content":"hello"}]}`)
 	responseBody := []byte(`{

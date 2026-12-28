@@ -756,6 +756,9 @@ func appendSSEToolUse(result *Result, state *sseToolUseState) {
 }
 
 func sseEventText(eventName, data string) string {
+	if strings.TrimSpace(data) == "[DONE]" {
+		return ""
+	}
 	var event map[string]any
 	if json.Unmarshal([]byte(data), &event) != nil {
 		return boundedText(data)

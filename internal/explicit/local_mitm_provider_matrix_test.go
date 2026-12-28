@@ -199,7 +199,7 @@ func TestLocalMITMParsesRepresentativeProviderProtocols(t *testing.T) {
 				t.Fatalf("%s request structure = %#v", testCase.name, content.RequestStructure)
 			}
 			if content.ResponseStructure == nil ||
-				!providerMessagesContain(content.ResponseStructure.Messages, testCase.wantResponseText) {
+				!providerMessagesEqual(content.ResponseStructure.Messages, testCase.wantResponseText) {
 				t.Fatalf("%s response structure = %#v", testCase.name, content.ResponseStructure)
 			}
 			if testCase.wantRequestAPI != "" &&
@@ -222,6 +222,18 @@ func TestLocalMITMParsesRepresentativeProviderProtocols(t *testing.T) {
 			}
 		})
 	}
+}
+
+func providerMessagesEqual(
+	messages []telemetry.AIMessagePreview,
+	want string,
+) bool {
+	for _, message := range messages {
+		if message.Content == want {
+			return true
+		}
+	}
+	return false
 }
 
 func providerMessagesContain(
