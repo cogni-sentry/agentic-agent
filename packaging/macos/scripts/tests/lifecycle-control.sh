@@ -350,9 +350,19 @@ export AGENTICGUARD_ACCESS_ACK_FILE="$WORK/tcc-onboarding-complete"
 export AGENTICGUARD_ACCESS_PROBE_HOME="$WORK/home"
 export AGENTICGUARD_ACCESS_FDA_PROBE_FILE="$WORK/fda-probe"
 export AGENTICGUARD_STARTUP_CANARY_RETRY_SECONDS=0
+export AGENTICGUARD_DESKTOP_APP="$WORK/Applications/AgenticGuard.app"
+export AGENTICGUARD_UNINSTALL_HELPER="$WORK/agenticguard-uninstall"
+export AGENTICGUARD_AUTO_UNINSTALL_PLIST="$WORK/auto-uninstall.plist"
+export AGENTICGUARD_AUTO_CLEANUP_GRACE_SECONDS=0
 export TMPDIR="$WORK/removed-installer-sandbox"
 
 mkdir -p "$WORK/home/Desktop" "$WORK/home/Documents" "$WORK/home/Downloads"
+mkdir -p "$AGENTICGUARD_DESKTOP_APP"
+cat >"$AGENTICGUARD_UNINSTALL_HELPER" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >>"$WORK/auto-uninstall.log"
+EOF
+chmod 0755 "$AGENTICGUARD_UNINSTALL_HELPER"
 touch "$AGENTICGUARD_NETWORK_SAFETY_PLIST"
 touch "$AGENTICGUARD_NETWORK_FENCE_PLIST"
 printf 'probe\n' >"$AGENTICGUARD_ACCESS_FDA_PROBE_FILE"
@@ -1158,5 +1168,22 @@ rm -f "$AGENTICGUARD_RUNTIME_DIR/pf-anchor"
 "$CONTROL" clear-network
 [[ ! -s "$AGENTICGUARD_FAKE_PF_LOG" ]] ||
     { echo "controller touched PF without a current-terminal anchor lease" >&2; exit 1; }
+
+# Finder/Launchpad removal deletes the app bundle without invoking package
+# scripts. The safety job must hand off to the installed purge helper once the
+# bundle is gone, while normal recovery with the app present must not.
+: >"$AGENTICGUARD_FAKE_LAUNCHCTL_LOG"
+rm -rf "$AGENTICGUARD_DESKTOP_APP"
+AGENTICGUARD_AUTO_CLEANUP_GRACE_SECONDS=15 "$CONTROL" recover-network
+if grep -Fq "bootstrap system $AGENTICGUARD_AUTO_UNINSTALL_PLIST" "$AGENTICGUARD_FAKE_LAUNCHCTL_LOG"; then
+    echo "recover-network scheduled uninstall during the grace interval" >&2
+    exit 1
+fi
+[[ -s "$AGENTICGUARD_RUNTIME_DIR/app-uninstall-observed" ]]
+AGENTICGUARD_AUTO_CLEANUP_GRACE_SECONDS=0 "$CONTROL" recover-network
+grep -Fq "bootstrap system $AGENTICGUARD_AUTO_UNINSTALL_PLIST" "$AGENTICGUARD_FAKE_LAUNCHCTL_LOG" ||
+    { echo "recover-network did not start automatic uninstall" >&2; exit 1; }
+grep -Fq -- "--automatic" "$AGENTICGUARD_AUTO_UNINSTALL_PLIST" ||
+    { echo "automatic uninstall job did not target the purge helper" >&2; exit 1; }
 
 echo "LIFECYCLE_CONTROL_TEST_OK"

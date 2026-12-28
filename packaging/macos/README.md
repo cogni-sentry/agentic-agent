@@ -158,6 +158,15 @@ CA 在 Desktop 导入凭据时写入当前登录用户的受信任证书设置�
 LaunchAgent/LaunchDaemon、sudoers、安装回执，以及所有本地用户下列出的
 AgenticGuard Desktop 缓存、偏好、WebKit/HTTP 存储和旧状态目录；不会删除源码
 目录或名称仅偶然包含 AgenticGuard 的其他应用数据。
+卸载末尾会复核进程、launchd 服务、精确路径、系统/用户钥匙串、curl CA、
+临时文件、崩溃报告和安装回执；任一残留都会使卸载返回失败并记录到系统日志。
+
+macOS 不会在 Finder/Launchpad 删除 App 时执行安装包脚本。因此安装包会把同一
+清理器部署到 `/usr/local/agenticguard/bin/agenticguard-uninstall`，由已安装的
+`network-safety` 在 `/Applications/AgenticGuard.app` 连续消失约 15 秒后自动
+触发完整清理，并在清理和复核成功后注销自身。应用短暂替换或升级时不会立即触发；
+如清理失败，清理器和安全守护会保留并在下一个周期重试。普通升级仍应安装完整
+`.pkg`，该流程会先停用安全守护，避免在替换 App 时触发自动清理。
 
 macOS 重启不会启动 Guard。安装包会部署一个低频网络安全守护：Guard 不健康时
 自动清空 PF 规则并恢复直连，防止此前被接管的应用被导向已停止的本地 Guard。

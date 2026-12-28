@@ -57,7 +57,8 @@ rm -f "$HOME/Library/LaunchAgents/com.agenticguard.guard.plist"
 rm -rf "$HOME/Library/Application Support/AgenticGuard"
 
 product_processes_running() {
-    pgrep -f '^/usr/local/agenticguard/bin/guard ' >/dev/null 2>&1 ||
+    pgrep -f '^/usr/local/agenticguard/bin/(guard|agenticguard-control|agenticguard-network-fence)( |$)' \
+        >/dev/null 2>&1 ||
         pgrep -x agenticguard-desktop >/dev/null 2>&1
 }
 
@@ -69,6 +70,17 @@ if product_processes_running; then
     echo "卸载后仍检测到 AgenticGuard 进程" >&2
     exit 1
 fi
+for label in \
+    com.agenticguard.auto-uninstall \
+    com.agenticguard.network-safety \
+    com.agenticguard.network-fence \
+    com.agenticguard.guard \
+    com.agenticguard.transparent; do
+    if launchctl print "system/$label" >/dev/null 2>&1; then
+        echo "卸载后仍加载 AgenticGuard 系统服务: $label" >&2
+        exit 1
+    fi
+done
 temporary_leftovers="$(
     /usr/bin/find /private/tmp /var/tmp /var/log -maxdepth 1 \
         -name 'agenticguard-*' -print 2>/dev/null || true
@@ -82,6 +94,13 @@ for path in \
     /Applications/AgenticGuard.app \
     /usr/local/agenticguard \
     "/Library/Application Support/AgenticGuard" \
+    "/Library/Application Support/AgenticGuard-upgrade-db-backup" \
+    "/Library/Application Support/com.agenticguard.desktop" \
+    "/Library/Caches/com.agenticguard.desktop" \
+    "/Library/Preferences/com.agenticguard.desktop.plist" \
+    "/Library/Preferences/com.agenticguard.guard.plist" \
+    "/Library/WebKit/com.agenticguard.desktop" \
+    /var/backups/agenticguard \
     /Library/Logs/AgenticGuard \
     /Library/LaunchDaemons/com.agenticguard.guard.plist \
     /Library/LaunchDaemons/com.agenticguard.transparent.plist \
@@ -89,16 +108,23 @@ for path in \
     /Library/LaunchDaemons/com.agenticguard.network-fence.plist \
     /Library/LaunchAgents/com.agenticguard.install-user-trust.plist \
     "$HOME/Library/LaunchAgents/com.agenticguard.guard.plist" \
+    "$HOME/Library/LaunchAgents/com.agenticguard.transparent.plist" \
     "$HOME/Library/LaunchAgents/com.agenticguard.node-extra-ca.plist" \
+    "$HOME/Applications/AgenticGuard.app" \
     "$HOME/Library/Caches/AgenticGuard" \
     "$HOME/Library/Caches/com.agenticguard.desktop" \
+    "$HOME/Library/Caches/com.agenticguard.guard" \
     "$HOME/Library/Application Support/AgenticGuard" \
     "$HOME/Library/Application Support/com.agenticguard.desktop" \
     "$HOME/Library/Preferences/com.agenticguard.desktop.plist" \
+    "$HOME/Library/Preferences/com.agenticguard.guard.plist" \
     "$HOME/Library/WebKit/com.agenticguard.desktop" \
     "$HOME/Library/HTTPStorages/com.agenticguard.desktop" \
+    "$HOME/Library/Containers/com.agenticguard.desktop" \
+    "$HOME/Library/Application Scripts/com.agenticguard.desktop" \
     "$HOME/Library/Saved Application State/com.agenticguard.desktop.savedState" \
     "$HOME/Library/Logs/AgenticGuard" \
+    "$HOME/Library/Logs/com.agenticguard.desktop" \
     /etc/sudoers.d/agenticguard; do
     if [[ -e "$path" ]]; then
         echo "卸载后仍存在: $path" >&2

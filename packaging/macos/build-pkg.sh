@@ -258,12 +258,22 @@ cp "$ROOT_DIR/packaging/macos/bin/import-credentials.sh" \
     "$PAYLOAD/usr/local/agenticguard/bin/import-credentials.sh"
 cp "$ROOT_DIR/packaging/macos/bin/install-user-ca-trust.sh" \
     "$PAYLOAD/usr/local/agenticguard/bin/install-user-ca-trust.sh"
+cp "$ROOT_DIR/packaging/macos/scripts/uninstaller/preinstall" \
+    "$PAYLOAD/usr/local/agenticguard/bin/agenticguard-uninstall"
 cp "$ROOT_DIR/packaging/macos/scripts/lib/user-root-ca-trust.sh" \
     "$PAYLOAD/usr/local/agenticguard/bin/user-root-ca-trust.sh"
 cp "$ROOT_DIR/packaging/macos/scripts/lib/root-ca-trust.sh" \
     "$PAYLOAD/usr/local/agenticguard/bin/root-ca-trust.sh"
 cp "$ROOT_DIR/packaging/macos/scripts/lib/node-extra-ca.sh" \
     "$PAYLOAD/usr/local/agenticguard/bin/node-extra-ca.sh"
+cp "$ROOT_DIR/packaging/macos/scripts/lib/curl-ca-bundle.sh" \
+    "$PAYLOAD/usr/local/agenticguard/bin/curl-ca-bundle.sh"
+cp "$ROOT_DIR/packaging/macos/scripts/lib/network-proxy-cleanup.sh" \
+    "$PAYLOAD/usr/local/agenticguard/bin/network-proxy-cleanup.sh"
+cp "$ROOT_DIR/packaging/macos/scripts/lib/terminate-product-processes.sh" \
+    "$PAYLOAD/usr/local/agenticguard/bin/terminate-product-processes.sh"
+cp "$ROOT_DIR/packaging/macos/scripts/lib/user-product-state.sh" \
+    "$PAYLOAD/usr/local/agenticguard/bin/user-product-state.sh"
 if [[ -n "$CREDENTIALS_DIR" ]]; then
     /usr/bin/install -m 0644 "$CREDENTIALS_DIR/ca.pem" \
         "$PAYLOAD/usr/local/agenticguard/config/certs/ca.pem"
@@ -277,9 +287,14 @@ chmod 0755 \
     "$PAYLOAD/usr/local/agenticguard/bin/agenticguard-network-fence" \
     "$PAYLOAD/usr/local/agenticguard/bin/import-credentials.sh" \
     "$PAYLOAD/usr/local/agenticguard/bin/install-user-ca-trust.sh" \
+    "$PAYLOAD/usr/local/agenticguard/bin/agenticguard-uninstall" \
     "$PAYLOAD/usr/local/agenticguard/bin/user-root-ca-trust.sh" \
     "$PAYLOAD/usr/local/agenticguard/bin/root-ca-trust.sh" \
-    "$PAYLOAD/usr/local/agenticguard/bin/node-extra-ca.sh"
+    "$PAYLOAD/usr/local/agenticguard/bin/node-extra-ca.sh" \
+    "$PAYLOAD/usr/local/agenticguard/bin/curl-ca-bundle.sh" \
+    "$PAYLOAD/usr/local/agenticguard/bin/network-proxy-cleanup.sh" \
+    "$PAYLOAD/usr/local/agenticguard/bin/terminate-product-processes.sh" \
+    "$PAYLOAD/usr/local/agenticguard/bin/user-product-state.sh"
 
 shell_quote() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
@@ -354,6 +369,7 @@ cp "$ROOT_DIR/packaging/macos/scripts/lib/user-product-state.sh" "$INSTALLER_SCR
 cp "$ROOT_DIR/packaging/macos/scripts/lib/user-product-state.sh" "$UNINSTALLER_SCRIPTS/user-product-state.sh"
 cp "$ROOT_DIR/packaging/macos/scripts/lib/upgrade-db-backup.sh" "$INSTALLER_SCRIPTS/upgrade-db-backup.sh"
 cp "$ROOT_DIR/packaging/macos/scripts/lib/terminate-product-processes.sh" "$INSTALLER_SCRIPTS/terminate-product-processes.sh"
+cp "$ROOT_DIR/packaging/macos/scripts/lib/terminate-product-processes.sh" "$UNINSTALLER_SCRIPTS/terminate-product-processes.sh"
 cp "$ROOT_DIR/packaging/macos/scripts/lib/user-root-ca-trust.sh" "$INSTALLER_SCRIPTS/user-root-ca-trust.sh"
 cp "$ROOT_DIR/packaging/macos/scripts/lib/user-root-ca-trust.sh" "$UNINSTALLER_SCRIPTS/user-root-ca-trust.sh"
 cp "$ROOT_DIR/packaging/macos/scripts/lib/root-ca-trust.sh" "$INSTALLER_SCRIPTS/root-ca-trust.sh"
@@ -373,6 +389,7 @@ chmod 0644 \
     "$INSTALLER_SCRIPTS/curl-ca-bundle.sh" \
     "$INSTALLER_SCRIPTS/upgrade-db-backup.sh" \
     "$INSTALLER_SCRIPTS/terminate-product-processes.sh" \
+    "$UNINSTALLER_SCRIPTS/terminate-product-processes.sh" \
     "$UNINSTALLER_SCRIPTS/curl-ca-bundle.sh" \
     "$UNINSTALLER_SCRIPTS/network-proxy-cleanup.sh"
 /usr/bin/xattr -cr "$INSTALLER_SCRIPTS" "$UNINSTALLER_SCRIPTS" 2>/dev/null || true

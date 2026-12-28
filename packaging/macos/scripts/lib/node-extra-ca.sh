@@ -6,44 +6,62 @@
 # CA added through this library.
 AGENTICGUARD_NODE_CA_BUNDLE="${AGENTICGUARD_NODE_CA_BUNDLE:-/usr/local/agenticguard/config/certs/node-extra-ca.pem}"
 AGENTICGUARD_NODE_CA_STATE="${AGENTICGUARD_NODE_CA_STATE:-/Library/Application Support/AgenticGuard/node-extra-ca.env}"
+AGENTICGUARD_NODE_LAUNCHCTL_BIN="${AGENTICGUARD_NODE_LAUNCHCTL_BIN:-/bin/launchctl}"
 
 agenticguard_console_user() {
+    if [[ -n "${AGENTICGUARD_CONSOLE_USER:-}" ]]; then
+        printf '%s\n' "$AGENTICGUARD_CONSOLE_USER"
+        return
+    fi
     /usr/bin/stat -f %Su /dev/console 2>/dev/null || printf '%s\n' "${SUDO_USER:-$(/usr/bin/id -un)}"
 }
 
 agenticguard_console_uid() {
+    if [[ -n "${AGENTICGUARD_CONSOLE_UID:-}" ]]; then
+        printf '%s\n' "$AGENTICGUARD_CONSOLE_UID"
+        return
+    fi
     /usr/bin/stat -f %u /dev/console 2>/dev/null || printf '%s\n' "${SUDO_UID:-$(/usr/bin/id -u)}"
 }
 
 agenticguard_user_home() {
     local user="$1"
+    if [[ -n "${AGENTICGUARD_CONSOLE_HOME:-}" &&
+        "$user" == "${AGENTICGUARD_CONSOLE_USER:-}" ]]; then
+        printf '%s\n' "$AGENTICGUARD_CONSOLE_HOME"
+        return
+    fi
     /usr/bin/dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null |
         /usr/bin/awk '{print $2}'
 }
 
 agenticguard_read_launchctl_env() {
     local uid="$1" name="$2"
-    /bin/launchctl asuser "$uid" /bin/launchctl getenv "$name" 2>/dev/null || true
+    "$AGENTICGUARD_NODE_LAUNCHCTL_BIN" asuser "$uid" \
+        "$AGENTICGUARD_NODE_LAUNCHCTL_BIN" getenv "$name" 2>/dev/null || true
 }
 
 agenticguard_set_launchctl_env() {
     local uid="$1" name="$2" value="$3"
-    /bin/launchctl asuser "$uid" /bin/launchctl setenv "$name" "$value"
+    "$AGENTICGUARD_NODE_LAUNCHCTL_BIN" asuser "$uid" \
+        "$AGENTICGUARD_NODE_LAUNCHCTL_BIN" setenv "$name" "$value"
 }
 
 agenticguard_unset_launchctl_env() {
     local uid="$1" name="$2"
-    /bin/launchctl asuser "$uid" /bin/launchctl unsetenv "$name"
+    "$AGENTICGUARD_NODE_LAUNCHCTL_BIN" asuser "$uid" \
+        "$AGENTICGUARD_NODE_LAUNCHCTL_BIN" unsetenv "$name"
 }
 
 agenticguard_bootout_user_agent() {
     local uid="$1"
-    /bin/launchctl bootout "gui/$uid/com.agenticguard.node-extra-ca" >/dev/null 2>&1 || true
+    "$AGENTICGUARD_NODE_LAUNCHCTL_BIN" bootout \
+        "gui/$uid/com.agenticguard.node-extra-ca" >/dev/null 2>&1 || true
 }
 
 agenticguard_bootstrap_user_agent() {
     local uid="$1" plist="$2"
-    /bin/launchctl bootstrap "gui/$uid" "$plist"
+    "$AGENTICGUARD_NODE_LAUNCHCTL_BIN" bootstrap "gui/$uid" "$plist"
 }
 
 agenticguard_state_value() {

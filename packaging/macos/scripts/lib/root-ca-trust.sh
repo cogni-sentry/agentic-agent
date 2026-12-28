@@ -361,7 +361,10 @@ agenticguard_remove_named_root_cas() {
     certificates="$(agenticguard_named_certificates "$name" "$keychain")" || return $?
     while read -r fingerprint; do
         [[ -n "$fingerprint" ]] || continue
-        "$AGENTICGUARD_SECURITY_BIN" delete-certificate -Z "$fingerprint" "$keychain"
+        # A concurrent pass can remove the certificate between lookup and
+        # deletion. The final named lookup below remains authoritative.
+        "$AGENTICGUARD_SECURITY_BIN" delete-certificate -Z "$fingerprint" "$keychain" ||
+            true
     done < <(
         printf '%s\n' "$certificates" |
             /usr/bin/sed -n 's/^SHA-1 hash: //p'

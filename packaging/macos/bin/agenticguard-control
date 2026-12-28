@@ -34,7 +34,14 @@ NETWORK_SAFETY_LABEL="com.agenticguard.network-safety"
 NETWORK_SAFETY_PLIST="${AGENTICGUARD_NETWORK_SAFETY_PLIST:-/Library/LaunchDaemons/$NETWORK_SAFETY_LABEL.plist}"
 NETWORK_FENCE_LABEL="com.agenticguard.network-fence"
 NETWORK_FENCE_PLIST="${AGENTICGUARD_NETWORK_FENCE_PLIST:-/Library/LaunchDaemons/$NETWORK_FENCE_LABEL.plist}"
+DESKTOP_APP="${AGENTICGUARD_DESKTOP_APP:-/Applications/AgenticGuard.app}"
+UNINSTALL_HELPER="${AGENTICGUARD_UNINSTALL_HELPER:-/usr/local/agenticguard/bin/agenticguard-uninstall}"
+AUTO_UNINSTALL_LABEL="com.agenticguard.auto-uninstall"
+AUTO_UNINSTALL_PLIST="${AGENTICGUARD_AUTO_UNINSTALL_PLIST:-$RUNTIME_DIR/auto-uninstall.plist}"
+AUTO_CLEANUP_OBSERVED_FILE="$RUNTIME_DIR/app-uninstall-observed"
+AUTO_CLEANUP_GRACE_SECONDS="${AGENTICGUARD_AUTO_CLEANUP_GRACE_SECONDS:-15}"
 LOG_DIR="${AGENTICGUARD_LOG_DIR:-/Library/Logs/AgenticGuard}"
+AUTO_UNINSTALL_LOG="$LOG_DIR/auto-uninstall.log"
 GUARD_ERR_LOG="$LOG_DIR/guard.stderr.log"
 HEALTH_URL="${AGENTICGUARD_HEALTH_URL:-http://127.0.0.1:18080/healthz}"
 READY_URL="${AGENTICGUARD_READY_URL:-http://127.0.0.1:18080/readyz}"
@@ -59,6 +66,9 @@ IFCONFIG="${AGENTICGUARD_IFCONFIG:-/sbin/ifconfig}"
 LSOF="${AGENTICGUARD_LSOF:-/usr/sbin/lsof}"
 NC="${AGENTICGUARD_NC:-/usr/bin/nc}"
 LAUNCHCTL="${AGENTICGUARD_LAUNCHCTL:-/bin/launchctl}"
+LOGGER="${AGENTICGUARD_LOGGER:-/usr/bin/logger}"
+DATE="${AGENTICGUARD_DATE:-/bin/date}"
+PLUTIL="${AGENTICGUARD_PLUTIL:-/usr/bin/plutil}"
 TEST_ALLOW_NONROOT="${AGENTICGUARD_CONTROL_ALLOW_NONROOT:-false}"
 IMPORT_CREDENTIALS="/usr/local/agenticguard/bin/import-credentials.sh"
 
@@ -1657,9 +1667,102 @@ configure_upstream() {
     echo "upstream configured: gateway=$gateway server_name=${server_name:-<derived>}"
 }
 
+# Finder/Launchpad removal does not invoke package uninstall scripts. Once the
+# signed app bundle has stayed absent for the grace interval, install a
+# separate one-shot launchd job for the purge helper. It must not remain in the
+# short-lived safety job's lifecycle. On failure the helper unloads this job and
+# leaves the watchdog installed for a later retry; on success it retires both.
+agenticguard_auto_uninstall_if_removed() {
+    local now observed loaded temporary
+
+    if [[ -d "$DESKTOP_APP" ]]; then
+        /bin/rm -f "$AUTO_CLEANUP_OBSERVED_FILE"
+        return 1
+    fi
+    [[ -x "$UNINSTALL_HELPER" ]] || return 1
+    [[ "$AUTO_CLEANUP_GRACE_SECONDS" =~ ^[0-9]+$ ]] || AUTO_CLEANUP_GRACE_SECONDS=15
+    mkdir -p "$RUNTIME_DIR" "$LOG_DIR"
+    chmod 0700 "$RUNTIME_DIR"
+
+    loaded="$("$LAUNCHCTL" print "system/$AUTO_UNINSTALL_LABEL" 2>/dev/null || true)"
+    if [[ "$loaded" == *"state = running"* ]]; then
+        return 0
+    elif [[ -n "$loaded" ]]; then
+        "$LAUNCHCTL" bootout "system/$AUTO_UNINSTALL_LABEL" >/dev/null 2>&1 || true
+    fi
+    /bin/rm -f "$AUTO_UNINSTALL_PLIST"
+
+    now="$("$DATE" +%s 2>/dev/null || true)"
+    [[ "$now" =~ ^[0-9]+$ ]] || return 1
+    observed=""
+    if [[ -r "$AUTO_CLEANUP_OBSERVED_FILE" ]]; then
+        IFS= read -r observed <"$AUTO_CLEANUP_OBSERVED_FILE" || observed=""
+    fi
+    if [[ ! "$observed" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$now" >"$AUTO_CLEANUP_OBSERVED_FILE"
+        chmod 0600 "$AUTO_CLEANUP_OBSERVED_FILE"
+        observed="$now"
+    fi
+    if ((now - observed < AUTO_CLEANUP_GRACE_SECONDS)); then
+        return 1
+    fi
+
+    # Reset the observation window before every attempt. A failed helper exits
+    # without removing its executable/watchdog, so the next interval retries
+    # without a tight launch loop.
+    printf '%s\n' "$now" >"$AUTO_CLEANUP_OBSERVED_FILE"
+    chmod 0600 "$AUTO_CLEANUP_OBSERVED_FILE"
+    temporary="$(/usr/bin/mktemp "$RUNTIME_DIR/.auto-uninstall.XXXXXX")" || return 1
+    /bin/cat >"$temporary" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$AUTO_UNINSTALL_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$UNINSTALL_HELPER</string>
+        <string>--automatic</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>$AUTO_UNINSTALL_LOG</string>
+    <key>StandardErrorPath</key>
+    <string>$AUTO_UNINSTALL_LOG</string>
+</dict>
+</plist>
+EOF
+    chmod 0600 "$temporary"
+    if ! "$PLUTIL" -lint "$temporary" >/dev/null 2>&1; then
+        /bin/rm -f "$temporary"
+        "$LOGGER" -t AgenticGuard \
+            "Automatic AgenticGuard cleanup plist validation failed" \
+            >/dev/null 2>&1 || true
+        return 0
+    fi
+    /bin/mv -f "$temporary" "$AUTO_UNINSTALL_PLIST"
+    "$LOGGER" -t AgenticGuard \
+        "Desktop app removed; scheduling automatic AgenticGuard cleanup" \
+        >/dev/null 2>&1 || true
+    if ! "$LAUNCHCTL" bootstrap system "$AUTO_UNINSTALL_PLIST" >/dev/null 2>&1; then
+        /bin/rm -f "$AUTO_UNINSTALL_PLIST"
+        "$LOGGER" -t AgenticGuard \
+            "Automatic AgenticGuard cleanup job could not be scheduled" \
+            >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
 if [[ "$(/usr/bin/id -u)" -ne 0 && "$TEST_ALLOW_NONROOT" != "true" ]]; then
     echo "agenticguard-control must run as root" >&2
     exit 77
+fi
+if [[ "${1:-}" == "recover-network" ]] && agenticguard_auto_uninstall_if_removed; then
+    exit 0
 fi
 if [[ ! -x "$BIN" || ! -r "$ENV_FILE" ]]; then
     echo "AgenticGuard installation is incomplete" >&2

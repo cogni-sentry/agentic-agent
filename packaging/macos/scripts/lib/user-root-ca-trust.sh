@@ -140,13 +140,18 @@ agenticguard_remove_user_ca_records() {
     /bin/rm -rf "$work_dir"
 }
 
-agenticguard_remove_user_product_cas() {
-    local uid keychain work_dir wrapper name
-    uid="$(agenticguard_console_uid)" || return 0
-    keychain="$(agenticguard_console_keychain "$uid")" || return 0
+agenticguard_remove_product_cas_from_user_keychain() {
+    local uid="$1"
+    local home="$2"
+    local keychain="$3"
+    local work_dir wrapper
+
+    [[ "$uid" =~ ^[0-9]+$ && "$uid" -ne 0 ]] || return 0
+    [[ -n "$home" && -d "$home" && -f "$keychain" ]] || return 0
     work_dir="$(/usr/bin/mktemp -d /var/tmp/agenticguard-user-ca-remove.XXXXXX)" || return 1
     wrapper="$work_dir/security-as-user"
-    if ! agenticguard_write_console_security_wrapper "$wrapper" "$uid"; then
+    if ! AGENTICGUARD_CONSOLE_HOME="$home" \
+        agenticguard_write_console_security_wrapper "$wrapper" "$uid"; then
         /bin/rm -rf "$work_dir"
         return 1
     fi
@@ -156,4 +161,36 @@ agenticguard_remove_user_product_cas() {
         return 1
     fi
     /bin/rm -rf "$work_dir"
+}
+
+agenticguard_delete_user_keychain_fingerprints() {
+    local uid="$1"
+    local home="$2"
+    local keychain="$3"
+    local work_dir wrapper fingerprint
+    shift 3
+
+    [[ "$uid" =~ ^[0-9]+$ && "$uid" -ne 0 ]] || return 0
+    [[ -n "$home" && -d "$home" && -f "$keychain" ]] || return 0
+    [[ "$#" -gt 0 ]] || return 0
+    work_dir="$(/usr/bin/mktemp -d /var/tmp/agenticguard-user-ca-delete.XXXXXX)" || return 1
+    wrapper="$work_dir/security-as-user"
+    if ! AGENTICGUARD_CONSOLE_HOME="$home" \
+        agenticguard_write_console_security_wrapper "$wrapper" "$uid"; then
+        /bin/rm -rf "$work_dir"
+        return 1
+    fi
+    for fingerprint in "$@"; do
+        [[ -n "$fingerprint" ]] || continue
+        "$wrapper" delete-certificate -Z "$fingerprint" "$keychain" >/dev/null 2>&1 || true
+    done
+    /bin/rm -rf "$work_dir"
+}
+
+agenticguard_remove_user_product_cas() {
+    local uid keychain home
+    uid="$(agenticguard_console_uid)" || return 0
+    home="$(agenticguard_console_home "$uid")" || return 0
+    keychain="$(agenticguard_console_keychain "$uid")" || return 0
+    agenticguard_remove_product_cas_from_user_keychain "$uid" "$home" "$keychain"
 }

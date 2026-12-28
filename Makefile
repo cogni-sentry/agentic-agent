@@ -8,7 +8,7 @@ DOCKER_OUTPUT_DIR ?= $(CURDIR)/dist
 	test test-linux test-windows test-race test-desktop desktop-install desktop-build \
 	desktop-test desktop-e2e desktop-package package package-linux package-windows \
 	package-macos package-cross-linux package-linux-e2e test-linux-control desktop-web \
-	docker-build docker-build-clean docs-check clean
+	test-macos-uninstaller docker-build docker-build-clean docs-check clean distclean
 
 build:
 	mkdir -p $(BIN_DIR)
@@ -47,6 +47,9 @@ test-linux-control:
 	./packaging/linux/test-control.sh
 	./packaging/linux/test-network-watch.sh
 	./packaging/linux/test-service.sh
+
+test-macos-uninstaller:
+	./packaging/macos/scripts/tests/uninstaller-cleanup.sh
 
 test-race:
 	go test -race -p 1 ./...
@@ -107,6 +110,23 @@ docker-build-clean:
 		--output type=local,dest="$(DOCKER_OUTPUT_DIR)" \
 		.
 
+# Remove local build outputs and test-generated files while preserving packages
+# and installed frontend dependencies for faster iteration.
 clean:
 	rm -rf $(BIN_DIR)
-	rm -rf desktop/dist desktop/src-tauri/target desktop/test-results
+	rm -rf desktop/dist desktop/src-tauri/target desktop/src-tauri/gen
+	rm -rf desktop/test-results desktop/playwright-report desktop/coverage
+	rm -rf e2e/test-results e2e/playwright-report e2e/coverage
+	rm -rf test-results playwright-report coverage
+	rm -f desktop/playwright.config.js desktop/playwright.config.d.ts
+	rm -f desktop/vite.config.js desktop/vite.config.d.ts
+
+# Full local reset: remove installer artifacts, dependency trees, frontend/Rust
+# compiler caches and repository-local temporary files. Global Go/Rust/npm
+# caches are intentionally untouched because other checkouts may share them.
+distclean: clean
+	rm -rf dist
+	rm -rf desktop/node_modules e2e/node_modules
+	rm -rf .cache .gotmp .turbo .vite desktop/.cache desktop/.turbo desktop/.vite
+	rm -rf e2e/.cache e2e/.turbo e2e/.vite
+	find . -path './.git' -prune -o -type f -name '*.tsbuildinfo' -delete

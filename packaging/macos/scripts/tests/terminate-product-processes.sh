@@ -39,6 +39,8 @@ grep -Fq -- '-TERM -f /usr/local/agenticguard/bin/agenticguard-control' "$CALL_L
     fail "legacy lifecycle controller was not terminated"
 grep -Fq -- '-TERM -f /usr/local/agenticguard/bin/guard' "$CALL_LOG" ||
     fail "legacy Guard was not terminated"
+grep -Fq -- '-TERM -f /usr/local/agenticguard/bin/agenticguard-network-fence' "$CALL_LOG" ||
+    fail "legacy network fence was not terminated"
 if grep -Fq -- '-KILL' "$CALL_LOG"; then
     fail "a clean shutdown was escalated to SIGKILL"
 fi
@@ -49,5 +51,7 @@ grep -Fq -- '-KILL -f /usr/local/agenticguard/bin/agenticguard-control' "$CALL_L
     fail "stuck legacy lifecycle controller was not force-terminated"
 grep -Fq -- '-KILL -f /usr/local/agenticguard/bin/guard' "$CALL_LOG" ||
     fail "stuck legacy Guard was not force-terminated"
+grep -Fq -- '-KILL -f /usr/local/agenticguard/bin/agenticguard-network-fence' "$CALL_LOG" ||
+    fail "stuck legacy network fence was not force-terminated"
 
 echo "terminate-product-processes: ok"

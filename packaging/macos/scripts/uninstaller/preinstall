@@ -1,20 +1,97 @@
 #!/bin/bash
-set -euo pipefail
+# Uninstall is a purge operation. Continue after individual cleanup failures so
+# later components are still removed, then fail once with a residual report.
+set -uo pipefail
+
+AUTO_CLEANUP=false
+if [[ "${1:-}" == "--automatic" ]]; then
+    AUTO_CLEANUP=true
+fi
+
+FS_ROOT="${AGENTICGUARD_UNINSTALL_TEST_ROOT:-}"
+if [[ -n "$FS_ROOT" ]]; then
+    FS_ROOT="${FS_ROOT%/}"
+    if [[ -z "$FS_ROOT" || "$FS_ROOT" != /* ]]; then
+        echo "invalid AgenticGuard uninstall test root" >&2
+        exit 2
+    fi
+fi
+
+LOGIN_USER_UID="${AGENTICGUARD_CONSOLE_UID:-}"
+if [[ -z "$LOGIN_USER_UID" ]]; then
+    LOGIN_USER_UID="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)"
+fi
+LOGIN_USER_USER="${AGENTICGUARD_CONSOLE_USER:-}"
+if [[ -z "$LOGIN_USER_USER" && "$LOGIN_USER_UID" =~ ^[0-9]+$ && "$LOGIN_USER_UID" -ne 0 ]]; then
+    LOGIN_USER_USER="$(/usr/bin/id -un "$LOGIN_USER_UID" 2>/dev/null || true)"
+fi
+LOGIN_USER_HOME="${AGENTICGUARD_CONSOLE_HOME:-}"
+if [[ -z "$LOGIN_USER_HOME" && -n "$LOGIN_USER_USER" ]]; then
+    LOGIN_USER_HOME="$(
+        /usr/bin/dscl . -read "/Users/$LOGIN_USER_USER" NFSHomeDirectory 2>/dev/null |
+            /usr/bin/awk 'NR == 1 { print $2 }'
+    )"
+fi
+export AGENTICGUARD_CONSOLE_UID="$LOGIN_USER_UID"
+export AGENTICGUARD_CONSOLE_USER="$LOGIN_USER_USER"
+if [[ -n "$LOGIN_USER_HOME" ]]; then
+    export AGENTICGUARD_CONSOLE_HOME="$LOGIN_USER_HOME"
+    export AGENTICGUARD_CONSOLE_KEYCHAIN="$LOGIN_USER_HOME/Library/Keychains/login.keychain-db"
+fi
+
+INSTALL_DIR="$FS_ROOT/usr/local/agenticguard"
+BIN="$INSTALL_DIR/bin/guard"
+CONTROL="$INSTALL_DIR/bin/agenticguard-control"
+ENV_FILE="$INSTALL_DIR/config/install.env"
+FINGERPRINT_FILE="$INSTALL_DIR/config/ca-fingerprints"
+STATE_DIR="$FS_ROOT/Library/Application Support/AgenticGuard"
+STATE_FILE="$STATE_DIR/guard-state.json"
+UPGRADE_DB_BACKUP="$FS_ROOT/Library/Application Support/AgenticGuard-upgrade-db-backup"
+CA_BACKUP_DIR="$FS_ROOT/var/backups/agenticguard"
+LOG_DIR="$FS_ROOT/Library/Logs/AgenticGuard"
+LAUNCH_DIR="$FS_ROOT/Library/LaunchDaemons"
+SYSTEM_LAUNCH_AGENTS="$FS_ROOT/Library/LaunchAgents"
+APP="$FS_ROOT/Applications/AgenticGuard.app"
+SYSTEM_KEYCHAIN="$FS_ROOT/Library/Keychains/System.keychain"
+SUDOERS_FILE="$FS_ROOT/etc/sudoers.d/agenticguard"
+PF_ANCHOR_FILE="$STATE_DIR/runtime/pf-anchor"
+AUTO_UNINSTALL_PLIST="$STATE_DIR/runtime/auto-uninstall.plist"
+DSCL_BIN="${AGENTICGUARD_DSCL_BIN:-/usr/bin/dscl}"
+USERS_ROOT="${AGENTICGUARD_USERS_ROOT:-$FS_ROOT/Users}"
 
 LABEL="com.agenticguard.guard"
 TRANSPARENT_LABEL="com.agenticguard.transparent"
 NETWORK_SAFETY_LABEL="com.agenticguard.network-safety"
 NETWORK_FENCE_LABEL="com.agenticguard.network-fence"
-BIN="/usr/local/agenticguard/bin/guard"
-CONTROL="/usr/local/agenticguard/bin/agenticguard-control"
-STATE_FILE="/Library/Application Support/AgenticGuard/guard-state.json"
-LAUNCH_DIR="/Library/LaunchDaemons"
-MITM_NAME="AgenticGuard MITM Root CA"
-TRANSPORT_NAME="AgenticGuard Transport Root CA"
-FINGERPRINT_FILE="/usr/local/agenticguard/config/ca-fingerprints"
-SYSTEM_KEYCHAIN="/Library/Keychains/System.keychain"
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+AUTO_UNINSTALL_LABEL="com.agenticguard.auto-uninstall"
+NODE_CA_LABEL="com.agenticguard.node-extra-ca"
+USER_TRUST_LABEL="com.agenticguard.install-user-trust"
 
+LAUNCHCTL_BIN="${AGENTICGUARD_LAUNCHCTL_BIN:-/bin/launchctl}"
+PKGUTIL_BIN="${AGENTICGUARD_PKGUTIL_BIN:-/usr/sbin/pkgutil}"
+PFCTL_BIN="${AGENTICGUARD_PFCTL_BIN:-/sbin/pfctl}"
+IFCONFIG_BIN="${AGENTICGUARD_IFCONFIG_BIN:-/sbin/ifconfig}"
+PGREP_BIN="${AGENTICGUARD_PGREP_BIN:-/usr/bin/pgrep}"
+PKILL_BIN="${AGENTICGUARD_PKILL_BIN:-/usr/bin/pkill}"
+SLEEP_BIN="${AGENTICGUARD_SLEEP_BIN:-/bin/sleep}"
+LOGGER_BIN="${AGENTICGUARD_LOGGER_BIN:-/usr/bin/logger}"
+SECURITY_BIN="${AGENTICGUARD_SECURITY_BIN:-/usr/bin/security}"
+
+export AGENTICGUARD_LAUNCHCTL_BIN="$LAUNCHCTL_BIN"
+export AGENTICGUARD_NODE_LAUNCHCTL_BIN="$LAUNCHCTL_BIN"
+export AGENTICGUARD_SECURITY_BIN="$SECURITY_BIN"
+export AGENTICGUARD_CONSOLE_SECURITY_BIN="$SECURITY_BIN"
+export AGENTICGUARD_PKILL="$PKILL_BIN"
+export AGENTICGUARD_PGREP="$PGREP_BIN"
+export AGENTICGUARD_SLEEP="$SLEEP_BIN"
+export AGENTICGUARD_NODE_CA_BUNDLE="$INSTALL_DIR/config/certs/node-extra-ca.pem"
+export AGENTICGUARD_NODE_CA_STATE="$STATE_DIR/node-extra-ca.env"
+export AGENTICGUARD_CURL_CA_BUNDLE="${AGENTICGUARD_CURL_CA_BUNDLE:-$FS_ROOT/etc/ssl/cert.pem}"
+export AGENTICGUARD_CA_BACKUP_DIR="${AGENTICGUARD_CA_BACKUP_DIR:-$CA_BACKUP_DIR}"
+export AGENTICGUARD_NETWORK_PREFERENCES="${AGENTICGUARD_NETWORK_PREFERENCES:-$FS_ROOT/Library/Preferences/SystemConfiguration/preferences.plist}"
+export AGENTICGUARD_USERS_ROOT="$USERS_ROOT"
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=lib/node-extra-ca.sh
 source "$SCRIPT_DIR/node-extra-ca.sh"
 # shellcheck source=lib/root-ca-trust.sh
@@ -25,51 +102,418 @@ source "$SCRIPT_DIR/curl-ca-bundle.sh"
 source "$SCRIPT_DIR/user-root-ca-trust.sh"
 # shellcheck source=lib/user-product-state.sh
 source "$SCRIPT_DIR/user-product-state.sh"
+# shellcheck source=lib/network-proxy-cleanup.sh
+source "$SCRIPT_DIR/network-proxy-cleanup.sh"
+# shellcheck source=lib/terminate-product-processes.sh
+source "$SCRIPT_DIR/terminate-product-processes.sh"
 
-logger -t AgenticGuard "Starting uninstall"
-launchctl bootout "system/$NETWORK_SAFETY_LABEL" >/dev/null 2>&1 || true
-rm -f "$LAUNCH_DIR/$NETWORK_SAFETY_LABEL.plist"
-launchctl bootout "system/$NETWORK_FENCE_LABEL" >/dev/null 2>&1 || true
-rm -f "$LAUNCH_DIR/$NETWORK_FENCE_LABEL.plist"
-CONSOLE_UID="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)"
-if [[ -n "$CONSOLE_UID" && "$CONSOLE_UID" != "0" ]]; then
-    launchctl asuser "$CONSOLE_UID" /usr/bin/pkill -x agenticguard-desktop >/dev/null 2>&1 || true
-fi
+CLEANUP_FAILURES=0
+RECORDED_FINGERPRINTS=()
+PRODUCT_CERT_NAMESPACE="AgenticGuard"
 
-agenticguard_uninstall_node_extra_ca
-agenticguard_cleanup_user_product_state
-if ! agenticguard_remove_curl_ca_bundle; then
-    logger -t AgenticGuard "Failed to remove AgenticGuard curl CA bundle section"
-    exit 1
-fi
-case "/var/backups/agenticguard" in
-    /var/backups/agenticguard) rm -rf "/var/backups/agenticguard" ;;
-esac
+cleanup_error() {
+    CLEANUP_FAILURES=$((CLEANUP_FAILURES + 1))
+    "$LOGGER_BIN" -t AgenticGuard "$1" >/dev/null 2>&1 || true
+    printf 'AgenticGuard uninstall: %s\n' "$1" >&2
+}
 
-PF_ANCHOR_FILE="/Library/Application Support/AgenticGuard/runtime/pf-anchor"
+remove_path() {
+    local path="$1"
+    [[ -n "$path" && "$path" != "/" ]] || return 1
+    if [[ -e "$path" || -L "$path" ]]; then
+        /bin/rm -rf "$path" || return 1
+    fi
+    [[ ! -e "$path" && ! -L "$path" ]]
+}
+
+cleanup_remove_path() {
+    local path="$1"
+    if ! remove_path "$path"; then
+        cleanup_error "could not remove $path"
+    fi
+}
+
+capture_recorded_fingerprints() {
+    local fingerprint
+    [[ -r "$FINGERPRINT_FILE" ]] || return 0
+    while IFS= read -r fingerprint; do
+        fingerprint="$(
+            printf '%s' "$fingerprint" |
+                /usr/bin/tr -d ':[:space:]' |
+                /usr/bin/tr '[:lower:]' '[:upper:]'
+        )"
+        if [[ "$fingerprint" =~ ^[A-F0-9]{40}$ ]]; then
+            RECORDED_FINGERPRINTS+=("$fingerprint")
+        elif [[ -n "$fingerprint" ]]; then
+            cleanup_error "ignored invalid certificate fingerprint in $FINGERPRINT_FILE"
+        fi
+    done <"$FINGERPRINT_FILE"
+}
+
+local_users() {
+    "$DSCL_BIN" . -list /Users UniqueID 2>/dev/null | while read -r user uid; do
+        [[ -n "$user" && "$uid" =~ ^[0-9]+$ && "$uid" -ge 501 ]] || continue
+        home="$(
+            "$DSCL_BIN" . -read "/Users/$user" NFSHomeDirectory 2>/dev/null |
+                /usr/bin/awk 'NR == 1 { print $2 }'
+        )"
+        [[ "$home" == "$USERS_ROOT"/* && "$home" != "$USERS_ROOT/" && -d "$home" ]] || continue
+        printf '%s\t%s\n' "$uid" "$home"
+    done
+}
+
+bootout_system_service() {
+    local label="$1"
+    "$LAUNCHCTL_BIN" bootout "system/$label" >/dev/null 2>&1 || true
+    /bin/rm -f "$LAUNCH_DIR/$label.plist" "$LAUNCH_DIR/$label.plist".before-* 2>/dev/null || true
+}
+
+terminate_desktop_processes() {
+    local attempt
+    "$PKILL_BIN" -TERM -x agenticguard-desktop >/dev/null 2>&1 || true
+    "$PKILL_BIN" -TERM -f \
+        '^/(Applications|Users/[^/]+/Applications)/AgenticGuard\.app/Contents/MacOS/agenticguard-desktop( |$)' \
+        >/dev/null 2>&1 || true
+    for attempt in {1..40}; do
+        if ! "$PGREP_BIN" -x agenticguard-desktop >/dev/null 2>&1 &&
+            ! "$PGREP_BIN" -f \
+                '^/(Applications|Users/[^/]+/Applications)/AgenticGuard\.app/Contents/MacOS/agenticguard-desktop( |$)' \
+                >/dev/null 2>&1; then
+            return 0
+        fi
+        "$SLEEP_BIN" 0.25
+    done
+    "$PKILL_BIN" -KILL -x agenticguard-desktop >/dev/null 2>&1 || true
+    "$PKILL_BIN" -KILL -f \
+        '^/(Applications|Users/[^/]+/Applications)/AgenticGuard\.app/Contents/MacOS/agenticguard-desktop( |$)' \
+        >/dev/null 2>&1 || true
+}
+
+cleanup_legacy_temp_files() {
+    local root
+    for root in "$FS_ROOT/private/tmp" "$FS_ROOT/var/tmp" "$FS_ROOT/var/log"; do
+        [[ -d "$root" ]] || continue
+        /usr/bin/find "$root" -maxdepth 1 -name 'agenticguard-*' \
+            -exec /bin/rm -rf -- {} + 2>/dev/null || true
+    done
+    /usr/bin/find "$FS_ROOT/private/tmp" -maxdepth 1 \
+        -name 'com_agenticguard_desktop_*.sock' \
+        -exec /bin/rm -f -- {} + 2>/dev/null || true
+}
+
+cleanup_crash_reports() {
+    local root paths=()
+    for root in \
+        "$FS_ROOT/Library/Logs/DiagnosticReports" \
+        "$FS_ROOT/Library/Application Support/CrashReporter"; do
+        [[ -d "$root" ]] || continue
+        while IFS= read -r root; do
+            [[ -n "$root" ]] && paths+=("$root")
+        done < <(
+            /usr/bin/find "$root" -maxdepth 1 \
+                \( -name 'agenticguard-desktop_*' -o -name 'AgenticGuard_*' \) -print \
+                2>/dev/null || true
+        )
+    done
+    for root in ${paths[@]+"${paths[@]}"}; do
+        /bin/rm -rf -- "$root" || cleanup_error "could not remove crash report $root"
+    done
+}
+
+remove_named_product_certificates() {
+    local row uid home keychain
+    if ! agenticguard_remove_named_root_cas \
+        "$PRODUCT_CERT_NAMESPACE" "$SYSTEM_KEYCHAIN"; then
+        cleanup_error "could not remove AgenticGuard certificates from System.keychain"
+    fi
+    while IFS=$'\t' read -r uid home; do
+        [[ -n "$uid" && -n "$home" ]] || continue
+        for keychain in \
+            "$home/Library/Keychains/login.keychain-db" \
+            "$home/Library/Keychains/login.keychain"; do
+            [[ -f "$keychain" ]] || continue
+            if ! agenticguard_remove_product_cas_from_user_keychain \
+                "$uid" "$home" "$keychain" >/dev/null 2>&1; then
+                cleanup_error "could not remove AgenticGuard certificates from $keychain"
+            fi
+        done
+    done < <(local_users)
+}
+
+remove_recorded_fingerprints() {
+    local fingerprint uid home keychain
+    [[ "${RECORDED_FINGERPRINTS[@]+set}" == "set" ]] || return 0
+    for fingerprint in ${RECORDED_FINGERPRINTS[@]+"${RECORDED_FINGERPRINTS[@]}"}; do
+        "$SECURITY_BIN" delete-certificate -Z "$fingerprint" "$SYSTEM_KEYCHAIN" \
+            >/dev/null 2>&1 || true
+    done
+    while IFS=$'\t' read -r uid home; do
+        [[ -n "$uid" && -n "$home" ]] || continue
+        for keychain in \
+            "$home/Library/Keychains/login.keychain-db" \
+            "$home/Library/Keychains/login.keychain"; do
+            [[ -f "$keychain" ]] || continue
+            agenticguard_delete_user_keychain_fingerprints \
+                "$uid" "$home" "$keychain" \
+                ${RECORDED_FINGERPRINTS[@]+"${RECORDED_FINGERPRINTS[@]}"} ||
+                cleanup_error "could not delete recorded fingerprints from $keychain"
+        done
+    done < <(local_users)
+}
+
+forget_guard_receipts() {
+    local receipt records
+    records="$("$PKGUTIL_BIN" --pkgs '^com\.agenticguard\.' 2>/dev/null || true)"
+    while IFS= read -r receipt; do
+        [[ "$receipt" == com.agenticguard.* ]] || continue
+        "$PKGUTIL_BIN" --forget "$receipt" >/dev/null 2>&1 || true
+    done <<<"$records"
+}
+
+verify_keychain_clean() {
+    local uid home keychain certificates status fingerprint
+    certificates="$(
+        "$SECURITY_BIN" find-certificate -a -c "$PRODUCT_CERT_NAMESPACE" \
+            -Z "$SYSTEM_KEYCHAIN" 2>/dev/null
+    )"
+    status=$?
+    if [[ "$status" -eq 0 && -n "${certificates//[[:space:]]/}" ]]; then
+        cleanup_error "verification found AgenticGuard certificates in System.keychain"
+    elif [[ "$status" -ne 0 && "$status" -ne 44 ]]; then
+        cleanup_error "could not verify System.keychain certificate removal"
+    fi
+    while IFS=$'\t' read -r uid home; do
+        [[ -n "$uid" && -n "$home" ]] || continue
+        for keychain in \
+            "$home/Library/Keychains/login.keychain-db" \
+            "$home/Library/Keychains/login.keychain"; do
+            [[ -f "$keychain" ]] || continue
+            certificates="$(
+                "$SECURITY_BIN" find-certificate -a -c "$PRODUCT_CERT_NAMESPACE" \
+                    -Z "$keychain" 2>/dev/null
+            )"
+            status=$?
+            if [[ "$status" -eq 0 && -n "${certificates//[[:space:]]/}" ]]; then
+                cleanup_error "verification found AgenticGuard certificates in $keychain"
+            elif [[ "$status" -ne 0 && "$status" -ne 44 ]]; then
+                cleanup_error "could not verify certificate removal from $keychain"
+            fi
+        done
+    done < <(local_users)
+    for fingerprint in ${RECORDED_FINGERPRINTS[@]+"${RECORDED_FINGERPRINTS[@]}"}; do
+        if "$SECURITY_BIN" find-certificate -a -Z "$SYSTEM_KEYCHAIN" 2>/dev/null |
+            /usr/bin/grep -qi "SHA-1 hash: $fingerprint"; then
+            cleanup_error "verification found recorded certificate $fingerprint in System.keychain"
+        fi
+        while IFS=$'\t' read -r uid home; do
+            [[ -n "$uid" && -n "$home" ]] || continue
+            for keychain in \
+                "$home/Library/Keychains/login.keychain-db" \
+                "$home/Library/Keychains/login.keychain"; do
+                [[ -f "$keychain" ]] || continue
+                if "$SECURITY_BIN" find-certificate -a -Z "$keychain" 2>/dev/null |
+                    /usr/bin/grep -qi "SHA-1 hash: $fingerprint"; then
+                    cleanup_error "verification found recorded certificate $fingerprint in $keychain"
+                fi
+            done
+        done < <(local_users)
+    done
+}
+
+verify_clean() {
+    local verification_mode="${1:-package}"
+    local label uid home path receipt
+    local system_paths=(
+        "$APP"
+        "$INSTALL_DIR"
+        "$STATE_DIR"
+        "$UPGRADE_DB_BACKUP"
+        "$CA_BACKUP_DIR"
+        "$LOG_DIR"
+        "$SUDOERS_FILE"
+        "$SYSTEM_LAUNCH_AGENTS/$USER_TRUST_LABEL.plist"
+        "$LAUNCH_DIR/$LABEL.plist"
+        "$LAUNCH_DIR/$TRANSPARENT_LABEL.plist"
+        "$LAUNCH_DIR/$NETWORK_SAFETY_LABEL.plist"
+        "$LAUNCH_DIR/$NETWORK_FENCE_LABEL.plist"
+        "$AUTO_UNINSTALL_PLIST"
+        "$FS_ROOT/Library/Application Support/com.agenticguard.desktop"
+        "$FS_ROOT/Library/Caches/com.agenticguard.desktop"
+        "$FS_ROOT/Library/Preferences/com.agenticguard.desktop.plist"
+        "$FS_ROOT/Library/Preferences/com.agenticguard.guard.plist"
+        "$FS_ROOT/Library/WebKit/com.agenticguard.desktop"
+    )
+    for path in "${system_paths[@]}"; do
+        if [[ "$verification_mode" == "automatic" ]]; then
+            case "$path" in
+                "$INSTALL_DIR"|"$STATE_DIR"|"$LOG_DIR"|"$LAUNCH_DIR/$NETWORK_SAFETY_LABEL.plist"|"$AUTO_UNINSTALL_PLIST")
+                    continue
+                    ;;
+            esac
+        fi
+        if [[ -e "$path" || -L "$path" ]]; then
+            cleanup_error "verification found residual path $path"
+        fi
+    done
+    for label in "$AUTO_UNINSTALL_LABEL" "$NETWORK_SAFETY_LABEL" "$NETWORK_FENCE_LABEL" "$LABEL" "$TRANSPARENT_LABEL"; do
+        if [[ "$verification_mode" == "automatic" &&
+            ("$label" == "$NETWORK_SAFETY_LABEL" || "$label" == "$AUTO_UNINSTALL_LABEL") ]]; then
+            continue
+        fi
+        if "$LAUNCHCTL_BIN" print "system/$label" >/dev/null 2>&1; then
+            cleanup_error "verification found loaded service system/$label"
+        fi
+    done
+    if "$PGREP_BIN" -x agenticguard-desktop >/dev/null 2>&1 ||
+        "$PGREP_BIN" -f \
+            '^/(Applications|Users/[^/]+/Applications)/AgenticGuard\.app/Contents/MacOS/agenticguard-desktop( |$)' \
+            >/dev/null 2>&1; then
+        cleanup_error "verification found a running AgenticGuard Desktop process"
+    fi
+    for label in guard agenticguard-control agenticguard-network-fence; do
+        if "$PGREP_BIN" -f "$INSTALL_DIR/bin/$label( |$)" >/dev/null 2>&1; then
+            cleanup_error "verification found a running $label process"
+        fi
+    done
+
+    while IFS=$'\t' read -r uid home; do
+        [[ -n "$uid" && -n "$home" ]] || continue
+        for label in "$NODE_CA_LABEL" "$LABEL" "$TRANSPARENT_LABEL"; do
+            if "$LAUNCHCTL_BIN" print "gui/$uid/$label" >/dev/null 2>&1; then
+                cleanup_error "verification found loaded service gui/$uid/$label"
+            fi
+        done
+        for path in \
+            "$home/Applications/AgenticGuard.app" \
+            "$home/Library/Caches/AgenticGuard" \
+            "$home/Library/Caches/com.agenticguard.desktop" \
+            "$home/Library/Caches/com.agenticguard.guard" \
+            "$home/Library/Application Support/AgenticGuard" \
+            "$home/Library/Application Support/com.agenticguard.desktop" \
+            "$home/Library/Preferences/com.agenticguard.desktop.plist" \
+            "$home/Library/Preferences/com.agenticguard.guard.plist" \
+            "$home/Library/WebKit/com.agenticguard.desktop" \
+            "$home/Library/HTTPStorages/com.agenticguard.desktop" \
+            "$home/Library/Containers/com.agenticguard.desktop" \
+            "$home/Library/Application Scripts/com.agenticguard.desktop" \
+            "$home/Library/Saved Application State/com.agenticguard.desktop.savedState" \
+            "$home/Library/Logs/AgenticGuard" \
+            "$home/Library/Logs/com.agenticguard.desktop" \
+            "$home/Library/LaunchAgents/$LABEL.plist" \
+            "$home/Library/LaunchAgents/$TRANSPARENT_LABEL.plist" \
+            "$home/Library/LaunchAgents/$NODE_CA_LABEL.plist" \
+            "$home/Library/Preferences/ByHost"/com.agenticguard.desktop.*.plist \
+            "$home/Library/Preferences/ByHost"/com.agenticguard.guard.*.plist; do
+            if [[ -e "$path" || -L "$path" ]]; then
+                cleanup_error "verification found residual user path $path"
+            fi
+        done
+    done < <(local_users)
+
+    verify_keychain_clean
+    if [[ -r "$AGENTICGUARD_CURL_CA_BUNDLE" ]] &&
+        /usr/bin/grep -Fq "$AGENTICGUARD_CA_BEGIN" "$AGENTICGUARD_CURL_CA_BUNDLE"; then
+        cleanup_error "verification found AgenticGuard section in $AGENTICGUARD_CURL_CA_BUNDLE"
+    fi
+    if [[ -f "$AGENTICGUARD_NETWORK_PREFERENCES" ]]; then
+        local service_id service_url
+        while IFS= read -r service_id; do
+            [[ -n "$service_id" ]] || continue
+            service_url="$(
+                "$AGENTICGUARD_PLUTIL_BIN" \
+                    -extract "NetworkServices.$service_id.Proxies.ProxyAutoConfigURLString" \
+                    raw -o - "$AGENTICGUARD_NETWORK_PREFERENCES" 2>/dev/null || true
+            )"
+            if [[ "$service_url" == "$AGENTICGUARD_MANAGED_PAC_URL" ]]; then
+                cleanup_error "verification found managed PAC URL for service $service_id"
+            fi
+        done < <(
+            "$AGENTICGUARD_PLUTIL_BIN" -extract NetworkServices raw -o - \
+                "$AGENTICGUARD_NETWORK_PREFERENCES" 2>/dev/null || true
+        )
+    fi
+    local temp_leftovers
+    temp_leftovers="$(
+        /usr/bin/find "$FS_ROOT/private/tmp" "$FS_ROOT/var/tmp" "$FS_ROOT/var/log" \
+            -maxdepth 1 \( -name 'agenticguard-*' -o -name 'com_agenticguard_desktop_*.sock' \) \
+            -print 2>/dev/null || true
+    )"
+    if [[ -n "$temp_leftovers" ]]; then
+        cleanup_error "verification found temporary files: $temp_leftovers"
+    fi
+    local crash_leftovers
+    crash_leftovers="$(
+        /usr/bin/find \
+            "$FS_ROOT/Library/Logs/DiagnosticReports" \
+            "$FS_ROOT/Library/Application Support/CrashReporter" \
+            -maxdepth 1 \( -name 'agenticguard-desktop_*' -o -name 'AgenticGuard_*' \) \
+            -print 2>/dev/null || true
+    )"
+    if [[ -n "$crash_leftovers" ]]; then
+        cleanup_error "verification found crash reports: $crash_leftovers"
+    fi
+    local remaining_receipts
+    remaining_receipts="$("$PKGUTIL_BIN" --pkgs '^com\.agenticguard\.' 2>/dev/null || true)"
+    while IFS= read -r receipt; do
+        [[ "$receipt" == com.agenticguard.* ]] || continue
+        cleanup_error "verification found package receipt $receipt"
+    done <<<"$remaining_receipts"
+}
+
+capture_recorded_fingerprints
+"$LOGGER_BIN" -t AgenticGuard "Starting complete uninstall" >/dev/null 2>&1 || true
+
 PF_ANCHOR=""
 if [[ -r "$PF_ANCHOR_FILE" ]]; then
     PF_ANCHOR="$(/usr/bin/tr -d '[:space:]' <"$PF_ANCHOR_FILE" 2>/dev/null || true)"
     [[ "$PF_ANCHOR" =~ ^com\.apple/agenticguard-[0-9a-f]{16}$ ]] || PF_ANCHOR=""
 fi
-if [[ -x "$CONTROL" && -r "/usr/local/agenticguard/config/install.env" ]]; then
+
+if [[ "$AUTO_CLEANUP" != "true" ]]; then
+    "$LAUNCHCTL_BIN" bootout "system/$AUTO_UNINSTALL_LABEL" >/dev/null 2>&1 || true
+    /bin/rm -f "$AUTO_UNINSTALL_PLIST"
+fi
+
+# Retire the watchdog before its children so it cannot respawn the fence while
+# services and processes are being stopped. Automatic cleanup is already a
+# detached child of that watchdog; retain its service and executable until the
+# purge verifies successfully so failures can retry.
+for label in "$NETWORK_SAFETY_LABEL" "$NETWORK_FENCE_LABEL" "$LABEL" "$TRANSPARENT_LABEL"; do
+    if [[ "$AUTO_CLEANUP" == "true" && "$label" == "$NETWORK_SAFETY_LABEL" ]]; then
+        continue
+    fi
+    bootout_system_service "$label"
+done
+agenticguard_terminate_legacy_processes
+terminate_desktop_processes
+if [[ -x "$CONTROL" && -r "$ENV_FILE" ]]; then
     "$CONTROL" stop >/dev/null 2>&1 || true
 fi
+
 if [[ -n "$PF_ANCHOR" ]]; then
-    if ! /sbin/pfctl -a "$PF_ANCHOR" -F all >/dev/null 2>&1; then
-        logger -t AgenticGuard "Failed to flush PF anchor $PF_ANCHOR"
-        exit 1
+    if ! "$PFCTL_BIN" -a "$PF_ANCHOR" -F all >/dev/null 2>&1; then
+        cleanup_error "could not flush PF anchor $PF_ANCHOR"
+    elif "$PFCTL_BIN" -a "$PF_ANCHOR" -sr 2>/dev/null | /usr/bin/grep -q .; then
+        cleanup_error "PF anchor $PF_ANCHOR still contains rules after flush"
     fi
-    if /sbin/pfctl -a "$PF_ANCHOR" -sr 2>/dev/null | grep -q .; then
-        logger -t AgenticGuard "PF anchor $PF_ANCHOR still contains rules after flush"
-        exit 1
-    fi
-    /sbin/pfctl -k 0.0.0.0/0 -k 127.0.0.2 >/dev/null 2>&1 || true
-    /sbin/pfctl -k 127.0.0.2 >/dev/null 2>&1 || true
-    /sbin/pfctl -k ::/0 -k ::1 >/dev/null 2>&1 || true
-    /sbin/ifconfig lo0 -alias 127.0.0.2 >/dev/null 2>&1 || true
+    "$PFCTL_BIN" -k 0.0.0.0/0 -k 127.0.0.2 >/dev/null 2>&1 || true
+    "$PFCTL_BIN" -k 127.0.0.2 >/dev/null 2>&1 || true
+    "$PFCTL_BIN" -k ::/0 -k ::1 >/dev/null 2>&1 || true
+    "$IFCONFIG_BIN" lo0 -alias 127.0.0.2 >/dev/null 2>&1 || true
 fi
-launchctl bootout "system/$TRANSPARENT_LABEL" >/dev/null 2>&1 || true
+
+if ! agenticguard_uninstall_node_extra_ca; then
+    cleanup_error "could not restore NODE_EXTRA_CA_CERTS"
+fi
+if ! agenticguard_cleanup_user_product_state true; then
+    cleanup_error "could not remove all AgenticGuard user product state"
+fi
+if ! agenticguard_remove_curl_ca_bundle; then
+    cleanup_error "could not remove AgenticGuard curl CA bundle section"
+fi
+if ! agenticguard_cleanup_network_proxy_state; then
+    cleanup_error "could not restore AgenticGuard-managed network proxy state"
+fi
 
 if [[ -x "$BIN" ]]; then
     "$BIN" --uninstall \
@@ -78,63 +522,65 @@ if [[ -x "$BIN" ]]; then
         --load \
         --remove-ca=false \
         --state-file "$STATE_FILE" \
-        --launch-agent-dir "$LAUNCH_DIR"
+        --launch-agent-dir "$LAUNCH_DIR" >/dev/null 2>&1 ||
+        "$LOGGER_BIN" -t AgenticGuard \
+            "guard --uninstall reported an error; continuing package purge" \
+            >/dev/null 2>&1 || true
+fi
+
+remove_recorded_fingerprints
+remove_named_product_certificates
+
+cleanup_remove_path "$APP"
+cleanup_remove_path "$UPGRADE_DB_BACKUP"
+cleanup_remove_path "$CA_BACKUP_DIR"
+cleanup_remove_path "$SUDOERS_FILE"
+cleanup_remove_path "$SYSTEM_LAUNCH_AGENTS/$USER_TRUST_LABEL.plist"
+cleanup_remove_path "$FS_ROOT/Library/Application Support/com.agenticguard.desktop"
+cleanup_remove_path "$FS_ROOT/Library/Caches/com.agenticguard.desktop"
+cleanup_remove_path "$FS_ROOT/Library/Preferences/com.agenticguard.desktop.plist"
+cleanup_remove_path "$FS_ROOT/Library/Preferences/com.agenticguard.guard.plist"
+cleanup_remove_path "$FS_ROOT/Library/WebKit/com.agenticguard.desktop"
+cleanup_legacy_temp_files
+cleanup_crash_reports
+forget_guard_receipts
+if [[ "$AUTO_CLEANUP" == "true" ]]; then
+    verify_clean automatic
 else
-    launchctl bootout "system/$LABEL" >/dev/null 2>&1 || true
-    rm -f "$LAUNCH_DIR/$LABEL.plist" "$LAUNCH_DIR/$TRANSPARENT_LABEL.plist"
+    cleanup_remove_path "$INSTALL_DIR"
+    cleanup_remove_path "$STATE_DIR"
+    cleanup_remove_path "$LOG_DIR"
+    cleanup_remove_path "$LAUNCH_DIR/$NETWORK_SAFETY_LABEL.plist"
+    verify_clean package
 fi
-rm -f "$LAUNCH_DIR/$LABEL.plist".before-* \
-    "$LAUNCH_DIR/$TRANSPARENT_LABEL.plist".before-* \
-    "$LAUNCH_DIR/$NETWORK_SAFETY_LABEL.plist".before-*
 
-# Older releases used exact, legacy local-CA and per-terminal names. Remove
-# every certificate in the product namespace instead of relying on one fixed
-# name or a fingerprint embedded in this uninstaller release.
-if ! agenticguard_remove_named_root_cas "AgenticGuard" "$SYSTEM_KEYCHAIN"; then
-    logger -t AgenticGuard "Failed to remove all AgenticGuard system root CAs"
+if [[ "$CLEANUP_FAILURES" -ne 0 ]]; then
+    "$LOGGER_BIN" -t AgenticGuard \
+        "Complete uninstall finished with $CLEANUP_FAILURES cleanup failures" \
+        >/dev/null 2>&1 || true
+    if [[ "$AUTO_CLEANUP" == "true" ]]; then
+        "$LAUNCHCTL_BIN" bootout "system/$AUTO_UNINSTALL_LABEL" >/dev/null 2>&1 || true
+    fi
     exit 1
 fi
-if ! agenticguard_remove_user_product_cas; then
-    logger -t AgenticGuard "Failed to remove AgenticGuard user trust roots"
-    exit 1
-fi
-if [[ -r "$FINGERPRINT_FILE" ]]; then
-    while read -r fingerprint; do
-        [[ -n "$fingerprint" ]] || continue
-        security delete-certificate -Z "$fingerprint" "$SYSTEM_KEYCHAIN" >/dev/null 2>&1 || true
-    done <"$FINGERPRINT_FILE"
-fi
 
-case "/usr/local/agenticguard" in
-    /usr/local/agenticguard) rm -rf "/usr/local/agenticguard" ;;
-esac
-case "/Library/Application Support/AgenticGuard" in
-    "/Library/Application Support/AgenticGuard") rm -rf "/Library/Application Support/AgenticGuard" ;;
-esac
-case "/Library/Logs/AgenticGuard" in
-    /Library/Logs/AgenticGuard) rm -rf "/Library/Logs/AgenticGuard" ;;
-esac
-case "/Library/Application Support/AgenticGuard-upgrade-db-backup" in
-    "/Library/Application Support/AgenticGuard-upgrade-db-backup")
-        rm -rf "/Library/Application Support/AgenticGuard-upgrade-db-backup" ;;
-esac
-case "/Applications/AgenticGuard.app" in
-    /Applications/AgenticGuard.app) rm -rf "/Applications/AgenticGuard.app" ;;
-esac
-rm -f "/etc/sudoers.d/agenticguard"
-rm -f "/Library/LaunchAgents/com.agenticguard.install-user-trust.plist"
-for temp_root in /var/tmp /private/tmp /var/log; do
-    [[ -d "$temp_root" ]] || continue
-    /usr/bin/find "$temp_root" -maxdepth 1 -name 'agenticguard-*' \
-        -exec /bin/rm -rf -- {} + 2>/dev/null || true
-done
-/usr/bin/find /private/tmp -maxdepth 1 -name 'com_agenticguard_desktop_*.sock' \
-    -exec /bin/rm -f -- {} + 2>/dev/null || true
-/usr/bin/find /Library/Logs/DiagnosticReports -maxdepth 1 \
-    -name 'agenticguard-desktop_*' -exec /bin/rm -rf -- {} + 2>/dev/null || true
-
-pkgutil --forget com.agenticguard.guard >/dev/null 2>&1 || true
-pkgutil --forget com.agenticguard.guard.current >/dev/null 2>&1 || true
-pkgutil --forget com.agenticguard.guard.all >/dev/null 2>&1 || true
-logger -t AgenticGuard "Uninstall completed"
+if [[ "$AUTO_CLEANUP" == "true" ]]; then
+    cleanup_remove_path "$INSTALL_DIR"
+    cleanup_remove_path "$STATE_DIR"
+    cleanup_remove_path "$LOG_DIR"
+    cleanup_remove_path "$LAUNCH_DIR/$NETWORK_SAFETY_LABEL.plist"
+    if [[ "$CLEANUP_FAILURES" -ne 0 ]]; then
+        "$LOGGER_BIN" -t AgenticGuard \
+            "Automatic uninstall verified product state but could not remove its retry helper" \
+            >/dev/null 2>&1 || true
+        "$LAUNCHCTL_BIN" bootout "system/$AUTO_UNINSTALL_LABEL" >/dev/null 2>&1 || true
+        exit 1
+    fi
+    "$LOGGER_BIN" -t AgenticGuard "Complete uninstall verified" >/dev/null 2>&1 || true
+    "$LAUNCHCTL_BIN" bootout "system/$NETWORK_SAFETY_LABEL" >/dev/null 2>&1 || true
+    # This is the final operation in the independent auto-uninstall job.
+    "$LAUNCHCTL_BIN" bootout "system/$AUTO_UNINSTALL_LABEL" >/dev/null 2>&1 || true
+    exit 0
+fi
+"$LOGGER_BIN" -t AgenticGuard "Complete uninstall verified" >/dev/null 2>&1 || true
 exit 0
