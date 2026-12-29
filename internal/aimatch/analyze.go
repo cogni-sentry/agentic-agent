@@ -15,18 +15,22 @@ func Analyze(capture Capture) Result {
 		active = newCompiledRuleSet(
 			RulesetVersion, builtinRules, builtinRulePrefilters,
 		)
+		active.fingerprint = RuleBundleFingerprint(
+			ruleBundleFor(RulesetVersion, builtinRules),
+		)
 	}
 	result := Result{
-		SchemaVersion:     ResultSchemaVersion,
-		CaptureID:         strings.TrimSpace(capture.ID),
-		Direction:         capture.Direction,
-		Protocol:          strings.TrimSpace(capture.Protocol),
-		ContentVersion:    strings.TrimSpace(capture.ContentVersion),
-		ContentSHA256:     strings.TrimSpace(capture.ContentSHA256),
-		EngineVersion:     EngineVersion,
-		NormalizerVersion: NormalizerVersion,
-		RulesetVersion:    active.version,
-		Status:            CoverageUnavailable,
+		SchemaVersion:      ResultSchemaVersion,
+		CaptureID:          strings.TrimSpace(capture.ID),
+		Direction:          capture.Direction,
+		Protocol:           strings.TrimSpace(capture.Protocol),
+		ContentVersion:     strings.TrimSpace(capture.ContentVersion),
+		ContentSHA256:      strings.TrimSpace(capture.ContentSHA256),
+		EngineVersion:      EngineVersion,
+		NormalizerVersion:  NormalizerVersion,
+		RulesetVersion:     active.version,
+		RulesetFingerprint: active.fingerprint,
+		Status:             CoverageUnavailable,
 	}
 	if result.CaptureID == "" {
 		result.Reason = "capture_id_missing"
@@ -159,8 +163,9 @@ func analyzeUnit(active *compiledRuleSet, direction Direction, unit Unit) []Matc
 		return cached
 	}
 
+	view := newMatchView(unit.Text, unit.Kind == UnitToolArguments)
 	prefilterCache := buildRulePrefilterCache(
-		strings.ToLower(unit.Text), active.prefilters...,
+		strings.ToLower(view.text), active.prefilters...,
 	)
 	matches := make([]Match, 0)
 	for _, candidate := range active.rules {
@@ -170,23 +175,28 @@ func analyzeUnit(active *compiledRuleSet, direction Direction, unit Unit) []Matc
 			!candidate.prefilter.matchesCached(prefilterCache) {
 			continue
 		}
-		for _, location := range candidate.pattern.FindAllStringIndex(unit.Text, -1) {
+		for _, location := range candidate.pattern.FindAllStringIndex(view.text, -1) {
 			if location[0] == location[1] {
 				continue
 			}
-			matched := unit.Text[location[0]:location[1]]
-			if candidate.validator != nil && !candidate.validator(matched) {
+			sourceStart, sourceEnd := view.sourceRange(location[0], location[1])
+			if sourceEnd <= sourceStart {
+				continue
+			}
+			matched := unit.Text[sourceStart:sourceEnd]
+			if candidate.validator != nil &&
+				!candidate.validator(view.text[location[0]:location[1]]) {
 				continue
 			}
 			if candidate.boundary != nil && !candidate.boundary(
-				byteBefore(unit.Text, location[0]),
-				byteAfter(unit.Text, location[1]),
-				location[0] > 0, location[1] < len(unit.Text),
+				byteBefore(view.text, location[0]),
+				byteAfter(view.text, location[1]),
+				location[0] > 0, location[1] < len(view.text),
 			) {
 				continue
 			}
 			if candidate.contextCheck != nil && !candidate.contextCheck(
-				unit.Text, location[0], location[1], unit.Kind, unit.Role,
+				view.text, location[0], location[1], unit.Kind, unit.Role,
 			) {
 				continue
 			}
@@ -197,7 +207,7 @@ func analyzeUnit(active *compiledRuleSet, direction Direction, unit Unit) []Matc
 				OWASPLMM: append([]string(nil), candidate.owaspLLM...),
 				OWASPASI: append([]string(nil), candidate.owaspASI...),
 				UnitID:   unit.ID, UnitKind: unit.Kind,
-				StartByte: location[0], EndByte: location[1],
+				StartByte: sourceStart, EndByte: sourceEnd,
 				MatchedText: matched, Masked: candidate.maskedExcerpt,
 				Confidence: candidate.confidence,
 			})

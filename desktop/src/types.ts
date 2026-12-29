@@ -173,6 +173,7 @@ export type AIRegexMatchResult = {
   engine_version: string;
   normalizer_version: string;
   ruleset_version: string;
+  ruleset_fingerprint?: string;
   status: "complete" | "incomplete" | "unavailable";
   reason?: string;
   units_evaluated: number;
@@ -570,6 +571,12 @@ export type Snapshot = {
   /** Client-side overlay for alerts the user removed or marked as a false positive. */
   suppressed_security_finding_ids?: string[];
   suppressed_security_finding_keys?: string[];
+  ai_regex?: {
+    engine_version: string;
+    normalizer_version: string;
+    ruleset_version: string;
+    ruleset_fingerprint: string;
+  };
   guard: {
     pid: number;
     ready: boolean;

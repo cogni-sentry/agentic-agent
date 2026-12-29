@@ -299,7 +299,14 @@ func (analysis *Analysis) MergeProtocolMetadata(request, response Analysis) {
 	}
 	analysis.RequestAPI = requestAPI
 	analysis.ResponseAPI = responseAPI
+	responseDecidesAmbiguousRequest :=
+		response.Confidence == ConfidenceCertain &&
+			request.Confidence != ConfidenceCertain &&
+			requestAPI != "" && requestAPI != APIUnknown &&
+			responseAPI != "" && responseAPI != APIUnknown
 	switch {
+	case responseDecidesAmbiguousRequest:
+		analysis.API = responseAPI
 	case requestAPI != "" && requestAPI != APIUnknown:
 		analysis.API = requestAPI
 	case responseAPI != "" && responseAPI != APIUnknown:
@@ -315,7 +322,8 @@ func (analysis *Analysis) MergeProtocolMetadata(request, response Analysis) {
 	if requestAPI != "" && requestAPI != APIUnknown &&
 		responseAPI != "" && responseAPI != APIUnknown &&
 		requestAPI != responseAPI &&
-		!bothJSONRPC(requestAPI, responseAPI) {
+		!bothJSONRPC(requestAPI, responseAPI) &&
+		!responseDecidesAmbiguousRequest {
 		analysis.addFeature("protocol_translation")
 		analysis.addEvidence("request and response dialects differ")
 	}
@@ -328,11 +336,22 @@ func bothJSONRPC(left, right API) bool {
 
 func detectRequestAPI(value map[string]any, analysis *Analysis) (API, Confidence) {
 	if messages, ok := value["messages"].([]any); ok && len(messages) > 0 {
-		anthropicEvidence := value["system"] != nil || value["max_tokens"] != nil ||
-			value["anthropic_version"] != nil || messagesContainAnthropicBlocks(messages)
+		// max_tokens is shared by OpenAI Chat-compatible APIs. It only has
+		// discriminative value together with an Anthropic-specific top-level
+		// or content-block schema.
+		anthropicEvidence := value["system"] != nil || value["anthropic_version"] != nil ||
+			messagesContainAnthropicBlocks(messages)
 		if anthropicEvidence {
-			analysis.addEvidence("messages with Anthropic system/max_tokens/content-block schema")
+			analysis.addEvidence("messages with Anthropic system/content-block schema")
 			return APIAnthropicMessage, ConfidenceCertain
+		}
+		model := strings.ToLower(strings.TrimSpace(lowerString(value["model"])))
+		modelCompatible := model == "" || strings.Contains(model, "claude") ||
+			strings.Contains(model, "anthropic")
+		if value["max_tokens"] != nil && modelCompatible &&
+			messagesUseTypedContentArrays(messages) {
+			analysis.addEvidence("messages with Anthropic-compatible max_tokens/content-array schema")
+			return APIAnthropicMessage, ConfidenceLikely
 		}
 		analysis.addEvidence("messages array")
 		return APIOpenAIChat, ConfidenceCertain
@@ -395,6 +414,33 @@ func messagesContainAnthropicBlocks(messages []any) bool {
 		}
 	}
 	return false
+}
+
+func messagesUseTypedContentArrays(messages []any) bool {
+	if len(messages) == 0 {
+		return false
+	}
+	for _, raw := range messages {
+		message, ok := raw.(map[string]any)
+		if !ok {
+			return false
+		}
+		role := strings.ToLower(strings.TrimSpace(lowerString(message["role"])))
+		if role != "user" && role != "assistant" {
+			return false
+		}
+		blocks, ok := message["content"].([]any)
+		if !ok || len(blocks) == 0 {
+			return false
+		}
+		for _, rawBlock := range blocks {
+			block, ok := rawBlock.(map[string]any)
+			if !ok || strings.TrimSpace(lowerString(block["type"])) == "" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func detectResponseAPI(value map[string]any, hint API, analysis *Analysis) (API, Confidence) {

@@ -1,7 +1,8 @@
 import { expect, test } from "@playwright/test";
+import { resetMockGuard } from "./mockGuard";
 
-test.beforeEach(async ({ request }) => {
-  await request.post("http://127.0.0.1:18091/__test/reset");
+test.beforeEach(async () => {
+  await resetMockGuard();
 });
 
 test("Guard web console serves consumer routes and the same advanced pages as Desktop", async ({ page }) => {

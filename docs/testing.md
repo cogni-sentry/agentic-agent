@@ -61,6 +61,10 @@ make desktop-package
 Tauri 构建，并在目标系统启动安装后的 Tauri 应用，连接真实 Guard 做一次人工或平台
 原生自动化 smoke；不得用 mock Playwright 结果宣称已经验证真实 Tauri WebView。
 
+Desktop E2E 在每条用例前通过 `e2e/desktop/mockGuard.ts` 的独立回环短连接重置
+mock Guard；reset 是幂等测试基础设施操作，只允许对连接/超时做有界重试，HTTP
+非 200 必须立即失败，不得跳过或放宽产品断言。
+
 回归必须覆盖：
 
 - 未授予完全磁盘访问时，后台会话 watcher 不进入受保护的豆包容器目录；
@@ -108,7 +112,10 @@ cd desktop && npm run test && npm run build
 - 会话增量、7 天保留和主库/分析库共享容量；
 - AI 内容长度、脱敏、SSE 提取，以及非 AI 内容不落库；
 - AI 请求的 gzip、deflate、zstd 和多层 Content-Encoding 必须使用同一有界解码路径；已解码内容不得二次解压，解码失败必须区分编码不支持、数据不完整、解压超限和解码错误；
+- 文件级 AIMatch 的单个解码内容单元上限为 16 MiB；未变更单元必须复用摘要缓存，超限单元必须返回 `incomplete/content_unit_exceeds_match_limit` 且不能阻止同一捕获中其他有界单元继续扫描，不得把未扫描内容写成完整检查；
 - 供应商协议矩阵必须通过终端本地 MITM 到受控 TLS 源站实测 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、DeepSeek、Gemini 和豆包；逐项验证源站线上字节不变、模型与双向消息解析、协议识别，以及请求和响应规则检查完整；
+- 每条内置 AI 正则的协议回归必须覆盖原始、LF、CRLF 和 Unicode 格式控制变体；恶意变体命中目标规则，良性白样本不得命中任何规则，且命中区间/证据保留原始解码内容；
+- 每个 AIMatch 结果必须携带引擎、规范化器、规则包版本与规则包指纹；读取快照和会话时，身份不匹配的旧结果必须隔离为 `incomplete/ruleset_changed_recheck_required` 或同等覆盖缺口，保留 SQLite 历史原文但不得计入当前完整检查/当前告警；本地历史状态必须包含完整身份并在变化后幂等重评；
 - 单元测试不得探测或重置宿主机的真实网络连接；系统级副作用通过显式适配器注入，
   只有 Guard 守护进程装配真实实现；
 - Desktop 未打开时资源样本仍持久化；

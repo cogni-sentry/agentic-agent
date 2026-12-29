@@ -95,6 +95,31 @@ func TestExplicitBlockOutranksMoreSpecificAllow(t *testing.T) {
 	if action != ExternalAccessBlock || ruleID != "wildcard" {
 		t.Fatalf("decision=%s/%s", action, ruleID)
 	}
+	if action, ruleID, matched := ExternalAccessDomainDecision(policy, "app:codex", "api.example.test"); !matched ||
+		action != ExternalAccessBlock || ruleID != "wildcard" {
+		t.Fatalf("opaque decision = %s/%s/%v, want wildcard block", action, ruleID, matched)
+	}
+}
+
+func TestAgentBlockCannotBeOverriddenOnOpaqueTraffic(t *testing.T) {
+	now := time.Now().UTC()
+	policy, err := NormalizeExternalAccess(ExternalAccessPolicy{
+		Enabled: true, DefaultAction: ExternalAccessAllow,
+		Rules: []ExternalAccessRule{
+			{ID: "block-agent", AgentID: "app:codex", Host: "*", Action: ExternalAccessBlock, Enabled: true, UpdatedAt: now},
+			{ID: "allow-exact", AgentID: "app:codex", Host: "api.example.test", Action: ExternalAccessAllow, Enabled: true, UpdatedAt: now.Add(time.Minute)},
+		},
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ExternalAccessDomainBlocked(policy, "app:codex", "api.example.test") {
+		t.Fatal("exact domain allow overrode the agent-wide block before TLS inspection")
+	}
+	action, ruleID, matched := ExternalAccessDomainDecision(policy, "app:codex", "api.example.test")
+	if !matched || action != ExternalAccessBlock || ruleID != "block-agent" {
+		t.Fatalf("opaque decision = %s/%s/%v, want block-agent", action, ruleID, matched)
+	}
 }
 
 func TestAgentBlockStopsEveryEndpointAndCannotBeOverridden(t *testing.T) {

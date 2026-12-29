@@ -362,15 +362,17 @@ func TestLoadSessionsRetainsTerminalAndPlatformMatchEvidenceAfterRestart(t *test
 		StartedAt: now, UpdatedAt: now,
 		AIContent: &AIContent{
 			Model: "deepseek-chat",
-			RequestMatch: &aimatch.Result{
-				Status: "complete",
-				Matches: []aimatch.Match{{
+			RequestMatch: func() *aimatch.Result {
+				result := currentAIRegexResultForTest()
+				result.Status = "complete"
+				result.Matches = []aimatch.Match{{
 					RuleID: "secret.provider-token", RuleVersion: 1,
 					Category: "credential", Severity: "high",
 					UnitID: "unit-1", UnitKind: aimatch.UnitText,
 					MatchedText: "sk-proj-abcdefghijklmnop1234",
-				}},
-			},
+				}}
+				return &result
+			}(),
 		},
 	}
 	if err := database.SaveSession(session); err != nil {

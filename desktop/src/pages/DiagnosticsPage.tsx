@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { isTauri } from "../api";
-import { formatBytes, formatDuration, formatTime, guardLabel, inventoryAssetCount, networkCoverage } from "../lib";
+import { assetScanModeLabel, assetScanNextLabel, formatBytes, formatDuration, formatTime, guardLabel, inventoryAssetCount, networkCoverage } from "../lib";
+import { assetInventoryComplete } from "../consumer";
 import type { SkillScanEngine, Snapshot } from "../types";
 import { Badge, Metric, Section } from "../components/Primitives";
 import { CredentialImport } from "../components/CredentialImport";
@@ -37,6 +38,8 @@ export function DiagnosticsPage({
       : { value: "不可用", detail: "终端保护保持运行，AI 流量本地直连", tone: "warn" as const };
   const coverage = networkCoverage(snapshot);
   const assetTotal = inventoryAssetCount(snapshot.assets);
+  const assetScanComplete = assetInventoryComplete(snapshot);
+  const assetScanAction = snapshot.asset_scan.sync_error?.trim() || snapshot.asset_scan.error?.trim();
   const isMacOS = /Mac/i.test(navigator.platform || navigator.userAgent);
   const [gatewayDraft, setGatewayDraft] = useState(snapshot.gateway.address || "");
   const [serverNameDraft, setServerNameDraft] = useState(snapshot.gateway.server_name || "");
@@ -65,7 +68,7 @@ export function DiagnosticsPage({
 
       <div className="metric-strip diagnostics-metrics">
         <Metric label="平台连接" value={platformMetric.value} detail={platformMetric.detail} tone={platformMetric.tone} />
-        <Metric label="AI 资产识别" value={snapshot.asset_scan.coverage?.complete ? "完整" : "部分"} detail={`已发现 ${assetTotal} 个资产`} tone={snapshot.asset_scan.coverage?.complete ? "good" : "warn"} />
+        <Metric label="AI 资产识别" value={assetScanComplete ? "完整" : "部分"} detail={`已发现 ${assetTotal} 个资产`} tone={assetScanComplete ? "good" : "warn"} />
         <Metric
           label="Skill 安全检查"
           value={`${snapshot.skill_scan.scanned}/${snapshot.skill_scan.total}`}
@@ -180,7 +183,7 @@ export function DiagnosticsPage({
               <div className="wide"><dt>检查结果</dt><dd className={localMITM.ready ? "wrap" : "text-bad wrap"}>{localMITM.message || (localMITM.ready ? "终端 MITM 根证书已受系统信任。" : "终端 MITM 根证书信任检查未通过。")}</dd></div>
               {localMITM.last_error ? <div className="wide"><dt>技术详情</dt><dd className="mono wrap">{localMITM.last_error}</dd></div> : null}
             </dl>
-          ) : <p className="muted">当前平台不通过 macOS System.keychain 校验 MITM 根证书。</p>}
+          ) : <p className="muted">当前平台暂不支持此 MITM 根证书系统信任检查。</p>}
         </Section>
 
         {!isMacOS ? <Section
@@ -315,11 +318,11 @@ export function DiagnosticsPage({
             <div><dt>耗时</dt><dd>{formatDuration(snapshot.asset_scan.duration_ms)}</dd></div>
             <div><dt>资源占用</dt><dd>{(snapshot.asset_scan.cpu_percent || 0).toFixed(1)}%</dd></div>
             <div><dt>下次检查</dt><dd>{assetScanNextLabel(snapshot.asset_scan.last_mode, snapshot.asset_scan.next_delay_ms || 0)}</dd></div>
-            <div><dt>覆盖</dt><dd><Badge tone={snapshot.asset_scan.coverage?.complete ? "good" : "warn"}>{snapshot.asset_scan.coverage?.complete ? "完整" : "部分"}</Badge></dd></div>
+            <div><dt>覆盖</dt><dd><Badge tone={assetScanComplete ? "good" : "warn"}>{assetScanComplete ? "完整" : "部分"}</Badge></dd></div>
             <div><dt>待复核</dt><dd>{snapshot.asset_scan.review_queue?.length || 0}</dd></div>
             <div><dt>资产</dt><dd>{assetTotal}</dd></div>
             <div className="wide"><dt>清点错误</dt><dd className={snapshot.asset_scan.error ? "text-bad wrap" : "muted"}>{snapshot.asset_scan.error || "无"}</dd></div>
-            <div className="wide"><dt>需要处理</dt><dd className={snapshot.asset_scan.sync_error ? "text-bad wrap" : "muted"}>{snapshot.asset_scan.sync_error || "无"}</dd></div>
+            <div className="wide"><dt>需要处理</dt><dd className={assetScanAction ? "text-bad wrap" : "muted"}>{assetScanAction || "无"}</dd></div>
           </dl>
           {snapshot.asset_scan.coverage?.issues?.length ? (
             <div className="issue-list">
@@ -515,13 +518,4 @@ function localMITMStateLabel(state?: string): string {
   if (state === "unavailable") return "无法验证信任状态";
   if (state === "unsupported") return "当前平台不适用";
   return state || "未知";
-}
-
-function assetScanModeLabel(mode?: string): string {
-  return mode?.startsWith("process") ? "快速检查" : "完整检查";
-}
-
-function assetScanNextLabel(mode: string | undefined, nextDelayMs: number): string {
-  if (mode === "process-user") return "由桌面应用按需刷新";
-  return `${formatDuration(nextDelayMs)}后`;
 }

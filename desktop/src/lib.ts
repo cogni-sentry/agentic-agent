@@ -42,6 +42,18 @@ export function formatDuration(ms = 0): string {
   return `${hours} 时 ${Math.floor((seconds % 3600) / 60)} 分`;
 }
 
+export function assetScanModeLabel(mode?: string): string {
+  if (!mode) return "未记录";
+  return mode.startsWith("process") ? "快速检查" : "完整检查";
+}
+
+export function assetScanNextLabel(mode: string | undefined, nextDelayMs: number): string {
+  if (mode === "process-user") return "由桌面应用按需刷新";
+  if (!Number.isFinite(nextDelayMs) || nextDelayMs <= 0) return "未启用定时检查";
+  if (!mode) return "未记录";
+  return `${formatDuration(nextDelayMs)}后`;
+}
+
 export function formatTime(value?: string): string {
   if (!value) return "—";
   const date = new Date(value);

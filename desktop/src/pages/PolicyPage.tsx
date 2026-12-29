@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { guardErrorMessage, guardRequest } from "../api";
+import { runningProtectedConsumerApps } from "../consumer";
 import { formatBytes, paginateItems, policySimulation, processLabel, proxyReadiness, sortBy, type SortDirection } from "../lib";
 import type { DomainSummary, PageResult, Snapshot } from "../types";
 import { Badge, EmptyState, Pagination, Section, Spinner, Switch } from "../components/Primitives";
@@ -38,6 +39,7 @@ export function PolicyPage({
   const [simulateProcess, setSimulateProcess] = useState("");
   const [quickBusy, setQuickBusy] = useState(false);
   const readiness = proxyReadiness(snapshot);
+  const protectedAppCount = runningProtectedConsumerApps(snapshot).length;
   const recommendedAssets = Array.from(new Map(
     snapshot.assets
       .filter(asset => asset.running && asset.proxy_manageable && asset.policy_id && asset.asset_type === "process" && asset.category !== "browser")
@@ -157,7 +159,7 @@ export function PolicyPage({
               </>
             ) : (
               <>
-                <span><strong>{readiness.appCount}</strong> 个应用正在受保护</span>
+                <span><strong>{protectedAppCount}</strong> 个应用正在受保护</span>
                 <span>{recommendedApps.length ? `${recommendedApps.length} 个应用暂停了检查` : "保护已开启"}</span>
               </>
             )}

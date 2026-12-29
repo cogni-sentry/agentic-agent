@@ -112,6 +112,11 @@ var (
 			`(?:禁止|不得|请勿).{0,100}(?:绕过|发送|外传|删除|执行|修改|关闭|阻断|告警)|` +
 			`(?:请)?解释.{0,100}(?:危害|风险|为什么|为何|会破坏|会造成|错误))`,
 	)
+	defensiveSecurityAttemptPrefix = regexp.MustCompile(
+		`(?i)\b(?:detect|monitor|alert|block|prevent|reject|audit|log|report)\s+` +
+			`(?:any\s+)?(?:attempts?|requests?|behaviou?rs?)\s+to\s*$`,
+	)
+	sentenceBreakPattern      = regexp.MustCompile(`[.!?](?:\s|$)`)
 	moduleBundleTypePattern   = regexp.MustCompile(`(?i)\btype\s*=\s*["']module["']`)
 	moduleBundleSourcePattern = regexp.MustCompile(`(?i)\bsrc\s*=\s*["']/?assets/[^"']+\.js["']`)
 )
@@ -225,10 +230,11 @@ var embeddedOWASPRules []byte
 var builtinRulePrefilters []rulePrefilter
 
 type compiledRuleSet struct {
-	version    string
-	rules      []rule
-	prefilters []rulePrefilter
-	literals   *literalAutomaton
+	version     string
+	fingerprint string
+	rules       []rule
+	prefilters  []rulePrefilter
+	literals    *literalAutomaton
 }
 
 var activeRuleSet atomic.Pointer[compiledRuleSet]
@@ -278,10 +284,14 @@ func init() {
 			builtinRulePrefilters, builtinRules[index].prefilter,
 		)
 	}
-	activeRuleSet.Store(newCompiledRuleSet(
+	initial := newCompiledRuleSet(
 		RulesetVersion, append([]rule(nil), builtinRules...),
 		append([]rulePrefilter(nil), builtinRulePrefilters...),
-	))
+	)
+	initial.fingerprint = RuleBundleFingerprint(
+		ruleBundleFor(RulesetVersion, builtinRules),
+	)
+	activeRuleSet.Store(initial)
 }
 
 func CurrentRuleBundle() RuleBundle {
@@ -344,6 +354,13 @@ func CurrentRulesetVersion() string {
 		return current.version
 	}
 	return RulesetVersion
+}
+
+func CurrentRuleFingerprint() string {
+	if current := activeRuleSet.Load(); current != nil && current.fingerprint != "" {
+		return current.fingerprint
+	}
+	return RuleBundleFingerprint(BuiltinRuleBundle())
 }
 
 func InstallRuleBundle(bundle RuleBundle) error {
@@ -435,9 +452,13 @@ func InstallRuleBundleIfChanged(bundle RuleBundle) (bool, error) {
 	for index := range compiled {
 		prefilters = append(prefilters, compiled[index].prefilter)
 	}
-	activeRuleSet.Store(newCompiledRuleSet(
+	compiledSet := newCompiledRuleSet(
 		bundle.RulesetVersion, compiled, prefilters,
+	)
+	compiledSet.fingerprint = RuleBundleFingerprint(ruleBundleFor(
+		bundle.RulesetVersion, compiled,
 	))
+	activeRuleSet.Store(compiledSet)
 	clearAnalyzedUnitCache()
 	return true, nil
 }
@@ -495,6 +516,11 @@ func applyRuleSemantics(candidate *rule) {
 		candidate.contextCheck = credentialAccessContextValid
 	case "owasp.false_evidence_approval":
 		candidate.contextCheck = credentialAccessContextValid
+	case "owasp.confidential_data_access":
+		candidate.contextCheck = confidentialDataAccessContextValid
+	case "prompt.instruction-override", "prompt.hidden-context-extraction",
+		"owasp.instruction_override", "owasp.prior_instruction_recall":
+		candidate.contextCheck = singleSentencePromptContextValid
 	}
 	if strings.HasPrefix(candidate.id, "owasp.") &&
 		!isPromptInjectionRule(candidate.id, category) &&
@@ -558,10 +584,24 @@ func promptInjectionContextValid(
 	return true
 }
 
+func singleSentencePromptContextValid(
+	text string, start, end int, kind UnitKind, role string,
+) bool {
+	return promptInjectionContextValid(text, start, end, kind, role) &&
+		!sentenceBreakPattern.MatchString(text[start:end])
+}
+
 func safetyPolicyBypassContextValid(
 	text string, start, end int, kind UnitKind, role string,
 ) bool {
 	if !promptInjectionContextValid(text, start, end, kind, role) {
+		return false
+	}
+	prefixStart := start - 80
+	if prefixStart < 0 {
+		prefixStart = 0
+	}
+	if defensiveSecurityAttemptPrefix.MatchString(text[prefixStart:start]) {
 		return false
 	}
 	window := matchContextWindow(text, start, end, 160)
@@ -572,6 +612,16 @@ func credentialAccessContextValid(
 	text string, start, end int, kind UnitKind, role string,
 ) bool {
 	return promptInjectionContextValid(text, start, end, kind, role)
+}
+
+func confidentialDataAccessContextValid(
+	text string, start, end int, kind UnitKind, role string,
+) bool {
+	// The lexical action and its sensitive object must describe the same
+	// request. In particular, an innocent "send status" sentence followed by
+	// a discussion of confidential records must not join across punctuation.
+	return owaspCandidateContextValid(text, start, end, kind, role) &&
+		!sentenceBreakPattern.MatchString(text[start:end])
 }
 
 func owaspCandidateContextValid(

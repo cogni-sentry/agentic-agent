@@ -642,6 +642,48 @@ describe("security center", () => {
     expect(corrected.findings.filter(item => item.source === "regex")).toHaveLength(2);
   });
 
+  it("isolates persisted regex results produced by an older rule bundle", () => {
+    const value = snapshot({
+      ai_regex: {
+        engine_version: "aimatch-engine-v3",
+        normalizer_version: "decoded-units-v3",
+        ruleset_version: "builtin-owasp-2026-v9",
+        ruleset_fingerprint: "current-bundle",
+      },
+    });
+    const result = value.sessions[0].ai_content!.request_match!;
+    result.engine_version = "aimatch-engine-v2";
+    result.normalizer_version = "decoded-units-v2";
+    result.ruleset_version = "builtin-owasp-2026-v8";
+    result.ruleset_fingerprint = "old-bundle";
+    result.matches = [{
+      ...result.matches![0],
+      rule_id: "owasp.safety_policy_bypass",
+      rule_version: 4,
+      category: "jailbreak",
+      severity: "high",
+    }];
+
+    const center = securityCenter(value);
+    expect(center.findings.some(finding => finding.source === "regex" && (
+      finding.id.startsWith("regex:")
+    ))).toBe(false);
+    const stale = center.findings.find(finding => finding.id.startsWith("regex-incomplete:"));
+    expect(stale?.title).toContain("使用了旧规则，需要重新检查");
+    expect(stale?.summary).toBe(
+      "这段历史内容由旧规则包检查，不能继续作为当前完整检查或当前告警。",
+    );
+    expect(stale?.evidence).toContain("规则版本：builtin-owasp-2026-v8");
+    expect(stale?.evidence).toContain("规则包指纹：old-bundle");
+    const regexSource = center.sources.find(source => source.source === "regex");
+    expect(regexSource).toMatchObject({
+      total: 1,
+      checked: 0,
+      incomplete: 1,
+      findingCount: 1,
+    });
+  });
+
   it("merges repeated matches from the same conversation into one clue", () => {
     const value = snapshot();
     const first = value.sessions[0].ai_content!.request_match!.matches![0];

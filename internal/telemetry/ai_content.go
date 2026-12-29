@@ -25,6 +25,7 @@ const (
 	maxStoredAIContentMessageSize = 8 << 20
 	maxStoredAIContentBytes       = 8 << 20
 	maxRequestPreviewSourceBytes  = 64 << 10
+	staleAIRegexReason            = "ruleset_changed_recheck_required"
 )
 
 // AIContent is a bounded, locally stored preview for an AI network session.
@@ -1507,6 +1508,41 @@ func normalizeLegacyAIContent(session *Session) {
 			Role: "assistant", Content: content,
 		}}),
 	}
+}
+
+// normalizeCurrentAIRegexResult keeps persisted history intact while ensuring
+// snapshots and session pages never present a result produced by an older
+// engine, normalizer or rule bundle as a current complete check. The SQLite
+// row keeps the original evidence; callers receive a read-only coverage gap.
+func normalizeCurrentAIRegexResult(result *aimatch.Result) *aimatch.Result {
+	if result == nil {
+		return nil
+	}
+	identityMatches := result.EngineVersion == aimatch.EngineVersion &&
+		result.NormalizerVersion == aimatch.NormalizerVersion &&
+		result.RulesetVersion == aimatch.CurrentRulesetVersion() &&
+		result.RulesetFingerprint == aimatch.CurrentRuleFingerprint()
+	if identityMatches {
+		return result
+	}
+	if result.Status == aimatch.CoverageIncomplete &&
+		result.Reason == staleAIRegexReason && len(result.Matches) == 0 {
+		return result
+	}
+	copied := cloneAIMatch(result)
+	copied.Status = aimatch.CoverageIncomplete
+	copied.Reason = staleAIRegexReason
+	copied.UnitsEvaluated = 0
+	copied.Matches = nil
+	return copied
+}
+
+func normalizeCurrentAIRegexContent(content *AIContent) {
+	if content == nil {
+		return
+	}
+	content.RequestMatch = normalizeCurrentAIRegexResult(content.RequestMatch)
+	content.ResponseMatch = normalizeCurrentAIRegexResult(content.ResponseMatch)
 }
 
 func decodeJSONObject(body []byte) (map[string]any, bool) {

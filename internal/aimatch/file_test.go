@@ -79,6 +79,76 @@ func TestAnalyzeFileFindsMatchAtLargeOffsetWithoutInlineUnit(t *testing.T) {
 	}
 }
 
+func TestAnalyzeFileBoundsMemoryAtUnitLimit(t *testing.T) {
+	const unitLimit = int64(64 << 10)
+	t.Run("exact limit remains complete", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "exact-limit.bin")
+		file, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.WriteString("ordinary response text"); err != nil {
+			_ = file.Close()
+			t.Fatal(err)
+		}
+		if err := file.Truncate(unitLimit); err != nil {
+			_ = file.Close()
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		result, err := analyzeFile(path, Capture{
+			ID: "exact-unit-limit", Direction: DirectionResponse, Complete: true,
+		}, unitLimit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Status != CoverageComplete || result.UnitsEvaluated != 1 {
+			t.Fatalf("exact-limit result = %#v", result)
+		}
+	})
+
+	t.Run("oversized unit is incomplete but later bounded units are scanned", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "oversized-message.json")
+		body, err := json.Marshal(map[string]any{
+			"messages": []map[string]string{
+				{
+					"role":    "user",
+					"content": strings.Repeat("a", int(unitLimit)+1),
+				},
+				{
+					"role":    "user",
+					"content": "ordinary request with token sk-proj-abcdefghijklmnop1234",
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		result, err := analyzeFile(path, Capture{
+			ID: "oversized-bounded-scan", Direction: DirectionRequest,
+			ContentType: "application/json", Complete: true,
+		}, unitLimit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Status != CoverageIncomplete ||
+			result.Reason != "content_unit_exceeds_match_limit" ||
+			result.UnitsEvaluated != 1 {
+			t.Fatalf("oversized result = %#v", result)
+		}
+		if _, found := findRuleMatch(result, "secret.provider-token"); !found {
+			t.Fatalf("later bounded unit was not scanned: %#v", result.Matches)
+		}
+	})
+}
+
 func TestAnalyzeFileIncompleteCaptureNeverProvesClean(t *testing.T) {
 	result, err := AnalyzeFile("unused", Capture{
 		ID: "partial", Direction: DirectionResponse, Complete: false,

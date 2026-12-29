@@ -1152,32 +1152,35 @@ func TestBridgeDropsEmptyLocalProxyConnectionWithoutRedial(t *testing.T) {
 }
 
 func TestBridgeManagementPlaneBypassesLocalProxy(t *testing.T) {
-	targetListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer targetListener.Close()
+	// This is a routing contract, not a kernel socket test. In-memory pipes keep
+	// parallel package load and host network filters from injecting resets.
+	bridgeTarget, target := net.Pipe()
+	defer target.Close()
 	go func() {
-		connection, acceptErr := targetListener.Accept()
-		if acceptErr != nil {
-			return
-		}
-		defer connection.Close()
+		defer target.Close()
 		payload := make([]byte, 4)
-		if _, readErr := io.ReadFull(connection, payload); readErr == nil {
-			_, _ = connection.Write(payload)
+		if _, readErr := io.ReadFull(target, payload); readErr == nil {
+			_, _ = target.Write(payload)
 		}
 	}()
 
-	listener, err := ListenLoopback("127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
+	client, bridgeClient := net.Pipe()
+	defer client.Close()
+	const managementTarget = "management.example.test:443"
+	var directDials atomic.Int32
 	bridge, err := NewBridge(BridgeConfig{
 		GuardSocket:         filepath.Join(t.TempDir(), "unused.sock"),
 		Resolver:            staticResolver{target: "127.0.0.1:1"},
 		LocalProxyEndpoints: []string{"127.0.0.1:1"},
+		DirectDialContext: func(
+			_ context.Context, network, address string,
+		) (net.Conn, error) {
+			if network != "tcp" || address != managementTarget {
+				t.Errorf("direct management dial = %s %s", network, address)
+			}
+			directDials.Add(1)
+			return bridgeTarget, nil
+		},
 		PolicyResolver: &fixedPolicyResolver{
 			decision: ProcessDecision{ManagementPlane: true},
 		},
@@ -1187,22 +1190,17 @@ func TestBridgeManagementPlaneBypassesLocalProxy(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	done := make(chan struct{})
 	go func() {
-		if err := bridge.Serve(ctx, listener); err != nil {
-			t.Errorf("bridge serve: %v", err)
-		}
+		defer close(done)
+		bridge.handleConnection(ctx, bridgeClient)
 	}()
 
-	client, err := net.Dial("tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
 	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := io.WriteString(
 		client,
-		"CONNECT "+targetListener.Addr().String()+" HTTP/1.1\r\n"+
-			"Host: "+targetListener.Addr().String()+"\r\n\r\n",
+		"CONNECT "+managementTarget+" HTTP/1.1\r\n"+
+			"Host: "+managementTarget+"\r\n\r\n",
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -1222,6 +1220,17 @@ func TestBridgeManagementPlaneBypassesLocalProxy(t *testing.T) {
 	}
 	if string(echo) != "ping" {
 		t.Fatalf("echo = %q", echo)
+	}
+	if directDials.Load() != 1 {
+		t.Fatalf("direct management dials = %d, want 1", directDials.Load())
+	}
+	_ = client.Close()
+	cancel()
+	bridge.closeActive()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("bridge connection did not exit after client closed")
 	}
 }
 
@@ -1962,22 +1971,17 @@ func TestBridgeHonorsExplicitGuardRejection(t *testing.T) {
 }
 
 func TestBridgeKeepsEstablishedSessionWhenPolicyChangesRoute(t *testing.T) {
-	targetListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer targetListener.Close()
+	// Keep both established sessions fully in memory so route revalidation is
+	// tested independently of loopback port allocation and host firewall state.
+	bridgeTarget, target := net.Pipe()
+	defer target.Close()
 	go func() {
-		connection, err := targetListener.Accept()
-		if err != nil {
-			return
-		}
-		defer connection.Close()
+		defer target.Close()
 		payload := make([]byte, 4)
-		if _, err := io.ReadFull(connection, payload); err == nil {
-			_, _ = connection.Write(payload)
+		if _, err := io.ReadFull(target, payload); err == nil {
+			_, _ = target.Write(payload)
 		}
-		_, _ = io.Copy(io.Discard, connection)
+		_, _ = io.Copy(io.Discard, target)
 	}()
 
 	guardSocket, guardDial, guardConnections := pipeGuard(t)
@@ -1999,16 +2003,24 @@ func TestBridgeKeepsEstablishedSessionWhenPolicyChangesRoute(t *testing.T) {
 		_, _ = io.Copy(io.Discard, reader)
 	}()
 
-	listener, err := ListenLoopback("127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
+	direct, bridgeDirect := net.Pipe()
+	defer direct.Close()
+	proxied, bridgeProxied := net.Pipe()
+	defer proxied.Close()
 	policy := &switchPolicyResolver{decision: ProcessDecision{Bypass: true, Managed: true}}
+	var directDials atomic.Int32
 	bridge, err := NewBridge(BridgeConfig{
 		GuardSocket: guardSocket,
 		DialContext: guardDial,
-		Resolver:    staticResolver{target: targetListener.Addr().String()},
+		DirectDialContext: func(
+			_ context.Context, network, address string,
+		) (net.Conn, error) {
+			if directDials.Add(1) != 1 {
+				return nil, fmt.Errorf("unexpected direct dial %s %s", network, address)
+			}
+			return bridgeTarget, nil
+		},
+		Resolver: staticResolver{target: "target.example.test:443"},
 		ProcessResolver: fixedProcessResolver{process: telemetry.ProcessInfo{
 			PID:        123,
 			Name:       "Target",
@@ -2023,13 +2035,12 @@ func TestBridgeKeepsEstablishedSessionWhenPolicyChangesRoute(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _ = bridge.Serve(ctx, listener) }()
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		bridge.handleConnection(ctx, bridgeDirect)
+	}()
 
-	direct, err := net.Dial("tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer direct.Close()
 	_ = direct.SetDeadline(time.Now().Add(2 * time.Second))
 	if _, err := direct.Write([]byte("ping")); err != nil {
 		t.Fatal(err)
@@ -2038,14 +2049,17 @@ func TestBridgeKeepsEstablishedSessionWhenPolicyChangesRoute(t *testing.T) {
 	if _, err := io.ReadFull(direct, echo); err != nil {
 		t.Fatal(err)
 	}
+	if directDials.Load() != 1 {
+		t.Fatalf("direct dials = %d, want 1", directDials.Load())
+	}
 
 	policy.setDecision(ProcessDecision{Bypass: true, Managed: true, ProxyEnabled: true})
 	time.Sleep(20 * time.Millisecond)
-	proxied, err := net.Dial("tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer proxied.Close()
+	secondDone := make(chan struct{})
+	go func() {
+		defer close(secondDone)
+		bridge.handleConnection(ctx, bridgeProxied)
+	}()
 	_ = proxied.SetDeadline(time.Now().Add(2 * time.Second))
 	const requestText = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 	if _, err := io.WriteString(proxied, requestText); err != nil {
@@ -2069,6 +2083,19 @@ func TestBridgeKeepsEstablishedSessionWhenPolicyChangesRoute(t *testing.T) {
 		t.Fatal("established session unexpectedly returned data")
 	} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
 		t.Fatalf("established session was interrupted by a route change: %v", err)
+	}
+	cancel()
+	bridge.closeActive()
+	_ = proxied.Close()
+	_ = direct.Close()
+	for name, done := range map[string]chan struct{}{
+		"direct": firstDone, "proxied": secondDone,
+	} {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatalf("%s bridge connection did not exit after client closed", name)
+		}
 	}
 }
 

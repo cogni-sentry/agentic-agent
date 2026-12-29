@@ -15,15 +15,14 @@ func TestSnapshotCarriesAIRegexResultsWithoutStructures(t *testing.T) {
 		StartedAt: time.Now(), UpdatedAt: time.Now(),
 	}
 	store.mu.Unlock()
-	result := &aimatch.Result{
-		CaptureID: "flow-match:response", Direction: aimatch.DirectionResponse,
-		Status: aimatch.CoverageComplete,
-		Matches: []aimatch.Match{{
-			RuleID: "secret.provider-token", Category: "credential",
-			Masked: "[CREDENTIAL]",
-		}},
-	}
-	store.SetAIResponseMatch("flow-match", result)
+	result := currentAIRegexResultForTest()
+	result.CaptureID = "flow-match:response"
+	result.Direction = aimatch.DirectionResponse
+	result.Matches = []aimatch.Match{{
+		RuleID: "secret.provider-token", Category: "credential",
+		Masked: "[CREDENTIAL]",
+	}}
+	store.SetAIResponseMatch("flow-match", &result)
 
 	snapshot := store.Snapshot(ResourceSnapshot{})
 	if len(snapshot.Sessions) != 1 || snapshot.Sessions[0].AIContent == nil ||

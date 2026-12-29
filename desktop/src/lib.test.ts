@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { aggregateActivity, assetKind, assetKindCounts, formatBytes, formatClock, formatDuration, formatTime, guardLabel, inventoryAssetCount, localMITMTrustReady, networkCoverage, paginateItems, policySimulation, processLabel, proxyReadiness, relativeTime, sessionActorLabel, sessionClassLabel, sessionModeLabel, sessionRequest, sessionRouteLabel, sessionTarget, sortBy } from "./lib";
+import { aggregateActivity, assetKind, assetKindCounts, assetScanModeLabel, assetScanNextLabel, formatBytes, formatClock, formatDuration, formatTime, guardLabel, inventoryAssetCount, localMITMTrustReady, networkCoverage, paginateItems, policySimulation, processLabel, proxyReadiness, relativeTime, sessionActorLabel, sessionClassLabel, sessionModeLabel, sessionRequest, sessionRouteLabel, sessionTarget, sortBy } from "./lib";
 import type { Asset, Session, Snapshot } from "./types";
 
 const asset = (category: string, assetClass: string): Asset => ({
@@ -77,6 +77,17 @@ describe("desktop view model", () => {
     expect(sessionRouteLabel("local_history")).toBe("本地会话安全检查");
     expect(sessionModeLabel("local_history")).toBe("本地会话解析");
     expect(sessionModeLabel("certificate_bypass")).toBe("MITM 不兼容·TLS 透传");
+  });
+
+  it("does not invent an asset scan mode or schedule when Guard did not record one", () => {
+    expect(assetScanModeLabel()).toBe("未记录");
+    expect(assetScanModeLabel("")).toBe("未记录");
+    expect(assetScanModeLabel("process-user")).toBe("快速检查");
+    expect(assetScanModeLabel("full")).toBe("完整检查");
+    expect(assetScanNextLabel(undefined, 0)).toBe("未启用定时检查");
+    expect(assetScanNextLabel("full", 0)).toBe("未启用定时检查");
+    expect(assetScanNextLabel("process-user", 0)).toBe("由桌面应用按需刷新");
+    expect(assetScanNextLabel("full", 60_000)).toBe("1 分 0 秒后");
   });
 
   it("keeps locale-sensitive display values in canonical Chinese for reversible localization", () => {

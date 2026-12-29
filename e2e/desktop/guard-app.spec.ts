@@ -1,4 +1,5 @@
 import { expect, test, type Route } from "@playwright/test";
+import { resetMockGuard } from "./mockGuard";
 import { protocolOnlyTimelinePage } from "./protocolFixture";
 
 type HistorySession = {
@@ -110,8 +111,8 @@ async function routeHistory(
   });
 }
 
-test.beforeEach(async ({ page, request }) => {
-  await request.post("http://127.0.0.1:18091/__test/reset");
+test.beforeEach(async ({ page }) => {
+  await resetMockGuard();
   await page.addInitScript(() => {
     window.__AGENTICGUARD_UI_TOKEN__ = "e2e-local-token";
   });
@@ -398,8 +399,8 @@ test("other agent applications keep independent identity, sites, and protection 
   await expect(page.getByRole("button", { name: /Codex.*正在使用/ })).toHaveCount(0);
 });
 
-test("app details switch tabs and paginate unified history without a long overview tail", async ({ page, request }) => {
-  await request.post("http://127.0.0.1:18091/__test/reset");
+test("app details switch tabs and paginate unified history without a long overview tail", async ({ page }) => {
+  await resetMockGuard();
   const pagedHistory = Array.from({ length: 25 }, (_, index) => {
     const number = index + 1;
     return historySession(
@@ -1257,8 +1258,8 @@ test("discovered entity names that match UI words stay literal in English views"
   await expect(preview.getByTestId("skill-markdown")).toContainText("安全检查");
 });
 
-test("protocol-only MCP calls stay visible across translated protocol details and compact layouts", async ({ page, request }) => {
-  await request.post("http://127.0.0.1:18091/__test/reset");
+test("protocol-only MCP calls stay visible across translated protocol details and compact layouts", async ({ page }) => {
+  await resetMockGuard();
   await page.addInitScript(() => {
     window.__AGENTICGUARD_UI_TOKEN__ = "e2e-local-token";
   });
@@ -1744,7 +1745,7 @@ test("normalized asset state keeps overview, policy, and diagnostics consistent"
   await expect(page.getByTestId("protection-summary").getByRole("button")).toHaveText("管理保护");
 
   await page.getByTestId("nav-policy").click();
-  await expect(page.getByTestId("quick-protect")).toContainText("1 个应用正在受保护");
+  await expect(page.getByTestId("quick-protect")).toContainText("2 个应用正在受保护");
   await expect(page.getByTestId("quick-protect")).toContainText("1 个应用暂停了检查");
 
   globallyPaused = true;
@@ -1763,8 +1764,8 @@ test("normalized asset state keeps overview, policy, and diagnostics consistent"
   await expect(page.getByTestId("page-diagnostics")).toContainText("由桌面应用按需刷新");
 });
 
-test("advanced alert management provides list, pagination, search, and filters", async ({ page, request }) => {
-  await request.post("http://127.0.0.1:18091/__test/reset");
+test("advanced alert management provides list, pagination, search, and filters", async ({ page }) => {
+  await resetMockGuard();
   await page.route("**/api/snapshot", async route => {
     const response = await route.fetch();
     const snapshot = await response.json();

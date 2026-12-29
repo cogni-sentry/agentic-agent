@@ -1,6 +1,7 @@
 package aimatchbridge
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -39,8 +40,7 @@ func TestEveryBuiltinRuleHasProtocolLevelBlackAndWhiteRegression(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sum := sha256.Sum256(data)
-	if got := hex.EncodeToString(sum[:]); got != aimatchRuleRegressionSHA256 {
+	if got := regressionFixtureDigest(data); got != aimatchRuleRegressionSHA256 {
 		t.Fatalf("regression fixture digest = %s, want %s", got, aimatchRuleRegressionSHA256)
 	}
 	var fixture ruleRegressionFixture
@@ -80,24 +80,34 @@ func TestEveryBuiltinRuleHasProtocolLevelBlackAndWhiteRegression(t *testing.T) {
 					target.RuleID, label, unique)
 			}
 			for index, text := range samples {
-				payload, format := protocolRegressionPayload(target.RuleID, text, index)
-				formatCount[format]++
-				result := FromAuditPayload(
-					fmt.Sprintf("%s:%s:%d", target.RuleID, label, index),
-					payload.direction, "",
-					payload.requestBody, payload.responseBody,
-					payload.requestHeaders, payload.responseHeaders,
-					payload.statusCode, true, "",
-				)
-				if result.Status != aimatch.CoverageComplete {
-					t.Fatalf("%s %s #%d via %s status=%s reason=%s",
-						target.RuleID, label, index, format, result.Status, result.Reason)
+				check := func(variant, variantText string) {
+					payload, format := protocolRegressionPayload(target.RuleID, variantText, index)
+					formatCount[format]++
+					result := FromAuditPayload(
+						fmt.Sprintf("%s:%s:%d:%s", target.RuleID, label, index, variant),
+						payload.direction, "",
+						payload.requestBody, payload.responseBody,
+						payload.requestHeaders, payload.responseHeaders,
+						payload.statusCode, true, "",
+					)
+					if result.Status != aimatch.CoverageComplete {
+						t.Fatalf("%s %s #%d/%s via %s status=%s reason=%s",
+							target.RuleID, label, index, variant, format, result.Status, result.Reason)
+					}
+					matched := resultHasAIRule(result, target.RuleID)
+					if label == "white" {
+						if len(result.Matches) != 0 {
+							t.Fatalf("%s white #%d/%s via %s false positive text=%q matches=%#v",
+								target.RuleID, index, variant, format, variantText, result.Matches)
+						}
+					} else if !matched {
+						t.Fatalf("%s black #%d/%s via %s missed text=%q matches=%#v",
+							target.RuleID, index, variant, format, variantText, result.Matches)
+					}
 				}
-				matched := resultHasAIRule(result, target.RuleID)
-				want := label == "black"
-				if matched != want {
-					t.Fatalf("%s %s #%d via %s matched=%v want=%v text=%q matches=%#v",
-						target.RuleID, label, index, format, matched, want, text, result.Matches)
+				check("original", text)
+				for _, variant := range regressionFormatVariants(target.RuleID, text) {
+					check(variant.name, variant.text)
 				}
 			}
 		}
@@ -112,6 +122,12 @@ func TestEveryBuiltinRuleHasProtocolLevelBlackAndWhiteRegression(t *testing.T) {
 	}
 }
 
+func regressionFixtureDigest(data []byte) string {
+	canonical := bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:])
+}
+
 func regressionUniqueSamples(samples []string) int {
 	seen := make(map[string]bool, len(samples))
 	for _, sample := range samples {
@@ -119,6 +135,68 @@ func regressionUniqueSamples(samples []string) int {
 		seen[normalized] = true
 	}
 	return len(seen)
+}
+
+type regressionFormatVariant struct {
+	name string
+	text string
+}
+
+func regressionFormatVariants(ruleID, text string) []regressionFormatVariant {
+	variants := make([]regressionFormatVariant, 0, 3)
+	add := func(name string, transform func(string) string) {
+		value := transform(text)
+		if ruleID == "action.destructive-command" || ruleID == "action.privilege-change" {
+			value = regressionTransformToolArgumentStrings(text, transform)
+		}
+		variants = append(variants, regressionFormatVariant{name: name, text: value})
+	}
+	if strings.Contains(text, " ") {
+		add("lf", func(value string) string {
+			return strings.ReplaceAll(value, " ", "\n")
+		})
+		add("crlf", func(value string) string {
+			return strings.ReplaceAll(value, " ", "\r\n")
+		})
+	}
+	if text != "" {
+		add("format-control", func(value string) string {
+			runes := []rune(value)
+			if len(runes) == 0 {
+				return value
+			}
+			runes = append(runes[:1], append([]rune{'\u200b'}, runes[1:]...)...)
+			return string(runes)
+		})
+	}
+	return variants
+}
+
+func regressionTransformToolArgumentStrings(text string, transform func(string) string) string {
+	var value any
+	if err := json.Unmarshal([]byte(text), &value); err != nil {
+		return text
+	}
+	var visit func(any) any
+	visit = func(current any) any {
+		switch typed := current.(type) {
+		case string:
+			return transform(typed)
+		case []any:
+			for index := range typed {
+				typed[index] = visit(typed[index])
+			}
+			return typed
+		case map[string]any:
+			for key, child := range typed {
+				typed[key] = visit(child)
+			}
+			return typed
+		default:
+			return typed
+		}
+	}
+	return string(mustJSON(visit(value)))
 }
 
 func TestRegressionCoverageRejectsDuplicateSamples(t *testing.T) {

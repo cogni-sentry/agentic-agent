@@ -69,7 +69,12 @@ func (store *Store) SessionByID(id string) (Session, bool) {
 	if !found {
 		return Session{}, false
 	}
-	return *session, true
+	copied := *session
+	if session.AIContent != nil {
+		copied.AIContent = cloneAIContent(session.AIContent)
+		normalizeCurrentAIRegexContent(copied.AIContent)
+	}
+	return copied, true
 }
 
 func (store *Store) QuerySessions(query SessionQuery) SessionPage {
@@ -126,7 +131,12 @@ func (store *Store) QuerySessions(query SessionQuery) SessionPage {
 		if search != "" && !strings.Contains(strings.ToLower(sessionSearchText(session)), search) {
 			continue
 		}
-		filtered = append(filtered, *session)
+		copied := *session
+		if session.AIContent != nil {
+			copied.AIContent = cloneAIContent(session.AIContent)
+			normalizeCurrentAIRegexContent(copied.AIContent)
+		}
+		filtered = append(filtered, copied)
 	}
 	store.mu.RUnlock()
 

@@ -855,6 +855,7 @@ const templateTranslations: Array<[RegExp, string]> = [
   [/^筛选后 (\d+) \/ (\d+) 条$/, "$1 / $2 after filtering"],
   [/^(\d+) 条告警$/, "$1 alerts"],
   [/^未完成原因：(.+)$/, "Incomplete reason: $1"],
+  [/^规则包指纹：(.+)$/, "Rule bundle fingerprint: $1"],
   [/^(.+)；另有 (\d+) 条新告警$/, "$1; $2 more new alerts"],
   [/^查看告警详细说明：(.+)$/, "View alert details: $1"],
   [/^(\d+) 项依据$/, "$1 evidence items"],
@@ -929,6 +930,10 @@ const templateTranslations: Array<[RegExp, string]> = [
     "Rule checks did not complete for an outgoing message from $1"],
   [/^(.+) 的一段返回内容没有完成规则检查$/,
     "Rule checks did not complete for an incoming message from $1"],
+  [/^(.+) 的一段发送内容使用了旧规则，需要重新检查$/,
+    "An outgoing message from $1 used an older rule bundle and needs a new check"],
+  [/^(.+) 的一段返回内容使用了旧规则，需要重新检查$/,
+    "An incoming message from $1 used an older rule bundle and needs a new check"],
   [/^(.+)的本机会话已纳入本地安全检查$/,
     "$1 local sessions are included in local security checks"],
   [/^(.+)（(.+) 进程）$/, "$1 ($2 process)"],
@@ -1527,6 +1532,7 @@ const supplementalTranslations: Record<string, string> = {
     "Configured automatically by the onboarding file. Change only when the management service address moves.",
   "高级：修改管理平台连接": "Advanced: change management connection",
   "由桌面应用按需刷新": "Refreshed on demand by Desktop",
+  "未启用定时检查": "Scheduled checks are not enabled",
   "请求使用「读取保护设置」": "Requested tool “Read protection settings”",
   "工具标识：read_policy。这是 AI 在消息中请求调用的工具。":
     "Tool identifier: read_policy. This is a tool the AI requested in its message.",
@@ -1913,6 +1919,12 @@ const supplementalTranslations: Record<string, string> = {
     "This result appears in the model response. Guard only confirms that the message contains a tool result; it does not independently prove that the tool actually executed.",
   "内容未完整取得，规则检查未完成：内容覆盖不完整。":
     "The full content was not obtained, so rule checks did not complete: content coverage is incomplete.",
+  "这段历史内容由旧规则包检查，不能继续作为当前完整检查或当前告警。":
+    "This historical content was checked by an older rule bundle and cannot remain a current completed check or current alert.",
+  "规则包已更新，旧记录需要重新检查":
+    "The rule bundle changed; historical records need a new check",
+  "继续使用本机保护并按需重新扫描应用会话；只有新的 AI 通信或重新扫描后的结果会形成当前安全结论。":
+    "Keep local protection enabled and rescan app sessions when needed; only new AI traffic or rescanned results can form current security conclusions.",
   "流量保护": "Traffic protection",
   "网络关联": "Network associations",
   "供应链": "Supply chain",
@@ -2044,8 +2056,8 @@ const supplementalTranslations: Record<string, string> = {
   "Guard 每次启动及持续运行期间都会核对当前终端根证书是否确实获得系统 SSL 信任。":
     "Guard checks on startup and during runtime whether the terminal's root certificate has valid system SSL trust.",
   "当前平台不适用": "Not applicable on this platform",
-  "当前平台不通过 macOS System.keychain 校验 MITM 根证书。":
-    "This platform does not verify the MITM root certificate through macOS System.keychain.",
+  "当前平台暂不支持此 MITM 根证书系统信任检查。":
+    "This platform does not support this system trust check for the MITM root certificate.",
   "第三方 Skill 扫描引擎地址": "Third-party Skill scan engine URL",
   "本机守护中": "Local protection active",
   "已完成检查": "Checks complete",

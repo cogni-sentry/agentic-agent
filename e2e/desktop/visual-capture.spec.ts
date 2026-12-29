@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import path from "node:path";
+import { resetMockGuard } from "./mockGuard";
 import { protocolOnlyTimelinePage } from "./protocolFixture";
 
 const output = path.join(process.cwd(), "test-results", "desktop-visuals");
@@ -10,8 +11,8 @@ test.beforeEach(async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
 });
 
-test("capture primary desktop surfaces for visual review", async ({ page, request }) => {
-  await request.post("http://127.0.0.1:18091/__test/reset");
+test("capture primary desktop surfaces for visual review", async ({ page }) => {
+  await resetMockGuard();
   await page.addInitScript(() => {
     window.__AGENTICGUARD_UI_TOKEN__ = "e2e-local-token";
   });
@@ -83,7 +84,7 @@ test("capture primary desktop surfaces for visual review", async ({ page, reques
 });
 
 test("capture security search, filtering, and pagination at desktop and compact widths", async ({ page, request }) => {
-  await request.post("http://127.0.0.1:18091/__test/reset");
+  await resetMockGuard();
   await page.addInitScript(() => {
     window.__AGENTICGUARD_UI_TOKEN__ = "e2e-local-token";
   });
@@ -179,8 +180,8 @@ test("capture grouped recent activity at desktop and compact widths", async ({ p
   await page.screenshot({ path: path.join(output, "activity-grouped-compact.png") });
 });
 
-test("capture compact desktop layout without horizontal overflow", async ({ page, request }) => {
-  await request.post("http://127.0.0.1:18091/__test/reset");
+test("capture compact desktop layout without horizontal overflow", async ({ page }) => {
+  await resetMockGuard();
   await page.addInitScript(() => {
     window.__AGENTICGUARD_UI_TOKEN__ = "e2e-local-token";
   });
@@ -199,8 +200,8 @@ test("capture compact desktop layout without horizontal overflow", async ({ page
   }
 });
 
-test("capture app history tab and pagination at desktop and compact widths", async ({ page, request }) => {
-  await request.post("http://127.0.0.1:18091/__test/reset");
+test("capture app history tab and pagination at desktop and compact widths", async ({ page }) => {
+  await resetMockGuard();
   await page.addInitScript(() => {
     window.__AGENTICGUARD_UI_TOKEN__ = "e2e-local-token";
   });
@@ -268,8 +269,8 @@ test("capture app history tab and pagination at desktop and compact widths", asy
   await page.screenshot({ path: path.join(output, "consumer-app-history-compact.png") });
 });
 
-test("capture cross-client asset correlation at desktop, dark, and compact widths", async ({ page, request }) => {
-  await request.post("http://127.0.0.1:18091/__test/reset");
+test("capture cross-client asset correlation at desktop, dark, and compact widths", async ({ page }) => {
+  await resetMockGuard();
   await page.addInitScript(() => {
     window.__AGENTICGUARD_UI_TOKEN__ = "e2e-local-token";
   });
@@ -298,8 +299,8 @@ test("capture cross-client asset correlation at desktop, dark, and compact width
   await page.screenshot({ path: path.join(output, "asset-correlation-compact.png") });
 });
 
-test("capture protocol-only MCP call translation details", async ({ page, request }) => {
-  await request.post("http://127.0.0.1:18091/__test/reset");
+test("capture protocol-only MCP call translation details", async ({ page }) => {
+  await resetMockGuard();
   await page.addInitScript(() => {
     window.__AGENTICGUARD_UI_TOKEN__ = "e2e-local-token";
   });

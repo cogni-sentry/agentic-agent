@@ -101,14 +101,15 @@ func TestSnapshotRetainsOlderSecurityFindingBehindBusyAIChat(t *testing.T) {
 		UpdatedAt: now.Add(-2 * time.Hour),
 		AIContent: &AIContent{
 			RequestPreview: "synthetic request",
-			RequestMatch: &aimatch.Result{
-				Status: aimatch.CoverageComplete,
-				Matches: []aimatch.Match{{
+			RequestMatch: func() *aimatch.Result {
+				result := currentAIRegexResultForTest()
+				result.Matches = []aimatch.Match{{
 					RuleID: "secret.provider-token", RuleVersion: 2,
 					Category: "credential", EvidenceClass: "deterministic",
 					Severity: "high", MatchedText: "synthetic-risk-evidence",
-				}},
-			},
+				}}
+				return &result
+			}(),
 		},
 	}
 	if err := database.SaveSession(risky); err != nil {
@@ -123,7 +124,10 @@ func TestSnapshotRetainsOlderSecurityFindingBehindBusyAIChat(t *testing.T) {
 			UpdatedAt: now.Add(time.Duration(index) * time.Second),
 			AIContent: &AIContent{
 				RequestPreview: "benign synthetic request",
-				RequestMatch:   &aimatch.Result{Status: aimatch.CoverageComplete},
+				RequestMatch: func() *aimatch.Result {
+					result := currentAIRegexResultForTest()
+					return &result
+				}(),
 			},
 		}
 		if err := database.SaveSession(session); err != nil {

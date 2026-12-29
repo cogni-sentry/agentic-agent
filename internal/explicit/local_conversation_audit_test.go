@@ -205,7 +205,7 @@ func TestLocalConversationReprocessesPassesFromBeforeTheIntegrityRevision(t *tes
 	digest := localConversationContentDigest(snapshot, messages)
 	_, _, analysisRequestID := localConversationAuditIdentity(
 		snapshot, digest,
-		localConversationAuditRevision+":"+aimatch.CurrentRulesetVersion(),
+		currentLocalConversationAnalysisVersion(),
 	)
 	flowID, _, previousRequestID := localConversationAuditIdentity(
 		snapshot, digest, aimatch.CurrentRulesetVersion(),

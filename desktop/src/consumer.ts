@@ -82,10 +82,11 @@ export type ConsumerApp = {
 };
 
 // A zero asset count is not meaningful until the first complete user-session
-// inventory has been submitted. Guard initializes coverage.complete to false
-// while Desktop's low-impact filesystem scan is still running.
+// inventory has been submitted. A failed scan is not complete even if Guard
+// still carries coverage from the previous successful pass.
 export function assetInventoryComplete(snapshot: Snapshot): boolean {
-  return snapshot.asset_scan?.coverage?.complete === true;
+  const scan = snapshot.asset_scan;
+  return scan?.coverage?.complete === true && !scan.error?.trim();
 }
 
 export type BrowserAIUse = {
@@ -1038,6 +1039,16 @@ export function consumerApps(snapshot: Snapshot): ConsumerApp[] {
     if (left.running !== right.running) return left.running ? -1 : 1;
     return right.networkRequests - left.networkRequests;
   });
+}
+
+// Running user-facing applications shared by the concise and advanced
+// protection summaries. Raw process assets can contain several policies for
+// one bundled or helper application, so policy IDs overstate active coverage.
+export function runningProtectedConsumerApps(
+  snapshot: Snapshot,
+  apps: ConsumerApp[] = consumerApps(snapshot),
+): ConsumerApp[] {
+  return apps.filter(app => app.running && app.manageable && app.protected);
 }
 
 // usedConsumerApps is the shared "AI applications actually observed in use"

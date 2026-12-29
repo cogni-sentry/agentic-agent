@@ -311,7 +311,7 @@ func TestAnalyzeA2AInfersPartsFromMemberPresence(t *testing.T) {
 
 func TestAnalyzeRecordsProtocolTranslationWithoutGuessingFromHost(t *testing.T) {
 	request := []byte(`{
-		"model":"claude-test","max_tokens":100,
+		"model":"claude-test","max_tokens":100,"system":"rules",
 		"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]
 	}`)
 	response := []byte(`{"id":"chat-1","choices":[{"message":{"role":"assistant","content":"world"},"finish_reason":"stop"}]}`)
@@ -321,6 +321,21 @@ func TestAnalyzeRecordsProtocolTranslationWithoutGuessingFromHost(t *testing.T) 
 		analysis.ResponseAPI != APIOpenAIChat ||
 		!hasFeature(analysis, "protocol_translation") {
 		t.Fatalf("translation metadata = %#v", analysis)
+	}
+}
+
+func TestAnalyzeOpenAIChatAllowsSharedMaxTokensField(t *testing.T) {
+	request := []byte(`{
+		"model":"gpt-test","max_tokens":1024,
+		"messages":[{"role":"user","content":"hello"}]
+	}`)
+	response := []byte(`{"id":"chat-1","choices":[{"message":{"role":"assistant","content":"world"},"finish_reason":"stop"}]}`)
+	analysis := Analyze(request, response, nil, map[string][]string{"Content-Type": {"application/json"}}, 200)
+	if analysis.API != APIOpenAIChat ||
+		analysis.RequestAPI != APIOpenAIChat ||
+		analysis.ResponseAPI != APIOpenAIChat ||
+		hasFeature(analysis, "protocol_translation") {
+		t.Fatalf("OpenAI Chat max_tokens metadata = %#v", analysis)
 	}
 }
 

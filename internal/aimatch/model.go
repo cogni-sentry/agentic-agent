@@ -5,9 +5,9 @@
 package aimatch
 
 const (
-	EngineVersion       = "aimatch-engine-v2"
-	NormalizerVersion   = "decoded-units-v2"
-	RulesetVersion      = "builtin-owasp-2026-v8"
+	EngineVersion       = "aimatch-engine-v3"
+	NormalizerVersion   = "decoded-units-v3"
+	RulesetVersion      = "builtin-owasp-2026-v9"
 	ResultSchemaVersion = 1
 )
 
@@ -86,19 +86,20 @@ type Match struct {
 }
 
 type Result struct {
-	SchemaVersion     int            `json:"schema_version"`
-	CaptureID         string         `json:"capture_id"`
-	Direction         Direction      `json:"direction"`
-	Protocol          string         `json:"protocol,omitempty"`
-	ContentVersion    string         `json:"content_version,omitempty"`
-	ContentSHA256     string         `json:"content_sha256,omitempty"`
-	EngineVersion     string         `json:"engine_version"`
-	NormalizerVersion string         `json:"normalizer_version"`
-	RulesetVersion    string         `json:"ruleset_version"`
-	Status            CoverageStatus `json:"status"`
-	Reason            string         `json:"reason,omitempty"`
-	UnitsEvaluated    int            `json:"units_evaluated"`
-	Matches           []Match        `json:"matches,omitempty"`
+	SchemaVersion      int            `json:"schema_version"`
+	CaptureID          string         `json:"capture_id"`
+	Direction          Direction      `json:"direction"`
+	Protocol           string         `json:"protocol,omitempty"`
+	ContentVersion     string         `json:"content_version,omitempty"`
+	ContentSHA256      string         `json:"content_sha256,omitempty"`
+	EngineVersion      string         `json:"engine_version"`
+	NormalizerVersion  string         `json:"normalizer_version"`
+	RulesetVersion     string         `json:"ruleset_version"`
+	RulesetFingerprint string         `json:"ruleset_fingerprint,omitempty"`
+	Status             CoverageStatus `json:"status"`
+	Reason             string         `json:"reason,omitempty"`
+	UnitsEvaluated     int            `json:"units_evaluated"`
+	Matches            []Match        `json:"matches,omitempty"`
 }
 
 type RuleDefinition struct {

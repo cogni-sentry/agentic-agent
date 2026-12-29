@@ -13,6 +13,18 @@ import (
 	"agentic-agent/internal/telemetry"
 )
 
+func currentAIResultForTest(matches ...aimatch.Match) *aimatch.Result {
+	return &aimatch.Result{
+		SchemaVersion:      aimatch.ResultSchemaVersion,
+		EngineVersion:      aimatch.EngineVersion,
+		NormalizerVersion:  aimatch.NormalizerVersion,
+		RulesetVersion:     aimatch.CurrentRulesetVersion(),
+		RulesetFingerprint: aimatch.CurrentRuleFingerprint(),
+		Status:             aimatch.CoverageComplete,
+		Matches:            matches,
+	}
+}
+
 func TestManagerMergesIncrementalResultsAndKeepsNewestFirst(t *testing.T) {
 	store := telemetry.NewStore(0, time.Now(), "", "", "", "", nil)
 	manager := NewManager(store, nil, "terminal-a", time.Minute)
@@ -99,15 +111,14 @@ func TestManagerAddsRawLocalRecheckEvidenceWhenPlatformOmitsQuotes(t *testing.T)
 	store.SetClassification(
 		"flow-local-evidence", "ai", "confirmed", "local regex", nil, "local_ai_gateway",
 	)
-	store.SetAIRequestMatch("flow-local-evidence", &aimatch.Result{
-		Status: aimatch.CoverageComplete,
-		Matches: []aimatch.Match{{
+	store.SetAIRequestMatch("flow-local-evidence", currentAIResultForTest(
+		aimatch.Match{
 			RuleID: "secret.provider-token", Category: "credential",
 			Severity: "high", EvidenceClass: aimatch.EvidenceDeterministic,
 			UnitKind: aimatch.UnitText, UnitID: "unit-1",
 			StartByte: 8, EndByte: 8 + len(rawSecret), MatchedText: rawSecret,
-		}},
-	})
+		},
+	))
 	manager := NewManager(store, nil, "terminal-a", time.Minute)
 	now := time.Now().UTC()
 	items := manager.mergeItems([]protocol.PlatformAuditResult{{
@@ -141,20 +152,14 @@ func TestManagerLocalRecheckPrefersPlatformDirectionAndDeduplicates(t *testing.T
 	store.SetClassification(
 		"flow-directional-evidence", "ai", "confirmed", "local regex", nil, "local_ai_gateway",
 	)
-	store.SetAIRequestMatch("flow-directional-evidence", &aimatch.Result{
-		Status: aimatch.CoverageComplete,
-		Matches: []aimatch.Match{
-			{RuleID: "secret.provider-token", MatchedText: requestSecret},
-			{RuleID: "secret.provider-token", MatchedText: requestSecret},
-		},
-	})
-	store.SetAIResponseMatch("flow-directional-evidence", &aimatch.Result{
-		Status: aimatch.CoverageComplete,
-		Matches: []aimatch.Match{
-			{RuleID: "secret.provider-token", MatchedText: responseSecret},
-			{RuleID: "secret.provider-token", MatchedText: responseSecret},
-		},
-	})
+	store.SetAIRequestMatch("flow-directional-evidence", currentAIResultForTest(
+		aimatch.Match{RuleID: "secret.provider-token", MatchedText: requestSecret},
+		aimatch.Match{RuleID: "secret.provider-token", MatchedText: requestSecret},
+	))
+	store.SetAIResponseMatch("flow-directional-evidence", currentAIResultForTest(
+		aimatch.Match{RuleID: "secret.provider-token", MatchedText: responseSecret},
+		aimatch.Match{RuleID: "secret.provider-token", MatchedText: responseSecret},
+	))
 	manager := NewManager(store, nil, "terminal-a", time.Minute)
 	items := manager.convertItems([]protocol.PlatformAuditResult{{
 		ID: "platform-directional", FlowID: "flow-directional-evidence",
@@ -224,13 +229,12 @@ func TestManagerDoesNotReuseMutableLocalHistoryAsHistoricalEvidence(t *testing.T
 	store.SetClassification(
 		"flow-local-history", "ai", "confirmed", "local transcript", nil, "local_history",
 	)
-	store.SetAIResponseMatch("flow-local-history", &aimatch.Result{
-		Status: aimatch.CoverageComplete,
-		Matches: []aimatch.Match{{
+	store.SetAIResponseMatch("flow-local-history", currentAIResultForTest(
+		aimatch.Match{
 			RuleID: "secret.provider-token", Category: "credential",
 			MatchedText: "current-transcript-value-not-from-old-audit",
-		}},
-	})
+		},
+	))
 	manager := NewManager(store, nil, "terminal-a", time.Minute)
 	items := manager.convertItems([]protocol.PlatformAuditResult{{
 		ID: "platform-old-local-history", FlowID: "flow-local-history",
@@ -302,13 +306,12 @@ func TestManagerTreatsEmptyPlatformQuotesAsMissingEvidence(t *testing.T) {
 	store.SetClassification(
 		"flow-empty-quote", "ai", "confirmed", "local regex", nil, "local_ai_gateway",
 	)
-	store.SetAIRequestMatch("flow-empty-quote", &aimatch.Result{
-		Status: aimatch.CoverageComplete,
-		Matches: []aimatch.Match{{
+	store.SetAIRequestMatch("flow-empty-quote", currentAIResultForTest(
+		aimatch.Match{
 			RuleID: "secret.provider-token", Category: "credential",
 			MatchedText: rawSecret,
-		}},
-	})
+		},
+	))
 	manager := NewManager(store, nil, "terminal-a", time.Minute)
 	items := manager.convertItems([]protocol.PlatformAuditResult{{
 		ID: "platform-empty-quote", FlowID: "flow-empty-quote",
@@ -340,13 +343,12 @@ func TestManagerRejectsMaskedPlatformQuoteAndUsesRawLocalMatch(t *testing.T) {
 	store.SetClassification(
 		"flow-masked-quote", "ai", "confirmed", "local regex", nil, "local_ai_gateway",
 	)
-	store.SetAIResponseMatch("flow-masked-quote", &aimatch.Result{
-		Status: aimatch.CoverageComplete,
-		Matches: []aimatch.Match{{
+	store.SetAIResponseMatch("flow-masked-quote", currentAIResultForTest(
+		aimatch.Match{
 			RuleID: "secret.provider-token", Category: "credential",
 			MatchedText: rawSecret,
-		}},
-	})
+		},
+	))
 	manager := NewManager(store, nil, "terminal-a", time.Minute)
 	items := manager.convertItems([]protocol.PlatformAuditResult{{
 		ID: "platform-masked-quote", FlowID: "flow-masked-quote",
@@ -388,13 +390,12 @@ func TestManagerRejectsAllPlatformPlaceholderQuotesAndUsesRawLocalMatch(t *testi
 			store.SetClassification(
 				"flow-placeholder", "ai", "confirmed", "local regex", nil, "local_ai_gateway",
 			)
-			store.SetAIResponseMatch("flow-placeholder", &aimatch.Result{
-				Status: aimatch.CoverageComplete,
-				Matches: []aimatch.Match{{
+			store.SetAIResponseMatch("flow-placeholder", currentAIResultForTest(
+				aimatch.Match{
 					RuleID: "secret.bearer-token", Category: "credential",
 					MatchedText: rawSecret,
-				}},
-			})
+				},
+			))
 			manager := NewManager(store, nil, "terminal-a", time.Minute)
 			items := manager.convertItems([]protocol.PlatformAuditResult{{
 				ID: "platform-placeholder", FlowID: "flow-placeholder",
@@ -437,13 +438,10 @@ func TestManagerLocalRecheckDoesNotAttachUnrelatedRegexMatches(t *testing.T) {
 		"flow-scoped-recheck", "ai", "confirmed", "LLM model input request schema",
 		nil, "local_mitm",
 	)
-	store.SetAIResponseMatch("flow-scoped-recheck", &aimatch.Result{
-		Status: aimatch.CoverageComplete,
-		Matches: []aimatch.Match{
-			{RuleID: "secret.provider-token", MatchedText: "unrelated-secret"},
-			{RuleID: "action.destructive-command", MatchedText: "rm -rf target-dir"},
-		},
-	})
+	store.SetAIResponseMatch("flow-scoped-recheck", currentAIResultForTest(
+		aimatch.Match{RuleID: "secret.provider-token", MatchedText: "unrelated-secret"},
+		aimatch.Match{RuleID: "action.destructive-command", MatchedText: "rm -rf target-dir"},
+	))
 	manager := NewManager(store, nil, "terminal-a", time.Minute)
 	items := manager.convertItems([]protocol.PlatformAuditResult{{
 		ID: "platform-scoped", FlowID: "flow-scoped-recheck",

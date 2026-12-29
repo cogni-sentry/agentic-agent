@@ -168,6 +168,51 @@ func TestNetworkTrafficAnalyticsExcludeLocalHistory(t *testing.T) {
 	}
 }
 
+func TestTrafficFlowsUseTheSameWindowAsHeadlineTraffic(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "guard.db")
+	now := time.Date(2026, time.December, 29, 12, 0, 0, 0, time.UTC)
+	database, err := OpenSQLite(path, SQLiteOptions{
+		MaxBytes: 16 << 20, Retention: 7 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	for _, session := range []*Session{
+		{
+			ID: "current-ai", TrafficClass: "ai", State: "closed",
+			StartedAt: now.Add(-time.Hour), UpdatedAt: now,
+			RequestBytes: 100, ResponseBytes: 50, Protocol: "https",
+			Host: "current.example.test", LocalRoute: "local_ai_fallback",
+			Process: ProcessInfo{AppID: "app:codex", Name: "Codex"},
+		},
+		{
+			ID: "retained-old-ai", TrafficClass: "ai", State: "closed",
+			StartedAt: now.Add(-3 * 24 * time.Hour), UpdatedAt: now.Add(-3 * 24 * time.Hour),
+			RequestBytes: 5000, ResponseBytes: 5000, Protocol: "https",
+			Host: "old.example.test", LocalRoute: "local_ai_fallback",
+			Process: ProcessInfo{AppID: "app:codex", Name: "Codex"},
+		},
+	} {
+		if err := database.SaveSession(session); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot, err := database.analytics.Snapshot(24*time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Traffic.AISessions != 1 || snapshot.Traffic.AIBytes != 150 ||
+		snapshot.Traffic.RetainedAI != 2 {
+		t.Fatalf("headline traffic = %#v", snapshot.Traffic)
+	}
+	if len(snapshot.Traffic.Flows) != 1 ||
+		snapshot.Traffic.Flows[0].Target != "current.example.test" ||
+		snapshot.Traffic.Flows[0].Bytes != 150 {
+		t.Fatalf("traffic flows leaked retained history outside the window: %#v", snapshot.Traffic.Flows)
+	}
+}
+
 func TestTrafficFlowMetadataBackfillRepairsLegacyFacts(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "guard.db")
 	now := time.Now().UTC()

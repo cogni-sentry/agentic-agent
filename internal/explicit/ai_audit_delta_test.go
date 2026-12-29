@@ -528,8 +528,54 @@ func TestLocalMITMAuditReportsIncrementalSuffixForRequestAndResponse(t *testing.
 			t.Errorf("close incremental audit telemetry: %v", err)
 		}
 	})
-	proxy.aiAuditWait.Store(true)
 	proxy.SetReady(true)
+	stateKey := strings.Join([]string{
+		"session-incremental-e2e",
+		strings.Split(strings.TrimPrefix(origin.URL, "https://"), ":")[0],
+		"/v1/chat/completions",
+		"messages",
+	}, "\x00")
+	waitForAcknowledgedMessages := func(
+		wantRequest, wantResponse int,
+	) ([]telemetry.AIConversationMessage, []telemetry.AIConversationMessage) {
+		t.Helper()
+		// Asynchronous gateway delivery may wait behind capture uploads and
+		// other concurrent tests. This is deliberately longer than the
+		// production async report timeout so load changes the elapsed time,
+		// never the expected report count.
+		deadline := time.Now().Add(45 * time.Second)
+		for {
+			requestMessages, requestErr := proxy.config.Telemetry.LoadAIConversationMessages(
+				stateKey, telemetry.AIConversationDirectionRequest,
+			)
+			responseMessages, responseErr := proxy.config.Telemetry.LoadAIConversationMessages(
+				stateKey, telemetry.AIConversationDirectionResponse,
+			)
+			if requestErr != nil {
+				t.Fatal(requestErr)
+			}
+			if responseErr != nil {
+				t.Fatal(responseErr)
+			}
+			allAcknowledged := len(requestMessages) == wantRequest &&
+				len(responseMessages) == wantResponse
+			for _, message := range append(requestMessages, responseMessages...) {
+				if !message.AnalysisComplete || !message.ReportAcknowledged {
+					allAcknowledged = false
+				}
+			}
+			if allAcknowledged {
+				return requestMessages, responseMessages
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf(
+					"timed out waiting for acknowledged messages: request=%d/%d response=%d/%d",
+					len(requestMessages), wantRequest, len(responseMessages), wantResponse,
+				)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	payloads := []string{
 		`{"model":"request-model","chat_session_id":"session-incremental-e2e","messages":[{"role":"user","content":"first prompt"}]}`,
 		`{"model":"request-model","chat_session_id":"session-incremental-e2e","messages":[` +
@@ -537,7 +583,7 @@ func TestLocalMITMAuditReportsIncrementalSuffixForRequestAndResponse(t *testing.
 			`{"role":"assistant","content":"first answer"},` +
 			`{"role":"user","content":"second prompt"}]}`,
 	}
-	for _, payload := range payloads {
+	for payloadIndex, payload := range payloads {
 		response, _, err := proxy.forwardLocalMITMRequest(
 			newAIAuditTestRequest(t, origin, payload),
 			"https",
@@ -548,6 +594,13 @@ func TestLocalMITMAuditReportsIncrementalSuffixForRequestAndResponse(t *testing.
 		}
 		_, _ = io.Copy(io.Discard, response.Body)
 		_ = response.Body.Close()
+		if payloadIndex == 0 {
+			// Let the asynchronous baseline request and response be
+			// acknowledged before the next turn. The next turn must then
+			// report only its suffix, independently of scheduler load.
+			_ = waitForAIAuditReports(t, &mu, &reports, 2)
+			waitForAcknowledgedMessages(1, 1)
+		}
 	}
 	originMu.Lock()
 	gotOriginBodies := append([]string(nil), originBodies...)
@@ -558,8 +611,8 @@ func TestLocalMITMAuditReportsIncrementalSuffixForRequestAndResponse(t *testing.
 		t.Fatal("incremental analysis changed the request bytes sent to the origin")
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
+	reportSnapshot := waitForAIAuditReports(t, &mu, &reports, 4)
+	reports = reportSnapshot
 	if len(reports) != 4 {
 		t.Fatalf("audit reports = %d, want four request/response reports", len(reports))
 	}
@@ -577,6 +630,7 @@ func TestLocalMITMAuditReportsIncrementalSuffixForRequestAndResponse(t *testing.
 			t.Fatalf("report %d request body = %s", index, report.RequestBody)
 		}
 	}
+	requestMessages, responseMessages := waitForAcknowledgedMessages(3, 2)
 	messageCounts := map[int]bool{}
 	for _, session := range proxy.config.Telemetry.QuerySessions(
 		telemetry.SessionQuery{PageSize: 16},
@@ -592,18 +646,6 @@ func TestLocalMITMAuditReportsIncrementalSuffixForRequestAndResponse(t *testing.
 			messageCounts,
 		)
 	}
-	stateKey := strings.Join([]string{
-		"session-incremental-e2e",
-		strings.Split(strings.TrimPrefix(origin.URL, "https://"), ":")[0],
-		"/v1/chat/completions",
-		"messages",
-	}, "\x00")
-	requestMessages, err := proxy.config.Telemetry.LoadAIConversationMessages(
-		stateKey, telemetry.AIConversationDirectionRequest,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if len(requestMessages) != 3 {
 		t.Fatalf("persisted request messages = %#v", requestMessages)
 	}
@@ -612,12 +654,6 @@ func TestLocalMITMAuditReportsIncrementalSuffixForRequestAndResponse(t *testing.
 			len(message.Content) == 0 {
 			t.Fatalf("incomplete persisted request message = %#v", message)
 		}
-	}
-	responseMessages, err := proxy.config.Telemetry.LoadAIConversationMessages(
-		stateKey, telemetry.AIConversationDirectionResponse,
-	)
-	if err != nil {
-		t.Fatal(err)
 	}
 	if len(responseMessages) != 2 {
 		t.Fatalf("persisted response messages = %#v", responseMessages)
@@ -705,7 +741,6 @@ func TestLocalMITMLargeCaptureRecoversSessionAndIncrementalDelta(t *testing.T) {
 	proxy.config.Telemetry = telemetry.NewStore(
 		16, time.Now().UTC(), "", "", "", "", nil,
 	)
-	proxy.aiAuditWait.Store(true)
 	proxy.SetReady(true)
 
 	baselineRequest := newAIAuditTestRequest(t, origin, baselinePayload)
@@ -747,8 +782,7 @@ func TestLocalMITMLargeCaptureRecoversSessionAndIncrementalDelta(t *testing.T) {
 	}
 	originMu.Unlock()
 
-	reportMu.Lock()
-	defer reportMu.Unlock()
+	reports = waitForAIAuditReports(t, &reportMu, &reports, 2)
 	if len(reports) != 2 {
 		t.Fatalf("audit reports = %d, want request and response", len(reports))
 	}
@@ -776,5 +810,29 @@ func TestLocalMITMLargeCaptureRecoversSessionAndIncrementalDelta(t *testing.T) {
 			reports[1].ChatSessionID,
 			requestReport.ChatSessionID,
 		)
+	}
+}
+
+func waitForAIAuditReports(
+	t *testing.T,
+	mu *sync.Mutex,
+	reports *[]protocol.AIAuditReport,
+	want int,
+) []protocol.AIAuditReport {
+	t.Helper()
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		mu.Lock()
+		if len(*reports) >= want {
+			snapshot := append([]protocol.AIAuditReport(nil), (*reports)...)
+			mu.Unlock()
+			return snapshot
+		}
+		count := len(*reports)
+		mu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d AI audit reports; received %d", want, count)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

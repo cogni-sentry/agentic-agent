@@ -114,6 +114,15 @@ asset discovery, session persistence, analytics, and Desktop presentation.
    - Samples must be carried through current OpenAI Chat, Anthropic Messages,
      and OpenAI Responses payloads, including SSE and tool arguments, rather
      than tested only as isolated raw strings.
+   - Protocol regression must also exercise LF, CRLF, and Unicode
+     format-control variants. Malicious variants must still match the target
+     rule, benign white samples must match no rule, and evidence offsets/text
+     must preserve the original decoded content.
+   - Every analysis result must carry the effective engine, normalizer, ruleset
+     version and rule-bundle fingerprint. Snapshot/session outputs must isolate
+     results from an older identity as incomplete/current-check gaps without
+     deleting the persisted historical evidence. Local-history rechecks must
+     include the full identity so a rule or fingerprint change is reprocessed.
    - The terminal and management platform must use the same regression corpus
      hash and rule bundle fingerprint. A rule expansion or false-positive fix
      must keep black samples matching and white samples non-matching on both

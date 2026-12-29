@@ -185,6 +185,20 @@ const precisionRuleMinimumVersion: Record<string, number> = {
   "owasp.prior_instruction_recall": 3,
 };
 
+const staleRegexReason = "ruleset_changed_recheck_required";
+
+function regexResultUsesCurrentRules(
+  result: AIRegexMatchResult,
+  current: Snapshot["ai_regex"],
+): boolean {
+  if (!current) return true;
+  return result.engine_version === current.engine_version &&
+    result.normalizer_version === current.normalizer_version &&
+    result.ruleset_version === current.ruleset_version &&
+    (!current.ruleset_fingerprint ||
+      result.ruleset_fingerprint === current.ruleset_fingerprint);
+}
+
 export function supersededRuleMatch(match: Pick<AIRegexMatch, "rule_id" | "rule_version">): boolean {
   const minimum = precisionRuleMinimumVersion[match.rule_id];
   return minimum !== undefined && match.rule_version < minimum;
@@ -203,6 +217,12 @@ function incompleteRegexExplanation(reason: string | undefined): {
   summary: string;
 } | undefined {
   switch ((reason || "").trim().toLowerCase()) {
+    case staleRegexReason:
+      return {
+        label: "规则包已更新，旧记录需要重新检查",
+        recommendation: "继续使用本机保护并按需重新扫描应用会话；只有新的 AI 通信或重新扫描后的结果会形成当前安全结论。",
+        summary: "这段历史内容由旧规则包检查，不能继续作为当前完整检查或当前告警。",
+      };
     case "request_decode_failed":
     case "response_decode_failed":
     case "request_decode_unavailable":
@@ -345,12 +365,15 @@ function incompleteRegexFinding(
 ): SecurityFinding {
   const app = session.process.name || session.source || "AI 应用";
   const explanation = incompleteRegexExplanation(result.reason);
+  const stale = (result.reason || "").trim().toLowerCase() === staleRegexReason;
   return {
     id: `regex-incomplete:${session.id}:${direction}`,
     suppressionKey: `regex-incomplete:${session.id}:${direction}`,
     source: "regex",
     level: "attention",
-    title: `${app} 的一段${direction === "发送请求" ? "发送内容" : "返回内容"}没有完成规则检查`,
+    title: stale
+      ? `${app} 的一段${direction === "发送请求" ? "发送内容" : "返回内容"}使用了旧规则，需要重新检查`
+      : `${app} 的一段${direction === "发送请求" ? "发送内容" : "返回内容"}没有完成规则检查`,
     subject: `${app} → ${session.host || session.destination}`,
     summary: explanation?.summary
       || `内容未完整取得，规则检查未完成：${plainText(result.reason, "内容覆盖不完整")}。`,
@@ -360,6 +383,7 @@ function incompleteRegexFinding(
     evidence: [
       `检查状态：${result.status || "未完成"}`,
       `规则版本：${result.ruleset_version || "未知"}`,
+      ...(result.ruleset_fingerprint ? [`规则包指纹：${result.ruleset_fingerprint}`] : []),
       ...(explanation ? [`未完成原因：${explanation.label}`] : []),
     ],
     timestamp: session.updated_at,
@@ -771,6 +795,16 @@ export function securityCenter(snapshot: Snapshot): SecurityCenter {
     ] as Array<["发送请求" | "接收响应", AIRegexMatchResult | undefined]>) {
       if (!result) continue;
       regexUpdated = sourceUpdated([regexUpdated, session.updated_at]);
+      if (!regexResultUsesCurrentRules(result, snapshot.ai_regex)) {
+        regexIncomplete += 1;
+        rawFindings.push(incompleteRegexFinding(session, direction, {
+          ...result,
+          status: "incomplete",
+          reason: staleRegexReason,
+          matches: [],
+        }));
+        continue;
+      }
       if (result.status === "complete") regexChecked += 1;
       else {
         regexIncomplete += 1;

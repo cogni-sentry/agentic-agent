@@ -802,6 +802,7 @@ func scanSessionRow(scanner sqlRowScanner, extra ...any) (*Session, error) {
 	}
 	normalizeSessionClassification(session)
 	normalizeLegacyAIContent(session)
+	normalizeCurrentAIRegexContent(session.AIContent)
 	return session, nil
 }
 

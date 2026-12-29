@@ -1,7 +1,8 @@
 import { expect, test } from "@playwright/test";
+import { resetMockGuard } from "./mockGuard";
 
-test.beforeEach(async ({ page, request }) => {
-  await request.post("http://127.0.0.1:18091/__test/reset");
+test.beforeEach(async ({ page }) => {
+  await resetMockGuard();
   await page.addInitScript(() => {
     window.__AGENTICGUARD_UI_TOKEN__ = "e2e-local-token";
   });

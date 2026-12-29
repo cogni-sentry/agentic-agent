@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
+import { resetMockGuard } from "./mockGuard";
 
 const e2eRoot = path.dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = path.resolve(e2eRoot, "../..");
@@ -17,8 +18,8 @@ const pages = [
   { route: "/advanced/network", name: "network" },
 ];
 
-test("capture localized README screenshots from mock data", async ({ page, request }) => {
-  await request.post("http://127.0.0.1:18091/__test/reset");
+test("capture localized README screenshots from mock data", async ({ page }) => {
+  await resetMockGuard();
   await page.addInitScript(() => {
     window.__AGENTICGUARD_UI_TOKEN__ = "e2e-local-token";
     localStorage.setItem("agenticguard-theme", "light");

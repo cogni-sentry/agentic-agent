@@ -99,8 +99,7 @@ func (p *Proxy) consumeLocalConversation(
 		strings.TrimSpace(snapshot.AppID) + "\x00" +
 		strings.TrimSpace(snapshot.SessionID)
 	digest := localConversationContentDigest(snapshot, messages)
-	rulesetVersion := aimatch.CurrentRulesetVersion()
-	analysisVersion := localConversationAuditRevision + ":" + rulesetVersion
+	analysisVersion := currentLocalConversationAnalysisVersion()
 	processedVersion := analysisVersion
 	flowID, chatSessionID, requestID := localConversationAuditIdentity(
 		snapshot, digest, analysisVersion,
@@ -245,6 +244,16 @@ func (p *Proxy) consumeLocalConversation(
 			stateKey: seen,
 		}
 	}
+}
+
+func currentLocalConversationAnalysisVersion() string {
+	return strings.Join([]string{
+		localConversationAuditRevision,
+		aimatch.EngineVersion,
+		aimatch.NormalizerVersion,
+		aimatch.CurrentRulesetVersion(),
+		aimatch.CurrentRuleFingerprint(),
+	}, ":")
 }
 
 func localConversationStructure(

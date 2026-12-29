@@ -1501,16 +1501,22 @@ func (store *AnalyticsDB) Snapshot(window time.Duration, now time.Time) (Analyti
 	}
 	rows, err = store.db.Query(
 		`SELECT
-			COALESCE(NULLIF(app_key, ''), 'unknown'),
-			COALESCE(NULLIF(app_label, ''), '未知应用'),
-			COALESCE(NULLIF(route, ''), 'direct'),
-			COALESCE(NULLIF(target_key, ''), 'unknown'),
-			COALESCE(NULLIF(target_label, ''), '未知目标'),
-			COALESCE(NULLIF(target_kind, ''), 'site'),
-			traffic_class, sessions, active_sessions, bytes
-		 FROM traffic_flow_totals
-		 WHERE sessions>0
+			COALESCE(NULLIF(app_key, ''), 'unknown') AS app_key,
+			COALESCE(NULLIF(app_label, ''), '未知应用') AS app_label,
+			COALESCE(NULLIF(route, ''), 'direct') AS route,
+			COALESCE(NULLIF(target_key, ''), 'unknown') AS target_key,
+			COALESCE(NULLIF(target_label, ''), '未知目标') AS target_label,
+			COALESCE(NULLIF(target_kind, ''), 'site') AS target_kind,
+			traffic_class, COUNT(*) AS sessions,
+			COALESCE(SUM(active), 0) AS active_sessions,
+			COALESCE(SUM(bytes), 0) AS bytes
+		 FROM session_facts
+		 WHERE bucket_start>=?
+		 GROUP BY app_key, app_label, route, target_key, target_label,
+		          target_kind, traffic_class
+		 HAVING sessions>0
 		 ORDER BY bytes DESC, sessions DESC, app_label, target_label`,
+		firstHour.Unix(),
 	)
 	if err != nil {
 		return result, fmt.Errorf("query traffic flow analytics: %w", err)

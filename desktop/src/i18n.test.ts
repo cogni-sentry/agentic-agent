@@ -50,12 +50,22 @@ describe("desktop localization", () => {
     expect(translateText("正在使用 · 会话在详情中查看", "en-US"))
       .toBe("In use · View sessions in details");
     expect(translateText("等 4 个连接目标", "en-US")).toBe("and 4 more connection targets");
+    expect(translateText("未记录", "en-US")).toBe("Not recorded");
+    expect(translateText("未启用定时检查", "en-US")).toBe("Scheduled checks are not enabled");
   });
 
   it("translates dynamic security, activity, and pagination copy without mixed fragments", () => {
     expect(translateText("正在检查 Codex 的连接", "en-US")).toBe("Checking Codex connections");
     expect(translateText("Codex 的发送内容命中“访问凭据”规则", "en-US"))
       .toBe("Codex outgoing content matched the “Access credentials” rule");
+    expect(translateText("Codex 的一段发送内容使用了旧规则，需要重新检查", "en-US"))
+      .toBe("An outgoing message from Codex used an older rule bundle and needs a new check");
+    expect(translateText(
+      "这段历史内容由旧规则包检查，不能继续作为当前完整检查或当前告警。",
+      "en-US",
+    )).toBe(
+      "This historical content was checked by an older rule bundle and cannot remain a current completed check or current alert.",
+    );
     expect(translateText("位置：发送请求 · 对话文本", "en-US"))
       .toBe("Location: Request · Conversation text");
     expect(translateText("4 条时序消息", "en-US")).toBe("4 timeline messages");

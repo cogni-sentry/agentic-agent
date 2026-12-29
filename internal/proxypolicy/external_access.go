@@ -215,23 +215,34 @@ func ExternalAccessDomainDecision(
 	}
 	agentID = strings.TrimSpace(agentID)
 	host = canonicalExternalHost(host)
-	var best ExternalAccessRule
+	var bestBlock, bestAllow ExternalAccessRule
+	blockMatched, allowMatched := false, false
 	for _, rule := range policy.Rules {
 		if !rule.Enabled || !strings.EqualFold(rule.AgentID, agentID) ||
 			rule.APIPath != "" || !domainMatches(rule.Host, host) {
 			continue
 		}
-		if !matched ||
-			externalHostSpecificity(rule.Host) > externalHostSpecificity(best.Host) ||
-			(externalHostSpecificity(rule.Host) == externalHostSpecificity(best.Host) &&
-				rule.UpdatedAt.After(best.UpdatedAt)) {
-			best, matched = rule, true
+		switch rule.Action {
+		case ExternalAccessBlock:
+			if !blockMatched || externalRuleMoreSpecific(rule, bestBlock) {
+				bestBlock, blockMatched = rule, true
+			}
+		case ExternalAccessAllow:
+			if !allowMatched || externalRuleMoreSpecific(rule, bestAllow) {
+				bestAllow, allowMatched = rule, true
+			}
 		}
 	}
-	if !matched {
-		return "", "", false
+	// Opaque connections cannot reveal a method or path, so an explicit block
+	// must win regardless of whether an allow rule is more host-specific.
+	// This is the same precedence used once the complete request is visible.
+	if blockMatched {
+		return bestBlock.Action, bestBlock.ID, true
 	}
-	return best.Action, best.ID, true
+	if allowMatched {
+		return bestAllow.Action, bestAllow.ID, true
+	}
+	return "", "", false
 }
 
 // ExternalAccessDomainBlocked allows the CONNECT path to enforce an explicit

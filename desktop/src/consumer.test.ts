@@ -11,10 +11,12 @@ import {
   consumerProtectionState,
   groupAINetworkEvents,
   recommendedProtection,
+  runningProtectedConsumerApps,
   skillNeedsAttention,
   skillScanStatusLabel,
   usedConsumerApps,
 } from "./consumer";
+import { proxyReadiness } from "./lib";
 import type { Asset, Snapshot } from "./types";
 
 function app(overrides: Partial<Asset> = {}): Asset {
@@ -71,6 +73,9 @@ describe("consumer protection model", () => {
     expect(assetInventoryComplete(snapshot({ asset_scan: { coverage: { complete: false } } }))).toBe(false);
     expect(assetInventoryComplete(snapshot({ asset_scan: { coverage: {} } }))).toBe(false);
     expect(assetInventoryComplete(snapshot({ asset_scan: { coverage: { complete: true } } }))).toBe(true);
+    expect(assetInventoryComplete(snapshot({
+      asset_scan: { coverage: { complete: true }, error: "scan failed" },
+    }))).toBe(false);
   });
 
   it("recommends only a running app that was explicitly stopped", () => {
@@ -78,6 +83,37 @@ describe("consumer protection model", () => {
     expect(gaps.apps.map(item => item.policy_id)).toEqual(["app-claude"]);
     expect(gaps.domains).toEqual([]);
     expect(consumerProtectionState(snapshot())).toMatchObject({ kind: "recommend", label: "可以更完整" });
+  });
+
+  it("counts bundled policies as one user-facing protected application", () => {
+    const value = snapshot({
+      assets: [
+        app({
+          id: "codex-desktop",
+          name: "Codex",
+          display_name: "ChatGPT Desktop",
+          executable: "C:/Program Files/WindowsApps/OpenAI.Codex_1.2.3.0_x64__example/app/ChatGPT.exe",
+          policy_id: "app-codex-desktop",
+          proxy_enabled: true,
+          running: true,
+        }),
+        app({
+          id: "codex-embedded",
+          name: "codex",
+          display_name: "OpenAI Codex CLI",
+          executable: "C:/Users/example/AppData/Local/OpenAI/Codex/bin/1.2.3/codex.exe",
+          policy_id: "app-codex-embedded",
+          proxy_enabled: true,
+          running: true,
+        }),
+      ],
+      processes: [
+        { name: "ChatGPT", policy_id: "app-codex-desktop", proxy_enabled: true, running: true, observed: true },
+        { name: "codex", policy_id: "app-codex-embedded", proxy_enabled: true, running: true, observed: true },
+      ],
+    });
+    expect(proxyReadiness(value).appCount).toBe(2);
+    expect(runningProtectedConsumerApps(value)).toHaveLength(1);
   });
 
   it("does not invent a website gap when a recognized AI app is protected", () => {

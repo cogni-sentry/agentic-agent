@@ -1,5 +1,5 @@
 import { assetKind, assetKindCounts, formatBytes, formatDuration, formatTime, guardLabel, inventoryAssetCount, networkCoverage, processLabel, proxyReadiness } from "../lib";
-import { usedConsumerApps } from "../consumer";
+import { consumerApps, runningProtectedConsumerApps, usedConsumerApps } from "../consumer";
 import type { Snapshot } from "../types";
 import { AssetDonut, CoverageMeters, ResourceGaugeStrip, ResourceTrendChart, TrafficMixDonut, TrafficTrendChart, TrafficVolumeChart } from "../components/AnalyticsCharts";
 import { TrafficSankeyChart } from "../components/TrafficSankeyChart";
@@ -24,12 +24,14 @@ export function OverviewPage({
 }) {
   const guard = guardLabel(snapshot);
   const readiness = proxyReadiness(snapshot);
+  const canonicalApps = consumerApps(snapshot);
+  const protectedAppCount = runningProtectedConsumerApps(snapshot, canonicalApps).length;
+  const runningCanonicalAppCount = canonicalApps.filter(app => app.running).length;
   const coverage = networkCoverage(snapshot);
   const countedAssets = snapshot.assets.filter(asset => assetKind(asset) !== "skill");
   const kindCounts = assetKindCounts(snapshot.assets);
   const agents = countedAssets.filter(asset => assetKind(asset) === "agent");
   const runningAssets = countedAssets.filter(asset => asset.running);
-  const runningAgents = agents.filter(asset => asset.running);
   // The overview, home and apps pages must use the same application grouping.
   // Raw endpoint rows can split ChatGPT Desktop and its embedded Codex runtime
   // or show zero traffic after a lightweight refresh even while retained AI
@@ -72,7 +74,7 @@ export function OverviewPage({
     summaryDetail = "本地 TCP 接管、AI 应用保护和内容识别保持生效；已确认的 AI 连接由终端本地回源，平台恢复后自动补报。";
   } else if (systemProtectionReady) {
     summaryTitle = "AI 应用保护已生效";
-    summaryDetail = `${readiness.appCount} 个 AI 应用默认受保护；规则不依赖逐项维护网站。`;
+    summaryDetail = `${protectedAppCount} 个 AI 应用默认受保护；规则不依赖逐项维护网站。`;
   }
   const classCounts = [
     { label: "AI Agents", count: kindCounts.agent, tone: "agent" },
@@ -200,15 +202,15 @@ export function OverviewPage({
 
         <Section title="保护范围" description="网络层接管全部业务 TCP，只排除 SSH、RDP 和管理平台。" className="span-5" testId="proxy-chain">
           <div className="proxy-chain">
-            <div className={readiness.appCount ? "chain-node ready" : "chain-node"}>
+            <div className={protectedAppCount ? "chain-node ready" : "chain-node"}>
               <small>接管</small>
               <strong>{snapshot.network_intercept?.ready ? "全端口" : "等待"}</strong>
               <span>业务 TCP</span>
             </div>
             <i aria-hidden="true">+</i>
-            <div className={readiness.appCount ? "chain-node ready" : "chain-node"}>
+            <div className={protectedAppCount ? "chain-node ready" : "chain-node"}>
               <small>识别</small>
-              <strong>{readiness.appCount}</strong>
+              <strong>{protectedAppCount}</strong>
               <span>AI 应用</span>
             </div>
             <i aria-hidden="true">→</i>
@@ -224,7 +226,7 @@ export function OverviewPage({
               : platformIssue
                 ? "管理平台暂时不可达，本地网络代理仍保持运行；恢复后自动继续审核和补报。"
               : readiness.ready
-                ? `已保护 ${readiness.appCount} 个 AI 应用。仅 SSH 22、RDP 3389 和管理平台不代理；不能取得明文时立即回源。`
+                ? `已保护 ${protectedAppCount} 个 AI 应用。仅 SSH 22、RDP 3389 和管理平台不代理；不能取得明文时立即回源。`
                 : "Guard 会在识别到正在使用的 AI 应用后自动保护，不需要先选择网站规则。"}
           </p>
           <div className="coverage-foot">
@@ -235,7 +237,7 @@ export function OverviewPage({
           <CoverageMeters
             title="当前保护覆盖"
             items={[
-              { label: "运行 AI 应用", value: readiness.appCount, total: Math.max(runningAgents.length, readiness.appCount), detail: "已启用流量保护", tone: "good" },
+              { label: "运行 AI 应用", value: protectedAppCount, total: Math.max(runningCanonicalAppCount, protectedAppCount), detail: "已启用流量保护", tone: "good" },
               { label: "业务 TCP 端口", value: snapshot.network_intercept?.ready ? 65535 : 0, total: 65535, detail: "22、3389 和管理平台例外", tone: "info" },
               { label: "AI 连接占比", value: traffic?.ai_sessions || 0, total: traffic?.sessions || 0, detail: "过去 24 小时", tone: "info" },
             ]}

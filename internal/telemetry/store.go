@@ -118,6 +118,14 @@ type Snapshot struct {
 	LocalMITM      LocalMITMHealthSnapshot  `json:"local_mitm"`
 	Analytics      AnalyticsSnapshot        `json:"analytics"`
 	ExternalAccess ExternalAccessSnapshot   `json:"external_access"`
+	AIRegex        AIRegexIdentity          `json:"ai_regex"`
+}
+
+type AIRegexIdentity struct {
+	EngineVersion      string `json:"engine_version"`
+	NormalizerVersion  string `json:"normalizer_version"`
+	RulesetVersion     string `json:"ruleset_version"`
+	RulesetFingerprint string `json:"ruleset_fingerprint"`
 }
 
 type LocalMITMHealthSnapshot struct {
@@ -3491,6 +3499,12 @@ func (store *Store) Snapshot(resources ResourceSnapshot) Snapshot {
 		GeneratedAt:    now,
 		Analytics:      analytics,
 		ExternalAccess: store.externalAccessSnapshotLocked(now),
+		AIRegex: AIRegexIdentity{
+			EngineVersion:      aimatch.EngineVersion,
+			NormalizerVersion:  aimatch.NormalizerVersion,
+			RulesetVersion:     aimatch.CurrentRulesetVersion(),
+			RulesetFingerprint: aimatch.CurrentRuleFingerprint(),
+		},
 		Guard: GuardSnapshot{
 			PID:                  store.pid,
 			Ready:                store.ready,
@@ -3677,8 +3691,8 @@ func compactAIContentForSnapshot(content *AIContent) *AIContent {
 		Model:           content.Model,
 		RequestPreview:  content.RequestPreview,
 		ResponsePreview: content.ResponsePreview,
-		RequestMatch:    content.RequestMatch,
-		ResponseMatch:   content.ResponseMatch,
+		RequestMatch:    normalizeCurrentAIRegexResult(content.RequestMatch),
+		ResponseMatch:   normalizeCurrentAIRegexResult(content.ResponseMatch),
 		Truncated:       content.Truncated,
 		CapturedAt:      content.CapturedAt,
 	}
