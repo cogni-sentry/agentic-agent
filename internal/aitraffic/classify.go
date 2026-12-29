@@ -345,7 +345,7 @@ func aiMessageMatch(reason, evidence, protocol string) aiBodyMatch {
 
 func isMCPMethod(method string, contextual bool) bool {
 	switch method {
-	case "tools/call", "sampling/createMessage", "completion/complete":
+	case "tools/call", "sampling/createmessage", "completion/complete":
 		return true
 	}
 	if !contextual {
@@ -354,7 +354,7 @@ func isMCPMethod(method string, contextual bool) bool {
 	switch method {
 	case "initialize", "ping", "tools/list",
 		"resources/list", "resources/read", "resources/templates/list",
-		"prompts/list", "prompts/get", "roots/list":
+		"prompts/list", "prompts/get", "roots/list", "logging/setlevel":
 		return true
 	}
 	return strings.HasPrefix(method, "notifications/")

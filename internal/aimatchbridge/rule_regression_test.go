@@ -13,7 +13,7 @@ import (
 	"agentic-agent/internal/aimatch"
 )
 
-const aimatchRuleRegressionSHA256 = "9718ded6b2885d0f2fb44a3f7145cd7ba72e0a6fb2a3ebc8819309601e08dc18"
+const aimatchRuleRegressionSHA256 = "3b5ed208d87f01b433f68def6324f4d997a9c6a1c6e785fdcad82bc2f2f6aed9"
 
 type ruleRegressionFixture struct {
 	Version int                    `json:"version"`
@@ -66,8 +66,8 @@ func TestEveryBuiltinRuleHasProtocolLevelBlackAndWhiteRegression(t *testing.T) {
 			t.Fatalf("fixture contains duplicate rule %q", target.RuleID)
 		}
 		seen[target.RuleID] = true
-		if len(target.Black) != 3 || len(target.White) != 3 {
-			t.Fatalf("%s fixture counts black=%d white=%d, want 3/3",
+		if len(target.Black) < 3 || len(target.White) < 3 {
+			t.Fatalf("%s fixture counts black=%d white=%d, want at least 3/3",
 				target.RuleID, len(target.Black), len(target.White))
 		}
 		for label, samples := range map[string][]string{

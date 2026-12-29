@@ -10,10 +10,12 @@ import (
 )
 
 // A decoded content unit at or below this bound can be analysed with the same
-// in-memory match view as an inline capture. Larger units are reported as an
-// incomplete scan instead of being loaded without a limit. This keeps memory
-// bounded while refusing to describe an unscanned unit as clean.
-const maxFileMatchUnitBytes int64 = 16 << 20
+// in-memory match view as an inline capture. This is deliberately separate
+// from the 16 MiB capture limit because content decoded from a verified
+// capture can exceed the encoded transport budget. Larger units are reported
+// as an incomplete scan instead of being loaded without a limit, keeping
+// memory bounded while refusing to describe an unscanned unit as clean.
+const maxFileMatchUnitBytes int64 = 32 << 20
 
 // AnalyzeFile evaluates a complete decoded request/response file one content
 // unit at a time. Unchanged units reuse the bounded digest cache, and the

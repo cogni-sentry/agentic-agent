@@ -299,7 +299,13 @@ func canonicalExternalHost(value string) string {
 	if host, _, err := net.SplitHostPort(value); err == nil {
 		value = host
 	}
-	return strings.TrimSuffix(strings.TrimPrefix(value, "["), "]")
+	value = strings.TrimSuffix(strings.TrimPrefix(value, "["), "]")
+	// Trailing dots are DNS root labels and are preserved by TLS SNI. Strip
+	// them so policy matching is idempotent before deciding whether a
+	// connection may leave the terminal. Multiple dots are malformed, but
+	// normalizing them to the same deny domain keeps failure handling
+	// conservative instead of opening a bypass.
+	return strings.TrimRight(value, ".")
 }
 
 // CanonicalAPIPath removes query strings and credentials, replaces volatile

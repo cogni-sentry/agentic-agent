@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { AlertDispositionActions } from "../components/AlertDispositionActions";
 import { formatTime } from "../lib";
 import {
@@ -33,10 +34,14 @@ export function SecurityFindingDetailPage({
   onBack: () => void;
   onDispose: (finding: SecurityFinding, status: AlertDisposition) => void;
 }) {
+  const backRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    backRef.current?.focus();
+  }, [finding?.id]);
   if (!finding) {
     return (
       <div className="consumer-page security-detail-page" data-testid="page-security-alert-detail">
-        <button type="button" className="security-detail-back" onClick={onBack}>← 返回安全检查</button>
+        <button ref={backRef} type="button" className="security-detail-back" onClick={onBack}>← 返回安全检查</button>
         <section className="security-empty security-detail-missing" data-testid="security-alert-missing">
           <h2>这条告警已处理或不再存在</h2>
           <p>它可能已被删除、标为误报，或已经从最新检查结果中移除。</p>
@@ -48,7 +53,7 @@ export function SecurityFindingDetailPage({
 
   return (
     <div className="consumer-page security-detail-page" data-testid="page-security-alert-detail">
-      <button type="button" className="security-detail-back" onClick={onBack}>← 返回安全检查</button>
+      <button ref={backRef} type="button" className="security-detail-back" onClick={onBack}>← 返回安全检查</button>
 
       <article className={`security-detail-card severity-${finding.level}`}>
         <header className="security-detail-head">

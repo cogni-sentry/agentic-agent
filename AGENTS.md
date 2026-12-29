@@ -127,6 +127,10 @@ asset discovery, session persistence, analytics, and Desktop presentation.
      hash and rule bundle fingerprint. A rule expansion or false-positive fix
      must keep black samples matching and white samples non-matching on both
      sides; do not weaken the rule merely to satisfy a test.
+   - Natural-language rules match within one sentence by default. Only an
+     explicit built-in `cross_sentences` definition may relate an ordered
+     multi-step action across sentences; that capability must travel in the
+     rule bundle and cannot be disabled by an older platform bundle.
 8. **Repository hygiene and sensitive data.**
    - Tracked source, tests, scripts, and documentation must not contain real
      usernames, home-directory paths, internal addresses or hostnames,

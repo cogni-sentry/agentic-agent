@@ -185,8 +185,7 @@ func analyzeResponseWithHint(
 		return analysis
 	}
 	isSSE := strings.Contains(strings.ToLower(contentType), "text/event-stream") ||
-		bytes.HasPrefix(trimmed, []byte("data:")) ||
-		bytes.HasPrefix(trimmed, []byte("event:"))
+		LooksLikeSSE(trimmed)
 	if isSSE {
 		analysis.Transport = TransportSSE
 		events := readSSEEvents(trimmed)
@@ -518,23 +517,32 @@ type sseEvent struct {
 	Data string
 }
 
-func readSSEEvents(body []byte) []sseEvent {
-	scanner := bufio.NewScanner(bytes.NewReader(body))
-	scanner.Buffer(make([]byte, 64<<10), max(len(body)+1, 64<<10))
+// SSEEvent is one decoded server-sent event. Per the SSE specification, every
+// data line contributes one line to Data and multiple lines in the same event
+// are joined with a newline before the payload is decoded as JSON.
+type SSEEvent struct {
+	Name string
+	Data string
+}
+
+// ParseSSEEvents decodes event boundaries without assuming that each data
+// line contains a complete JSON document. Protocol adapters and analytics
+// must use this shared decoder so a valid multi-line JSON-RPC event cannot be
+// present in one representation and missing from another.
+func ParseSSEEvents(body []byte) []SSEEvent {
 	name := ""
 	var data []string
-	events := make([]sseEvent, 0, 16)
+	events := make([]SSEEvent, 0, 16)
 	flush := func() {
 		if len(data) > 0 {
-			events = append(events, sseEvent{
+			events = append(events, SSEEvent{
 				Name: name, Data: strings.Join(data, "\n"),
 			})
 		}
 		name = ""
 		data = nil
 	}
-	for scanner.Scan() {
-		line := scanner.Text()
+	for _, line := range sseLines(body) {
 		if strings.TrimSpace(line) == "" {
 			flush()
 			continue
@@ -549,6 +557,66 @@ func readSSEEvents(body []byte) []sseEvent {
 	}
 	flush()
 	return events
+}
+
+func readSSEEvents(body []byte) []sseEvent {
+	events := ParseSSEEvents(body)
+	result := make([]sseEvent, len(events))
+	for index, event := range events {
+		result[index] = sseEvent{Name: event.Name, Data: event.Data}
+	}
+	return result
+}
+
+// LooksLikeSSE differentiates actual SSE fields from ordinary JSON that
+// happens to contain text such as "metadata:" inside a string. A complete JSON
+// envelope wins because valid JSON cannot also be a stream of event fields.
+func LooksLikeSSE(body []byte) bool {
+	trimmed := bytes.TrimSpace(stripSSEBOM(body))
+	if len(trimmed) == 0 || json.Valid(trimmed) {
+		return false
+	}
+	for _, line := range sseLines(trimmed) {
+		line = strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(line, "data:") ||
+			strings.HasPrefix(line, "event:") {
+			return true
+		}
+	}
+	return false
+}
+
+// stripSSEBOM removes exactly one UTF-8 byte-order mark at the start of a
+// decoded event stream. A BOM anywhere else is ordinary field data.
+func stripSSEBOM(body []byte) []byte {
+	return bytes.TrimPrefix(body, []byte{0xef, 0xbb, 0xbf})
+}
+
+// sseLines splits an event stream using the three logical line endings allowed
+// by the SSE specification: LF, CRLF, and CR. It returns strings so protocol
+// adapters can preserve each event's decoded field values without assuming
+// that every event is a complete line of JSON.
+func sseLines(body []byte) []string {
+	body = stripSSEBOM(body)
+	lines := make([]string, 0, bytes.Count(body, []byte{'\n'})+1)
+	start := 0
+	for index := 0; index < len(body); index++ {
+		switch body[index] {
+		case '\r':
+			lines = append(lines, string(body[start:index]))
+			if index+1 < len(body) && body[index+1] == '\n' {
+				index++
+			}
+			start = index + 1
+		case '\n':
+			lines = append(lines, string(body[start:index]))
+			start = index + 1
+		}
+	}
+	if start < len(body) {
+		lines = append(lines, string(body[start:]))
+	}
+	return lines
 }
 
 func detectSSEAPI(events []sseEvent, hint API, analysis *Analysis) (API, Confidence) {
@@ -654,6 +722,27 @@ func appendJSONRPCMethod(analysis *Analysis, method string, params any) {
 			Direction: "request", Role: "client", Kind: BlockToolCall,
 			Name: name, Bytes: encodedLength(object["arguments"]),
 		})
+	case "sampling/createmessage":
+		object, _ := params.(map[string]any)
+		if systemPrompt := object["systemPrompt"]; systemPrompt != nil {
+			appendGenericContent(analysis, "request", "system", systemPrompt)
+		}
+		if messages, ok := object["messages"].([]any); ok {
+			for _, raw := range messages {
+				message, _ := raw.(map[string]any)
+				appendGenericContent(
+					analysis, "request",
+					normalizeRole(trimmedString(message["role"]), "user"),
+					message["content"],
+				)
+			}
+		}
+	case "completion/complete":
+		object, _ := params.(map[string]any)
+		argument, _ := object["argument"].(map[string]any)
+		if value := argument["value"]; value != nil {
+			appendGenericContent(analysis, "request", "user", value)
+		}
 	default:
 		appendJSONRPCBlock(analysis, method, params)
 	}
@@ -676,34 +765,48 @@ func appendJSONRPCResponse(analysis *Analysis, api API, value map[string]any) {
 	if result, ok := value["result"].(map[string]any); ok {
 		switch api {
 		case APIMCP:
-			content, _ := result["content"].([]any)
-			for _, item := range content {
-				object, _ := item.(map[string]any)
-				switch lowerString(object["type"]) {
-				case "text":
-					analysis.addBlock(Block{
-						Direction: "response", Role: "tool", Kind: BlockText,
-						Bytes: encodedLength(object["text"]),
-					})
-				case "image", "audio":
-					kind, fallback := geminiMediaKind(lowerString(object["mimeType"]))
-					if kind == "" {
-						kind = BlockFile
+			if content, ok := result["content"].([]any); ok {
+				for _, item := range content {
+					object, _ := item.(map[string]any)
+					switch lowerString(object["type"]) {
+					case "text":
+						analysis.addBlock(Block{
+							Direction: "response", Role: "tool", Kind: BlockText,
+							Bytes: encodedLength(object["text"]),
+						})
+					case "image", "audio":
+						kind, fallback := geminiMediaKind(lowerString(object["mimeType"]))
+						if kind == "" {
+							kind = BlockFile
+						}
+						analysis.addBlock(Block{
+							Direction: "response", Role: "tool", Kind: kind,
+							Name: fallback, Bytes: encodedLength(object["data"]),
+						})
+					case "resource":
+						analysis.addBlock(Block{
+							Direction: "response", Role: "tool", Kind: BlockFile,
+							Bytes: encodedLength(object["resource"]),
+						})
+					default:
+						analysis.addBlock(Block{
+							Direction: "response", Role: "tool", Kind: BlockUnknown,
+							Bytes: encodedLength(item),
+						})
 					}
-					analysis.addBlock(Block{
-						Direction: "response", Role: "tool", Kind: kind,
-						Name: fallback, Bytes: encodedLength(object["data"]),
-					})
-				case "resource":
-					analysis.addBlock(Block{
-						Direction: "response", Role: "tool", Kind: BlockFile,
-						Bytes: encodedLength(object["resource"]),
-					})
-				default:
-					analysis.addBlock(Block{
-						Direction: "response", Role: "tool", Kind: BlockUnknown,
-						Bytes: encodedLength(item),
-					})
+				}
+			} else if content, ok := result["content"].(map[string]any); ok {
+				appendGenericContent(
+					analysis, "response",
+					normalizeRole(trimmedString(result["role"]), "assistant"),
+					content,
+				)
+			}
+			if completion, ok := result["completion"].(map[string]any); ok {
+				if values, ok := completion["values"].([]any); ok {
+					for _, value := range values {
+						appendGenericContent(analysis, "response", "assistant", value)
+					}
 				}
 			}
 		case APIA2A:
@@ -1853,7 +1956,7 @@ func isMCPMethod(method string) bool {
 		method == "resources/templates/list" || method == "resources/read" ||
 		method == "resources/subscribe" || method == "resources/unsubscribe" ||
 		method == "prompts/list" || method == "prompts/get" ||
-		method == "logging/setLevel" || method == "sampling/createMessage" ||
+		method == "logging/setlevel" || method == "sampling/createmessage" ||
 		method == "roots/list" || method == "completion/complete" ||
 		method == "server/discover"
 }

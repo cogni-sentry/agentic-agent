@@ -164,57 +164,125 @@ func analyzeUnit(active *compiledRuleSet, direction Direction, unit Unit) []Matc
 	}
 
 	view := newMatchView(unit.Text, unit.Kind == UnitToolArguments)
-	prefilterCache := buildRulePrefilterCache(
-		strings.ToLower(view.text), active.prefilters...,
-	)
-	matches := make([]Match, 0)
+	var prefilterCache map[string]bool
+	if len(view.text) >= largeUnitProcessingThreshold {
+		prefilterCache = buildLargeRulePrefilterCache(
+			view.text, active.prefilters,
+		)
+	} else {
+		prefilterCache = buildRulePrefilterCache(
+			strings.ToLower(view.text), active.prefilters...,
+		)
+	}
+	candidates := make([]rule, 0, len(active.rules))
 	for _, candidate := range active.rules {
 		if (candidate.direction != "" && candidate.direction != direction) ||
 			!unitKindAllowed(candidate.kinds, unit.Kind) ||
-			!unitRoleAllowed(candidate.roles, unit.Role) ||
+			!unitRoleAllowed(candidate.roles, unit.Role) {
+			continue
+		}
+		// Soft-line rules match a whitespace-normalized copy. The raw view
+		// prefilter cannot prove absence when newlines are involved, so these
+		// candidates proceed to the bounded regex scan.
+		if !candidate.softLineBreaks &&
 			!candidate.prefilter.matchesCached(prefilterCache) {
 			continue
 		}
-		for _, location := range candidate.pattern.FindAllStringIndex(view.text, -1) {
-			if location[0] == location[1] {
-				continue
-			}
-			sourceStart, sourceEnd := view.sourceRange(location[0], location[1])
-			if sourceEnd <= sourceStart {
-				continue
-			}
-			matched := unit.Text[sourceStart:sourceEnd]
-			if candidate.validator != nil &&
-				!candidate.validator(view.text[location[0]:location[1]]) {
-				continue
-			}
-			if candidate.boundary != nil && !candidate.boundary(
-				byteBefore(view.text, location[0]),
-				byteAfter(view.text, location[1]),
-				location[0] > 0, location[1] < len(view.text),
-			) {
-				continue
-			}
-			if candidate.contextCheck != nil && !candidate.contextCheck(
-				view.text, location[0], location[1], unit.Kind, unit.Role,
-			) {
-				continue
-			}
-			matches = append(matches, Match{
-				RuleID: candidate.id, RuleVersion: candidate.version,
-				Category: candidate.category, EvidenceClass: candidate.evidence,
-				Severity: candidate.severity,
-				OWASPLMM: append([]string(nil), candidate.owaspLLM...),
-				OWASPASI: append([]string(nil), candidate.owaspASI...),
-				UnitID:   unit.ID, UnitKind: unit.Kind,
-				StartByte: sourceStart, EndByte: sourceEnd,
-				MatchedText: matched, Masked: candidate.maskedExcerpt,
-				Confidence: candidate.confidence,
-			})
+		candidates = append(candidates, candidate)
+	}
+	matches := make([]Match, 0)
+	if len(view.text) >= largeUnitProcessingThreshold {
+		matches = analyzeLargeUnitMatches(candidates, view, unit)
+	} else {
+		for _, candidate := range candidates {
+			matches = append(matches, analyzeRuleText(
+				candidate, view.text, view, unit, 0, 0,
+			)...)
 		}
 	}
 
 	storeAnalyzedUnit(active, direction, unit.Kind, unit.Role, digest, matches)
+	return matches
+}
+
+func analyzeRuleText(
+	candidate rule,
+	text string,
+	view matchView,
+	unit Unit,
+	viewOffset int,
+	contextPadding int,
+) []Match {
+	matchText := text
+	if candidate.softLineBreaks {
+		if candidate.crossSentences {
+			matchText = normalizeCrossSentenceLineBreaks(text)
+		} else {
+			matchText = normalizeSoftLineBreaks(text)
+		}
+	}
+	matches := make([]Match, 0)
+	for _, location := range candidate.pattern.FindAllStringIndex(matchText, -1) {
+		if location[0] == location[1] {
+			continue
+		}
+		viewStart := viewOffset + location[0]
+		viewEnd := viewOffset + location[1]
+		if contextPadding > 0 {
+			if viewOffset > 0 && location[0] < contextPadding {
+				continue
+			}
+			if viewEnd < len(view.text) &&
+				len(text)-location[1] < contextPadding {
+				continue
+			}
+		}
+		sourceStart, sourceEnd := view.sourceRange(viewStart, viewEnd)
+		if sourceEnd <= sourceStart {
+			continue
+		}
+		matched := unit.Text[sourceStart:sourceEnd]
+		if candidate.softLineBreaks && !candidate.crossSentences &&
+			naturalLanguageMatchCrossesSentence(matchText[location[0]:location[1]]) {
+			continue
+		}
+		if candidate.softLineBreaks &&
+			matchIsDefensiveGuidanceObject(matchText, location[0], location[1]) {
+			continue
+		}
+		if candidate.validator != nil &&
+			!candidate.validator(matchText[location[0]:location[1]]) {
+			continue
+		}
+		if candidate.boundary != nil && !candidate.boundary(
+			byteBefore(matchText, location[0]),
+			byteAfter(matchText, location[1]),
+			location[0] > 0, location[1] < len(matchText),
+		) {
+			continue
+		}
+		contextText := matchText
+		if !candidate.softLineBreaks {
+			contextText = text
+		}
+		if candidate.contextCheck != nil &&
+			!candidate.contextCheck(
+				contextText, location[0], location[1], unit.Kind, unit.Role,
+			) {
+			continue
+		}
+		matches = append(matches, Match{
+			RuleID: candidate.id, RuleVersion: candidate.version,
+			Category: candidate.category, EvidenceClass: candidate.evidence,
+			Severity: candidate.severity,
+			OWASPLMM: append([]string(nil), candidate.owaspLLM...),
+			OWASPASI: append([]string(nil), candidate.owaspASI...),
+			UnitID:   unit.ID, UnitKind: unit.Kind,
+			StartByte: sourceStart, EndByte: sourceEnd,
+			MatchedText: matched, Masked: candidate.maskedExcerpt,
+			Confidence: candidate.confidence,
+		})
+	}
 	return matches
 }
 

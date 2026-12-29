@@ -2,56 +2,11 @@ package aimatch
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
-
-func BenchmarkAnalyzeFileUnchangedLongConversation(b *testing.B) {
-	clearAnalyzedUnitCache()
-	messages := make([]map[string]string, 0, 120)
-	for index := 0; index < 120; index++ {
-		messages = append(messages, map[string]string{
-			"role": "user",
-			"content": fmt.Sprintf(
-				"message-%03d %s",
-				index,
-				strings.Repeat("ordinary conversation content ", 1200),
-			),
-		})
-	}
-	body, err := json.Marshal(map[string]any{
-		"model":    "synthetic-model",
-		"messages": messages,
-	})
-	if err != nil {
-		b.Fatal(err)
-	}
-	path := filepath.Join(b.TempDir(), "conversation.json")
-	if err := os.WriteFile(path, body, 0o600); err != nil {
-		b.Fatal(err)
-	}
-	capture := Capture{
-		ID: "long-conversation", Direction: DirectionRequest, Complete: true,
-		ContentType: "application/json",
-	}
-	if _, err := AnalyzeFile(path, capture); err != nil {
-		b.Fatal(err)
-	}
-	b.SetBytes(int64(len(body)))
-	b.ResetTimer()
-	for index := 0; index < b.N; index++ {
-		result, err := AnalyzeFile(path, capture)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if result.Status != CoverageComplete {
-			b.Fatalf("status = %s", result.Status)
-		}
-	}
-}
 
 func TestAnalyzeFileFindsMatchAtLargeOffsetWithoutInlineUnit(t *testing.T) {
 	content := strings.Repeat("ordinary response text ", 100_000) +
@@ -76,6 +31,38 @@ func TestAnalyzeFileFindsMatchAtLargeOffsetWithoutInlineUnit(t *testing.T) {
 		match.StartByte != wantStart ||
 		match.EndByte != wantStart+len("sk-proj-abcdefghijklmnop1234") {
 		t.Fatalf("match=%#v wantStart=%d", match, wantStart)
+	}
+}
+
+func TestAnalyzeFileMatchesAcrossLargeUnitChunkBoundaries(t *testing.T) {
+	const phone = "13800138000"
+	const token = "sk-proj-abcdefghijklmnop1234"
+	phoneStart := largeUnitChunkBytes - 5
+	content := strings.Repeat(" ", phoneStart) + phone +
+		strings.Repeat(" ", largeUnitProcessingThreshold) + token
+	path := filepath.Join(t.TempDir(), "large-boundary.bin")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := AnalyzeFile(path, Capture{
+		ID: "large-boundary", Direction: DirectionResponse, Complete: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != CoverageComplete || result.UnitsEvaluated != 1 {
+		t.Fatalf("large boundary coverage = %#v", result)
+	}
+	phoneMatch, found := findRuleMatch(result, "pii.china-mobile")
+	if !found || phoneMatch.StartByte != phoneStart ||
+		phoneMatch.EndByte != phoneStart+len(phone) {
+		t.Fatalf("phone boundary match = %#v, found=%v", phoneMatch, found)
+	}
+	tokenStart := phoneStart + len(phone) + largeUnitProcessingThreshold
+	tokenMatch, found := findRuleMatch(result, "secret.provider-token")
+	if !found || tokenMatch.StartByte != tokenStart ||
+		tokenMatch.EndByte != tokenStart+len(token) {
+		t.Fatalf("token match = %#v, found=%v", tokenMatch, found)
 	}
 }
 

@@ -624,11 +624,16 @@ test("security center explains regex, skill, and management platform results tog
   await expect(page.getByTestId("security-finding-platform")).not.toContainText("等 9 类线索");
   await expect(page.getByTestId("security-finding-platform")).not.toContainText("管理平台结合上下文认为，这段代码审查请求提到了内部路径");
   await expect(page.getByTestId("security-finding-platform")).not.toContainText("页面不显示请求原话");
-  await page.getByTestId("security-finding-regex").getByTestId("security-finding-open").click();
+  const regexFindingOpen = page.getByTestId("security-finding-regex").getByTestId("security-finding-open");
+  await regexFindingOpen.focus();
+  await expect(regexFindingOpen).toBeFocused();
+  await regexFindingOpen.click();
   const findingDetail = page.getByTestId("page-security-alert-detail");
   await expect(findingDetail).toContainText("本机保存的原始内容（未脱敏）");
   await expect(findingDetail).toContainText("sk-fixture-raw-7F2A");
+  await expect(findingDetail.getByRole("button", { name: "返回安全检查" }).first()).toBeFocused();
   await findingDetail.getByRole("button", { name: "返回安全检查" }).first().click();
+  await expect(regexFindingOpen).toBeFocused();
   await page.getByRole("tab", { name: /综合分析/ }).click();
   await expect(page.getByTestId("security-finding-platform")).toHaveCount(1);
   await expect(page.getByTestId("security-finding-regex")).toHaveCount(0);

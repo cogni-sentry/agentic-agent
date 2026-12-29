@@ -79,7 +79,12 @@ func canonicalExternalAccessHost(value string) string {
 	if host, _, err := net.SplitHostPort(value); err == nil {
 		value = host
 	}
-	return strings.TrimSuffix(strings.TrimPrefix(value, "["), "]")
+	value = strings.TrimSuffix(strings.TrimPrefix(value, "["), "]")
+	// Keep observation keys and connection-time domain blocks aligned with
+	// the equivalent absolute FQDN presented in TLS SNI. Normalization must
+	// be idempotent because policy matching normalizes the host again;
+	// stripping all root labels keeps malformed input fail-closed.
+	return strings.TrimRight(value, ".")
 }
 
 // EvaluateExternalAccess records every observable request from a protected AI

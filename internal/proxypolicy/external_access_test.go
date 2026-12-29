@@ -257,3 +257,51 @@ func TestDomainOnlyDecisionNeverUsesDefaultOrExactAPIRules(t *testing.T) {
 		t.Fatalf("explicit domain decision = %s/%s/%v", action, ruleID, matched)
 	}
 }
+
+func TestExternalAccessBlockMatchesEquivalentAbsoluteFQDN(t *testing.T) {
+	policy, err := NormalizeExternalAccess(ExternalAccessPolicy{
+		Enabled: true,
+		Rules: []ExternalAccessRule{{
+			ID:      "block-example",
+			AgentID: "app:example",
+			Host:    "api.example.test",
+			Action:  ExternalAccessBlock,
+			Enabled: true,
+		}},
+	}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"api.example.test", "API.EXAMPLE.TEST."} {
+		if !ExternalAccessDomainBlocked(policy, "app:example", host) {
+			t.Fatalf("domain block missed equivalent host %q", host)
+		}
+		action, ruleID, source := ExternalAccessDecision(
+			policy, "app:example", host, "GET", "/v1/data",
+		)
+		if action != ExternalAccessBlock || ruleID != "block-example" ||
+			source != "external-access-domain" {
+			t.Fatalf("observable request %q = (%q, %q, %q)", host, action, ruleID, source)
+		}
+	}
+	if !ExternalAccessDomainBlocked(policy, "app:example", "api.example.test..") {
+		t.Fatal("malformed root labels opened a bypass for the blocked domain")
+	}
+
+	trailingRule, err := NormalizeExternalAccess(ExternalAccessPolicy{
+		Enabled: true,
+		Rules: []ExternalAccessRule{{
+			ID: "block-trailing-rule", AgentID: "app:example",
+			Host: "api.example.test.", Action: ExternalAccessBlock, Enabled: true,
+		}},
+	}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := trailingRule.Rules[0].Host; got != "api.example.test" {
+		t.Fatalf("normalized rule host = %q", got)
+	}
+	if !ExternalAccessDomainBlocked(trailingRule, "app:example", "api.example.test") {
+		t.Fatal("rule with an absolute FQDN did not block its canonical host")
+	}
+}

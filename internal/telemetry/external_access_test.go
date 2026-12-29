@@ -89,6 +89,35 @@ func TestExternalAccessUsesSynchronizedPlatformPolicyWithoutManagementConnection
 	}
 }
 
+func TestExternalAccessConnectionBlockMatchesAbsoluteFQDN(t *testing.T) {
+	store := NewStore(1, time.Now(), "", "", "", "", nil)
+	if _, err := store.SetExternalAccessLocal(proxypolicy.ExternalAccessPolicy{
+		Enabled: true,
+		Rules: []proxypolicy.ExternalAccessRule{{
+			ID:      "block-example",
+			AgentID: "app:com.example.agent",
+			Host:    "api.example.test",
+			Action:  proxypolicy.ExternalAccessBlock,
+			Enabled: true,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	process := ProcessInfo{AppID: "com.example.agent", Name: "Example Agent"}
+	if !store.ExternalAccessConnectionBlocked(process, "API.EXAMPLE.TEST.") {
+		t.Fatal("connection-time block missed the equivalent absolute FQDN")
+	}
+	decision := store.EvaluateExternalAccess(
+		process, "API.EXAMPLE.TEST.", "GET", "/v1/data", 1,
+	)
+	if decision.Action != proxypolicy.ExternalAccessBlock {
+		t.Fatalf("observable request decision = %#v", decision)
+	}
+	if !store.ExternalAccessConnectionBlocked(process, "api.example.test..") {
+		t.Fatal("malformed root labels opened a bypass for the blocked domain")
+	}
+}
+
 func TestPlatformPolicyOverridesLocalAndPersistsAuthoritativeMirror(t *testing.T) {
 	database, err := OpenSQLite(filepath.Join(t.TempDir(), "guard.db"), SQLiteOptions{})
 	if err != nil {

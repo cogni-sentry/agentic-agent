@@ -27,6 +27,23 @@ describe("desktop view model", () => {
     expect(assetKind(asset("browser", "software"))).toBe("other");
   });
 
+  it("keeps browser and IDE extensions as host-owned inventory rather than AI agents", () => {
+    const extensions = [
+      { ...asset("ai_browser_extension", "browser_extension"), asset_type: "browser_extension", confidence: "confirmed" as const },
+      { ...asset("browser_extension", "browser_extension"), asset_type: "browser_extension", confidence: "possible" as const },
+      { ...asset("ide_extension", "editor_extension"), asset_type: "ide_extension", confidence: "confirmed" as const },
+    ];
+    for (const extension of extensions) expect(assetKind(extension)).toBe("other");
+    const host = { ...asset("browser", "software"), asset_type: "application" };
+    expect(assetKindCounts([host, ...extensions])).toEqual({
+      agent: 1,
+      mcp: 0,
+      service: 0,
+      other: 3,
+      skill: 0,
+    });
+  });
+
   it("keeps Skill counts separate from mutually exclusive asset categories", () => {
     const assets = [
       asset("desktop_app", "ai_application"),

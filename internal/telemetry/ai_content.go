@@ -584,7 +584,7 @@ func ResponseStructureWithProtocol(
 		return structure
 	}
 	contentType := "application/json"
-	if bytes.Contains(body, []byte("data:")) {
+	if sessionproto.LooksLikeSSE(body) {
 		contentType = "text/event-stream"
 	}
 	analysis := sessionproto.AnalyzeResponseWithHint(body, contentType, 0, requestAPI)
@@ -625,13 +625,13 @@ func jsonRPCResponseMessages(body []byte, api sessionproto.API) []AIMessagePrevi
 	var envelope map[string]any
 	if json.Unmarshal(bytes.TrimSpace(body), &envelope) != nil {
 		var messages []AIMessagePreview
-		for _, line := range strings.Split(string(body), "\n") {
-			line = strings.TrimSpace(line)
-			if !strings.HasPrefix(line, "data:") {
+		for _, event := range sessionproto.ParseSSEEvents(body) {
+			data := strings.TrimSpace(event.Data)
+			if data == "" || data == "[DONE]" {
 				continue
 			}
 			messages = append(messages, jsonRPCResponseMessages(
-				[]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), api,
+				[]byte(data), api,
 			)...)
 		}
 		return messages
@@ -643,14 +643,35 @@ func jsonRPCResponseMessages(body []byte, api sessionproto.API) []AIMessagePrevi
 	var messages []AIMessagePreview
 	switch api {
 	case sessionproto.APIMCP:
-		content, _ := result["content"].([]any)
-		for _, item := range content {
-			entry, _ := item.(map[string]any)
-			if !strings.EqualFold(strings.TrimSpace(jsonRPCStringValue(entry["type"])), "text") {
-				continue
+		if content, ok := result["content"].([]any); ok {
+			for _, item := range content {
+				entry, _ := item.(map[string]any)
+				if !strings.EqualFold(strings.TrimSpace(jsonRPCStringValue(entry["type"])), "text") {
+					continue
+				}
+				if text := strings.TrimSpace(jsonRPCStringValue(entry["text"])); text != "" {
+					messages = append(messages, AIMessagePreview{Role: "tool", Content: text})
+				}
 			}
-			if text := strings.TrimSpace(jsonRPCStringValue(entry["text"])); text != "" {
-				messages = append(messages, AIMessagePreview{Role: "tool", Content: text})
+		} else if content, ok := result["content"].(map[string]any); ok {
+			kind := strings.ToLower(strings.TrimSpace(jsonRPCStringValue(content["type"])))
+			if kind == "" || kind == "text" {
+				if text := strings.TrimSpace(jsonRPCStringValue(content["text"])); text != "" {
+					role := strings.ToLower(strings.TrimSpace(jsonRPCStringValue(result["role"])))
+					if role == "" || role == "model" {
+						role = "assistant"
+					}
+					messages = append(messages, AIMessagePreview{Role: role, Content: text})
+				}
+			}
+		}
+		if completion, ok := result["completion"].(map[string]any); ok {
+			if values, ok := completion["values"].([]any); ok {
+				for _, value := range values {
+					if text := strings.TrimSpace(jsonRPCStringValue(value)); text != "" {
+						messages = append(messages, AIMessagePreview{Role: "assistant", Content: text})
+					}
+				}
 			}
 		}
 	case sessionproto.APIA2A:
@@ -745,7 +766,7 @@ func attachResponseProtocol(structure *AIContentStructure, body []byte) *AIConte
 }
 
 func responseWireFormat(body []byte) (format string, stream bool) {
-	if bytes.Contains(body, []byte("data:")) {
+	if sessionproto.LooksLikeSSE(body) {
 		return "sse", true
 	}
 	return "json", false

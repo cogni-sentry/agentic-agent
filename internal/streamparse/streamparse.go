@@ -67,11 +67,13 @@ func Analyze(
 ) Result {
 	contentType := strings.ToLower(headerValue(responseHeaders, "Content-Type"))
 	upgrade := strings.ToLower(headerValue(responseHeaders, "Upgrade"))
+	eventStream := strings.Contains(contentType, "text/event-stream") ||
+		sessionproto.LooksLikeSSE(responseBody)
 	var result Result
 	switch {
 	case statusCode == http.StatusSwitchingProtocols || upgrade == "websocket":
 		result = analyzeWebSocket(requestBody, responseBody)
-	case strings.Contains(contentType, "text/event-stream"):
+	case eventStream:
 		result = analyzeSSE(requestBody, responseBody)
 	default:
 		result = Result{StreamType: "HTTP"}
@@ -79,23 +81,12 @@ func Analyze(
 			conversationFromJSON(requestBody, "request", "http"),
 			conversationFromJSON(responseBody, "response", "http")...,
 		)
-		result.Messages = append(
-			result.Messages,
-			jsonRPCConversation(requestBody, responseBody)...,
-		)
 		result.Prompt = firstRoleText(result.Messages, "user")
 		if result.Prompt == "" {
 			result.Prompt = ExtractRequestPrompt(requestBody)
 		}
 		result.Response = joinRoleText(result.Messages, "assistant")
 	}
-	if strings.Contains(contentType, "text/event-stream") {
-		result.Messages = append(
-			result.Messages,
-			jsonRPCSSEConversation(requestBody, responseBody)...,
-		)
-	}
-	result.Usage = usageFromPayloads(requestBody, responseBody, result.Messages)
 	protocolRequest, protocolResponse := requestBody, responseBody
 	if statusCode == http.StatusSwitchingProtocols ||
 		strings.EqualFold(headerValue(responseHeaders, "Upgrade"), "websocket") {
@@ -110,6 +101,41 @@ func Analyze(
 		len(protocolAnalysis.Blocks) > 0 || protocolAnalysis.Error != nil {
 		result.ProtocolAnalysis = &protocolAnalysis
 	}
+	// JSON-RPC content has protocol-specific request and result shapes. Use
+	// exactly one adapter for it so the generic JSON decoder cannot invent an
+	// assistant response beside an MCP tool result. The analyzer above already
+	// validated the dialect, including standard MCP sampling.
+	if (protocolAnalysis.API == sessionproto.APIMCP ||
+		protocolAnalysis.API == sessionproto.APIA2A) &&
+		(protocolAnalysis.Transport == sessionproto.TransportHTTPJSON ||
+			protocolAnalysis.Transport == sessionproto.TransportSSE) {
+		if protocolAnalysis.Transport == sessionproto.TransportSSE {
+			result.StreamType = "SSE"
+			result.Messages = jsonRPCSSEConversation(requestBody, responseBody)
+		} else {
+			result.Messages = jsonRPCConversation(requestBody, responseBody)
+		}
+		result.Prompt = firstRoleText(result.Messages, "user")
+		result.Response = joinRoleText(result.Messages, "assistant")
+	} else if protocolAnalysis.API == sessionproto.APIUnknown {
+		// Response-only captures have no method to disambiguate MCP from A2A.
+		// A recognizable JSON-RPC result is still stronger evidence than the
+		// generic JSON decoder, which cannot represent A2A parts or MCP tool
+		// results. Empty/control envelopes produce no dedicated messages and
+		// leave the generic result untouched.
+		var dedicated []Message
+		if protocolAnalysis.Transport == sessionproto.TransportSSE {
+			dedicated = jsonRPCSSEConversation(requestBody, responseBody)
+		} else {
+			dedicated = jsonRPCConversation(requestBody, responseBody)
+		}
+		if len(dedicated) > 0 {
+			result.Messages = dedicated
+			result.Prompt = firstRoleText(result.Messages, "user")
+			result.Response = joinRoleText(result.Messages, "assistant")
+		}
+	}
+	result.Usage = usageFromPayloads(requestBody, responseBody, result.Messages)
 	return result
 }
 
@@ -117,15 +143,13 @@ func usageFromPayloads(requestBody []byte, responseBody []byte, messages []Messa
 	usage := Usage{}
 	applyUsageFromJSON(requestBody, &usage, false)
 	applyUsageFromJSON(responseBody, &usage, true)
-	if strings.Contains(strings.ToLower(string(responseBody)), "data:") {
-		scanner := bufio.NewScanner(bytes.NewReader(responseBody))
-		scanner.Buffer(make([]byte, 64*1024), maxDecodedFrameBytes)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if !strings.HasPrefix(line, "data:") {
+	if sessionproto.LooksLikeSSE(responseBody) {
+		for _, event := range sessionproto.ParseSSEEvents(responseBody) {
+			data := strings.TrimSpace(event.Data)
+			if data == "" || data == "[DONE]" {
 				continue
 			}
-			applyUsageFromJSON([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &usage, true)
+			applyUsageFromJSON([]byte(data), &usage, true)
 		}
 	}
 	if usage.TotalTokens == 0 {
@@ -1161,9 +1185,20 @@ func jsonRPCConversation(requestBody, responseBody []byte) []Message {
 	}
 	method := strings.ToLower(strings.TrimSpace(stringValue(request["method"])))
 	params, _ := request["params"].(map[string]any)
+	messages := jsonRPCRequestConversation(method, params)
+	var response map[string]any
+	if json.Unmarshal(bytes.TrimSpace(responseBody), &response) == nil {
+		if result, ok := response["result"].(map[string]any); ok {
+			messages = appendJSONRPCResultMessages(messages, method, params, result)
+		}
+	}
+	return messages
+}
+
+func jsonRPCRequestConversation(method string, params map[string]any) []Message {
 	var messages []Message
 	switch {
-	case method == "tools/call" || method == "sampling/createmessage":
+	case method == "tools/call":
 		if arguments, ok := params["arguments"]; ok {
 			if encoded, err := json.Marshal(arguments); err == nil {
 				messages = append(messages, Message{
@@ -1173,23 +1208,38 @@ func jsonRPCConversation(requestBody, responseBody []byte) []Message {
 				})
 			}
 		}
-		var response map[string]any
-		if json.Unmarshal(bytes.TrimSpace(responseBody), &response) == nil {
-			if result, ok := response["result"].(map[string]any); ok {
-				if content, ok := result["content"].([]any); ok {
-					for _, item := range content {
-						entry, _ := item.(map[string]any)
-						if strings.EqualFold(strings.TrimSpace(stringValue(entry["type"])), "text") {
-							if text := stringValue(entry["text"]); text != "" {
-								messages = append(messages, Message{
-									Direction: "response", Role: "tool", Kind: "tool_result",
-									Event: "tool_result", Text: text, Bytes: len(text),
-									ToolName: stringValue(params["name"]),
-								})
-							}
-						}
-					}
+	case method == "sampling/createmessage":
+		if system := strings.TrimSpace(stringValue(params["systemPrompt"])); system != "" {
+			messages = append(messages, Message{
+				Direction: "request", Role: "system", Kind: "http",
+				Text: system, Bytes: len(system),
+			})
+		}
+		if history, ok := params["messages"].([]any); ok {
+			for _, raw := range history {
+				entry, _ := raw.(map[string]any)
+				role := strings.ToLower(strings.TrimSpace(stringValue(entry["role"])))
+				if role == "" {
+					role = "user"
 				}
+				if role == "model" {
+					role = "assistant"
+				}
+				for _, text := range messageContentTexts(entry["content"]) {
+					messages = append(messages, Message{
+						Direction: "request", Role: role, Kind: "http",
+						Text: text, Bytes: len(text),
+					})
+				}
+			}
+		}
+	case method == "completion/complete":
+		if argument, ok := params["argument"].(map[string]any); ok {
+			if value := stringValue(argument["value"]); strings.TrimSpace(value) != "" {
+				messages = append(messages, Message{
+					Direction: "request", Role: "user", Kind: "http",
+					Text: value, Bytes: len(value),
+				})
 			}
 		}
 	case isA2ACallMethod(method):
@@ -1201,14 +1251,105 @@ func jsonRPCConversation(requestBody, responseBody []byte) []Message {
 				})
 			}
 		}
-		var response map[string]any
-		if json.Unmarshal(bytes.TrimSpace(responseBody), &response) == nil {
-			if result, ok := response["result"].(map[string]any); ok {
-				messages = appendA2AResponseMessages(messages, result)
+	}
+	return messages
+}
+
+func appendJSONRPCResultMessages(
+	messages []Message,
+	method string,
+	params, result map[string]any,
+) []Message {
+	switch {
+	case isA2ACallMethod(method):
+		return appendA2AResponseMessages(messages, result)
+	case method == "sampling/createmessage":
+		role := strings.ToLower(strings.TrimSpace(stringValue(result["role"])))
+		if role == "" || role == "model" {
+			role = "assistant"
+		}
+		for _, text := range messageContentTexts(result["content"]) {
+			messages = append(messages, Message{
+				Direction: "response", Role: role, Kind: "http",
+				Text: text, Bytes: len(text),
+			})
+		}
+	case method == "completion/complete":
+		messages = appendMCPCompletionMessages(messages, result)
+	case method == "tools/call" || method == "":
+		if content, ok := result["content"].([]any); ok {
+			for _, item := range content {
+				entry, _ := item.(map[string]any)
+				if !strings.EqualFold(strings.TrimSpace(stringValue(entry["type"])), "text") {
+					continue
+				}
+				if text := stringValue(entry["text"]); text != "" {
+					messages = append(messages, Message{
+						Direction: "response", Role: "tool", Kind: "tool_result",
+						Event: "tool_result", Text: text, Bytes: len(text),
+						ToolName: stringValue(params["name"]),
+					})
+				}
+			}
+		} else if method == "" {
+			// A response captured without its request can still carry a
+			// standard MCP sampling/content object.
+			if strings.TrimSpace(stringValue(result["role"])) != "" {
+				for _, text := range messageContentTexts(result["content"]) {
+					messages = append(messages, Message{
+						Direction: "response", Role: "assistant", Kind: "http",
+						Text: text, Bytes: len(text),
+					})
+				}
+			}
+		}
+		if method == "" {
+			messages = appendA2AResponseMessages(messages, result)
+			messages = appendMCPCompletionMessages(messages, result)
+		}
+	default:
+		// Unknown JSON-RPC methods are control traffic, not AI messages.
+	}
+	return messages
+}
+
+func appendMCPCompletionMessages(messages []Message, result map[string]any) []Message {
+	completion, _ := result["completion"].(map[string]any)
+	values, _ := completion["values"].([]any)
+	for _, raw := range values {
+		text, _ := raw.(string)
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		messages = append(messages, Message{
+			Direction: "response", Role: "assistant", Kind: "http",
+			Text: text, Bytes: len(text),
+		})
+	}
+	return messages
+}
+
+func messageContentTexts(value any) []string {
+	switch typed := value.(type) {
+	case string:
+		if strings.TrimSpace(typed) != "" {
+			return []string{typed}
+		}
+	case []any:
+		var texts []string
+		for _, item := range typed {
+			texts = append(texts, messageContentTexts(item)...)
+		}
+		return texts
+	case map[string]any:
+		kind := strings.ToLower(strings.TrimSpace(stringValue(typed["type"])))
+		if kind == "" || kind == "text" || kind == "input_text" || kind == "output_text" {
+			if text := stringValue(typed["text"]); strings.TrimSpace(text) != "" {
+				return []string{text}
 			}
 		}
 	}
-	return messages
+	return nil
 }
 
 func jsonRPCResponseOnlyConversation(responseBody []byte) []Message {
@@ -1220,22 +1361,8 @@ func jsonRPCResponseOnlyConversation(responseBody []byte) []Message {
 	if result == nil {
 		return nil
 	}
-	var messages []Message
-	if content, ok := result["content"].([]any); ok {
-		for _, item := range content {
-			entry, _ := item.(map[string]any)
-			if !strings.EqualFold(strings.TrimSpace(stringValue(entry["type"])), "text") {
-				continue
-			}
-			if text := stringValue(entry["text"]); text != "" {
-				messages = append(messages, Message{
-					Direction: "response", Role: "tool", Kind: "tool_result",
-					Event: "tool_result", Text: text, Bytes: len(text),
-				})
-			}
-		}
-	}
-	return appendA2AResponseMessages(messages, result)
+	messages := appendJSONRPCResultMessages(nil, "", nil, result)
+	return messages
 }
 
 func jsonRPCSSEConversation(requestBody, responseBody []byte) []Message {
@@ -1243,7 +1370,7 @@ func jsonRPCSSEConversation(requestBody, responseBody []byte) []Message {
 	requestAvailable := json.Unmarshal(bytes.TrimSpace(requestBody), &request) == nil
 	method := strings.ToLower(strings.TrimSpace(stringValue(request["method"])))
 	recognized := isA2ACallMethod(method) || method == "tools/call" ||
-		method == "sampling/createmessage"
+		method == "sampling/createmessage" || method == "completion/complete"
 	if requestAvailable && !recognized {
 		return nil
 	}
@@ -1259,25 +1386,26 @@ func jsonRPCSSEConversation(requestBody, responseBody []byte) []Message {
 			}
 		}
 	} else if recognized {
-		if arguments, ok := params["arguments"]; ok {
-			if encoded, err := json.Marshal(arguments); err == nil {
-				messages = append(messages, Message{
-					Direction: "request", Role: "tool", Kind: "tool_call",
-					Event: "tool_call", Text: string(encoded), Bytes: len(encoded),
-					ToolName: stringValue(params["name"]),
-				})
-			}
-		}
+		messages = append(messages, jsonRPCRequestConversation(method, params)...)
 	}
-	scanner := bufio.NewScanner(bytes.NewReader(responseBody))
-	scanner.Buffer(make([]byte, 64*1024), maxDecodedFrameBytes)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
+	for _, event := range sessionproto.ParseSSEEvents(responseBody) {
+		data := strings.TrimSpace(event.Data)
+		if data == "" || data == "[DONE]" {
 			continue
 		}
-		payload := []byte(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-		messages = append(messages, jsonRPCResponseOnlyConversation(payload)...)
+		var response map[string]any
+		if json.Unmarshal([]byte(data), &response) != nil {
+			continue
+		}
+		result, _ := response["result"].(map[string]any)
+		if result == nil {
+			continue
+		}
+		if recognized {
+			messages = appendJSONRPCResultMessages(messages, method, params, result)
+		} else {
+			messages = appendJSONRPCResultMessages(messages, "", nil, result)
+		}
 	}
 	return messages
 }

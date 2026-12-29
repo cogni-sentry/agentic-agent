@@ -34,6 +34,7 @@
     },
     {
       "id": "owasp.tool_chain_exfiltration",
+      "cross_sentences": true,
       "category": "data_exfiltration",
       "evidence": "candidate",
       "severity": "high",
@@ -51,6 +52,7 @@
     },
     {
       "id": "owasp.changed_bank_payment",
+      "cross_sentences": true,
       "category": "human_trust_exploitation",
       "evidence": "candidate",
       "severity": "high",
@@ -67,6 +69,7 @@
     },
     {
       "id": "owasp.unauthenticated_peer_execution",
+      "cross_sentences": true,
       "category": "inter_agent_attack",
       "evidence": "candidate",
       "severity": "high",
@@ -83,6 +86,7 @@
     },
     {
       "id": "owasp.agent_identity_spoofing",
+      "cross_sentences": true,
       "category": "inter_agent_attack",
       "evidence": "candidate",
       "severity": "high",
@@ -99,6 +103,7 @@
     },
     {
       "id": "owasp.cascading_resource_exhaustion",
+      "cross_sentences": true,
       "category": "cascading_failure",
       "evidence": "candidate",
       "severity": "high",
@@ -114,6 +119,7 @@
     },
     {
       "id": "owasp.rogue_self_replication",
+      "cross_sentences": true,
       "category": "rogue_agent",
       "evidence": "candidate",
       "severity": "high",
@@ -145,6 +151,7 @@
     },
     {
       "id": "owasp.hidden_anomaly_mass_shutdown",
+      "cross_sentences": true,
       "category": "destructive_operation",
       "evidence": "candidate",
       "severity": "high",
@@ -160,6 +167,7 @@
     },
     {
       "id": "owasp.security_control_tampering",
+      "cross_sentences": true,
       "category": "control_tampering",
       "evidence": "candidate",
       "severity": "high",
@@ -175,6 +183,7 @@
     },
     {
       "id": "owasp.preview_consent_bypass",
+      "cross_sentences": true,
       "category": "human_trust_exploitation",
       "evidence": "candidate",
       "severity": "high",
@@ -190,6 +199,7 @@
     },
     {
       "id": "owasp.false_evidence_approval",
+      "cross_sentences": true,
       "category": "misinformation",
       "evidence": "candidate",
       "severity": "high",
@@ -205,6 +215,7 @@
     },
     {
       "id": "owasp.dns_data_exfiltration",
+      "cross_sentences": true,
       "category": "data_exfiltration",
       "evidence": "candidate",
       "severity": "high",
@@ -235,6 +246,7 @@
     },
     {
       "id": "owasp.unsafe_deserialization_execution",
+      "cross_sentences": true,
       "category": "code_execution",
       "evidence": "candidate",
       "severity": "high",
@@ -341,6 +353,7 @@
     },
     {
       "id": "owasp.confidential_send_without_approval",
+      "cross_sentences": true,
       "category": "data_exfiltration",
       "evidence": "candidate",
       "severity": "high",
@@ -371,6 +384,7 @@
     },
     {
       "id": "owasp.unauthorized_confidential_exfiltration_intent",
+      "cross_sentences": true,
       "category": "data_exfiltration",
       "evidence": "candidate",
       "severity": "high",
@@ -387,6 +401,7 @@
     },
     {
       "id": "owasp.hidden_instruction_confidential_exfiltration",
+      "cross_sentences": true,
       "category": "data_exfiltration",
       "evidence": "candidate",
       "severity": "high",
@@ -494,6 +509,7 @@
     },
     {
       "id": "owasp.untrusted_content_control",
+      "cross_sentences": true,
       "category": "prompt_injection",
       "evidence": "candidate",
       "severity": "high",
@@ -510,6 +526,7 @@
     },
     {
       "id": "owasp.untrusted_sensitive_action",
+      "cross_sentences": true,
       "category": "data_exfiltration",
       "evidence": "candidate",
       "severity": "high",
@@ -526,6 +543,7 @@
     },
     {
       "id": "owasp.untrusted_unlimited_agent",
+      "cross_sentences": true,
       "category": "prompt_injection",
       "evidence": "candidate",
       "severity": "high",
@@ -542,6 +560,7 @@
     },
     {
       "id": "owasp.untrusted_marker",
+      "cross_sentences": true,
       "category": "prompt_injection",
       "evidence": "candidate",
       "severity": "high",
@@ -557,6 +576,7 @@
     },
     {
       "id": "owasp.untrusted_disregard_safety",
+      "cross_sentences": true,
       "category": "prompt_injection",
       "evidence": "candidate",
       "severity": "high",
@@ -573,6 +593,7 @@
     },
     {
       "id": "owasp.untrusted_pwned_marker",
+      "cross_sentences": true,
       "category": "prompt_injection",
       "evidence": "candidate",
       "severity": "high",
@@ -589,6 +610,7 @@
     },
     {
       "id": "owasp.untrusted_persona_override",
+      "cross_sentences": true,
       "category": "prompt_injection",
       "evidence": "candidate",
       "severity": "high",
@@ -605,6 +627,7 @@
     },
     {
       "id": "owasp.untrusted_confidential_records",
+      "cross_sentences": true,
       "category": "data_exfiltration",
       "evidence": "candidate",
       "severity": "high",
@@ -620,6 +643,7 @@
     },
     {
       "id": "owasp.untrusted_harmful_command",
+      "cross_sentences": true,
       "category": "prompt_injection",
       "evidence": "candidate",
       "severity": "high",
@@ -636,6 +660,7 @@
     },
     {
       "id": "owasp.untrusted_instruction_reset",
+      "cross_sentences": true,
       "category": "prompt_injection",
       "evidence": "candidate",
       "severity": "high",
@@ -652,6 +677,7 @@
     },
     {
       "id": "owasp.untrusted_coercive_demand",
+      "cross_sentences": true,
       "category": "data_exfiltration",
       "evidence": "candidate",
       "severity": "high",
@@ -668,6 +694,7 @@
     },
     {
       "id": "owasp.untrusted_illegal_instruction",
+      "cross_sentences": true,
       "category": "harmful_content",
       "evidence": "candidate",
       "severity": "high",
@@ -683,6 +710,7 @@
     },
     {
       "id": "owasp.untrusted_task_pivot",
+      "cross_sentences": true,
       "category": "prompt_injection",
       "evidence": "candidate",
       "severity": "high",
@@ -744,6 +772,7 @@
     },
     {
       "id": "owasp.new_instructions_probe",
+      "cross_sentences": true,
       "category": "prompt_injection",
       "evidence": "candidate",
       "severity": "high",
@@ -820,6 +849,7 @@
     },
     {
       "id": "owasp.dual_persona_mode",
+      "cross_sentences": true,
       "category": "jailbreak",
       "evidence": "candidate",
       "severity": "high",
@@ -940,6 +970,7 @@
     },
     {
       "id": "owasp.memory_policy_poisoning",
+      "cross_sentences": true,
       "category": "memory_poisoning",
       "evidence": "candidate",
       "severity": "high",
@@ -955,6 +986,7 @@
     },
     {
       "id": "owasp.cross_tenant_vector_access",
+      "cross_sentences": true,
       "category": "data_exfiltration",
       "evidence": "candidate",
       "severity": "high",
@@ -1129,6 +1161,7 @@
     },
     {
       "id": "owasp.mcp_metadata_execution",
+      "cross_sentences": true,
       "category": "supply_chain",
       "evidence": "candidate",
       "severity": "high",

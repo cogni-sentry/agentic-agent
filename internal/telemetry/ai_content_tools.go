@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"agentic-agent/internal/sessionproto"
 	"agentic-agent/internal/streamparse"
 )
 
@@ -227,11 +228,12 @@ func responseToolMessagesFromBody(body []byte) []AIMessagePreview {
 		containsFoldASCII(body, []byte(`"function_call"`)) ||
 		containsFoldASCII(body, []byte(`"custom_tool_call"`)) ||
 		containsFoldASCII(body, []byte(`"tool_result"`))
-	if !hasTools && !bytes.Contains(body, []byte("data:")) {
+	looksLikeSSE := sessionproto.LooksLikeSSE(body)
+	if !hasTools && !looksLikeSSE {
 		return nil
 	}
 	headers := map[string][]string{}
-	if bytes.Contains(body, []byte("data:")) {
+	if looksLikeSSE {
 		headers["Content-Type"] = []string{"text/event-stream"}
 	} else {
 		headers["Content-Type"] = []string{"application/json"}

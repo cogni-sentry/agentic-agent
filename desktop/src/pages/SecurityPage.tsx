@@ -1,4 +1,4 @@
-import { useMemo, useState, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { SecurityFindingDetailPage } from "./SecurityFindingDetailPage";
 import { Pagination } from "../components/Primitives";
 import { handleTabKeyboard } from "../components/tabKeyboard";
@@ -51,6 +51,7 @@ function FindingCard({
         onClick={open}
         aria-label={`查看告警详细说明：${finding.title}`}
         data-testid="security-finding-open"
+        data-security-finding-id={finding.id}
       >
         <header>
           <div className="security-finding-labels">
@@ -174,6 +175,20 @@ export function SecurityPage({
   const [level, setLevel] = useState<SecurityLevelFilter>("all");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(securityPageSizes[0]);
+  const listRef = useRef<HTMLDivElement>(null);
+  const returnFindingID = useRef<string | undefined>(undefined);
+  const previousSelectedAlertID = useRef(selectedAlertId);
+  useEffect(() => {
+    const previous = previousSelectedAlertID.current;
+    previousSelectedAlertID.current = selectedAlertId;
+    if (!selectedAlertId && previous) {
+      const targetID = returnFindingID.current || previous;
+      const target = Array.from(
+        listRef.current?.querySelectorAll<HTMLElement>("[data-security-finding-id]") || [],
+      ).find(element => element.dataset.securityFindingId === targetID);
+      target?.focus();
+    }
+  }, [selectedAlertId]);
   const tabFindings = useMemo(() => (
     tab === "overview"
       ? center.findings
@@ -241,7 +256,7 @@ export function SecurityPage({
   }
 
   return (
-    <div className="consumer-page activity-page security-page" data-testid="page-security">
+    <div ref={listRef} className="consumer-page activity-page security-page" data-testid="page-security">
       <header className="consumer-page-heading">
         <div>
           <span className="consumer-kicker">安全检查</span>
@@ -376,7 +391,10 @@ export function SecurityPage({
             {visible.map(finding => (
               <FindingCard
                 finding={finding}
-                onOpen={() => onOpenAlert(finding)}
+                onOpen={() => {
+                  returnFindingID.current = finding.id;
+                  onOpenAlert(finding);
+                }}
                 key={finding.id}
               />
             ))}

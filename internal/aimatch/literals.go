@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"unicode"
-	"unicode/utf8"
 )
 
 type literalAutomaton struct {
@@ -90,11 +89,7 @@ func (automaton *literalAutomaton) matchReader(reader io.Reader) map[string]bool
 		if err != nil {
 			break
 		}
-		if character >= utf8.RuneSelf {
-			character = unicode.ToLower(character)
-		} else if character >= 'A' && character <= 'Z' {
-			character += 'a' - 'A'
-		}
+		character = unicode.ToLower(character)
 		for {
 			if next, ok := automaton.nodes[state].next[character]; ok {
 				state = next

@@ -5,9 +5,9 @@
 package aimatch
 
 const (
-	EngineVersion       = "aimatch-engine-v3"
+	EngineVersion       = "aimatch-engine-v4"
 	NormalizerVersion   = "decoded-units-v3"
-	RulesetVersion      = "builtin-owasp-2026-v9"
+	RulesetVersion      = "builtin-owasp-2026-v10"
 	ResultSchemaVersion = 1
 )
 
@@ -120,6 +120,13 @@ type RuleDefinition struct {
 	// such as Luhn validation or surrounding-token boundaries.
 	Validator string `json:"validator,omitempty"`
 	Boundary  string `json:"boundary,omitempty"`
+	// CrossSentences is explicit rule metadata. It is reserved for rules whose
+	// meaning requires an ordered, multi-step action (for example, connecting
+	// an internal reader to an external sender and exporting data). Ordinary
+	// prose rules default to one sentence so bounded wildcards cannot join
+	// unrelated benign sentences. A downloaded bundle cannot silently turn
+	// this capability off for a matching built-in rule.
+	CrossSentences bool `json:"cross_sentences,omitempty"`
 }
 
 type RuleBundle struct {
