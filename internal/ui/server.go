@@ -19,6 +19,7 @@ import (
 	"agentic-agent/internal/flowid"
 	"agentic-agent/internal/markdown"
 	"agentic-agent/internal/plugins"
+	"agentic-agent/internal/proxypolicy"
 	"agentic-agent/internal/reproxy"
 	"agentic-agent/internal/runtimecapture"
 	"agentic-agent/internal/skillscan"
@@ -95,6 +96,8 @@ func (server *Server) SetSkillScanEngine(controller skillScanEngineController) *
 type Controller interface {
 	TrafficEnabled() bool
 	SetTrafficEnabled(enabled bool)
+	QUICDowngradeEnabled() bool
+	SetQUICDowngradeEnabled(enabled bool)
 	CheckGateway(ctx context.Context) error
 	CloseSession(id string) bool
 	SetProcessProxy(policyID string, enabled bool) error
@@ -167,12 +170,15 @@ func (server *Server) Handler() http.Handler {
 	}
 	mux.HandleFunc("/assets/", server.handleWebAsset)
 	mux.HandleFunc("/api/snapshot", server.handleSnapshot)
+	mux.HandleFunc("/api/control-status", server.handleControlStatus)
 	mux.HandleFunc("/api/assets/inventory", server.handleAssetInventory)
 	mux.HandleFunc("/api/skills", server.handleSkillsQuery)
 	mux.HandleFunc("/api/skills/", server.handleSkillPreview)
 	mux.HandleFunc("/api/domains", server.handleDomains)
 	mux.HandleFunc("/api/external-access", server.handleExternalAccess)
 	mux.HandleFunc("/api/proxy", server.handleProxyControl)
+	mux.HandleFunc("/api/quic-downgrade", server.handleQUICDowngradeControl)
+	mux.HandleFunc("/api/non-ai-bypass", server.handleNonAIBypassControl)
 	mux.HandleFunc("/api/shutdown", server.handleShutdown)
 	mux.HandleFunc("/api/reproxy", server.handleReproxy)
 	mux.HandleFunc("/api/processes/", server.handleProcessControl)
@@ -464,6 +470,38 @@ func (server *Server) handleSnapshot(writer http.ResponseWriter, request *http.R
 	_, _ = writer.Write(server.snapshotBody)
 }
 
+type controlStatus struct {
+	GuardReady                 bool `json:"guard_ready"`
+	ProxyEnabled               bool `json:"proxy_enabled"`
+	NetworkInterceptConfigured bool `json:"network_intercept_configured"`
+	NetworkInterceptReady      bool `json:"network_intercept_ready"`
+	LocalMITMReady             bool `json:"local_mitm_ready"`
+	QUICDowngradeEnabled       bool `json:"quic_downgrade_enabled"`
+}
+
+// handleControlStatus is the stable, allocation-light state feed for
+// independent watchdogs. It must not sample resources, query analytics, or
+// serialize the dashboard snapshot.
+func (server *Server) handleControlStatus(writer http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet {
+		writer.Header().Set("Allow", http.MethodGet)
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	network := server.store.NetworkInterceptStatus()
+	localMITM := server.store.LocalMITMHealth()
+	proxyEnabled := server.controller != nil && server.controller.TrafficEnabled()
+	quicEnabled := server.controller != nil && server.controller.QUICDowngradeEnabled()
+	writeControlJSON(writer, controlStatus{
+		GuardReady:                 proxyEnabled,
+		ProxyEnabled:               proxyEnabled,
+		NetworkInterceptConfigured: network.Configured,
+		NetworkInterceptReady:      network.Ready,
+		LocalMITMReady:             localMITM.Ready,
+		QUICDowngradeEnabled:       quicEnabled,
+	})
+}
+
 func (server *Server) handlePlugins(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodGet {
 		writer.Header().Set("Allow", http.MethodGet)
@@ -574,6 +612,69 @@ func (server *Server) handleProxyControl(writer http.ResponseWriter, request *ht
 	}
 	server.controller.SetTrafficEnabled(*body.Enabled)
 	writeControlJSON(writer, map[string]any{"proxy_enabled": server.controller.TrafficEnabled()})
+}
+
+func (server *Server) handleQUICDowngradeControl(writer http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodPut {
+		writer.Header().Set("Allow", http.MethodPut)
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !server.authorized(request) {
+		http.Error(writer, "invalid control token", http.StatusForbidden)
+		return
+	}
+	if server.controller == nil {
+		http.Error(writer, "QUIC downgrade control is unavailable", http.StatusNotImplemented)
+		return
+	}
+	var body struct {
+		Enabled *bool `json:"enabled"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1024))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil || body.Enabled == nil {
+		http.Error(writer, "body must be {\"enabled\":true|false}", http.StatusBadRequest)
+		return
+	}
+	server.controller.SetQUICDowngradeEnabled(*body.Enabled)
+	writeControlJSON(writer, map[string]any{
+		"quic_downgrade_enabled": server.controller.QUICDowngradeEnabled(),
+	})
+}
+
+func (server *Server) handleNonAIBypassControl(writer http.ResponseWriter, request *http.Request) {
+	switch request.Method {
+	case http.MethodGet:
+		writeControlJSON(writer, map[string]any{
+			"rules": server.store.LocalNonAIBypassRules(),
+		})
+	case http.MethodPut:
+		if !server.authorized(request) {
+			http.Error(writer, "invalid control token", http.StatusForbidden)
+			return
+		}
+		var body struct {
+			Rules []proxypolicy.NonAIBypassRule `json:"rules"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 256<<10))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&body); err != nil {
+			http.Error(writer, "body must be {\"rules\":[...]}", http.StatusBadRequest)
+			return
+		}
+		rules, err := server.store.SetLocalNonAIBypassRules(body.Rules)
+		if err != nil {
+			writeControlJSONStatus(writer, http.StatusBadRequest, map[string]any{
+				"error": err.Error(),
+			})
+			return
+		}
+		writeControlJSON(writer, map[string]any{"rules": rules})
+	default:
+		writer.Header().Set("Allow", http.MethodGet+", "+http.MethodPut)
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 func (server *Server) handleReproxy(writer http.ResponseWriter, request *http.Request) {

@@ -104,6 +104,10 @@ type BridgeConfig struct {
 	DirectSourcePortMin int
 	DirectSourcePortMax int
 	CertificateBypass   *CertificateBypass
+	// NonAIBypass is an explicit operator allowlist evaluated after bounded
+	// protocol/SNI discovery and before TLS termination. Matches bypass the
+	// local MITM while retaining the original TLS bytes and origin path.
+	NonAIBypass func(telemetry.ProcessInfo, string, int) bool
 	// ExternalAccessBlocked applies explicit terminal/platform object and
 	// domain blocks before certificate bypass can send a flow directly to the
 	// origin. Returning true terminates the client connection without dialing.
@@ -743,6 +747,41 @@ func (bridge *Bridge) handleConnection(ctx context.Context, client net.Conn) {
 			"协议无法识别或未取得明文；已立即直接回源，内容未纳入 AI 审查",
 		)
 		return
+	}
+	if bridge.config.NonAIBypass != nil {
+		_, portValue, splitErr := net.SplitHostPort(policyTarget)
+		port, portErr := strconv.Atoi(portValue)
+		if splitErr == nil && portErr == nil &&
+			bridge.config.NonAIBypass(process, policyHost, port) {
+			startSession()
+			bridge.configureSession(
+				flowID, scopeKey, bridgeRouteDirect, process, policyHost, policyTarget,
+			)
+			protocolName := "tls"
+			if scheme == "http" {
+				protocolName = "http"
+			}
+			finishObservation := bridge.beginDirectObservationMode(
+				flowID,
+				client,
+				originalTarget,
+				policyHost,
+				process,
+				"non_ai_whitelist",
+				protocolName,
+				"命中显式非 AI 白名单；连接保留原始 TLS/网络路径，未执行本地 MITM",
+			)
+			bridge.bypassProxyRequestObserved(
+				ctx,
+				client,
+				clientReader,
+				originalTarget,
+				localProxy,
+				flowID,
+				finishObservation,
+			)
+			return
+		}
 	}
 	if bridge.config.CertificateBypass != nil &&
 		bridge.config.CertificateBypass.BypassBeforeInspection(
@@ -1449,6 +1488,21 @@ func (bridge *Bridge) beginDirectObservation(
 	protocolName string,
 	reason string,
 ) terminalDirectObservation {
+	return bridge.beginDirectObservationMode(
+		flowID, client, destination, host, process, "pf_uid", protocolName, reason,
+	)
+}
+
+func (bridge *Bridge) beginDirectObservationMode(
+	flowID string,
+	client net.Conn,
+	destination string,
+	host string,
+	process telemetry.ProcessInfo,
+	mode string,
+	protocolName string,
+	reason string,
+) terminalDirectObservation {
 	store := bridge.config.Telemetry
 	if store == nil || strings.TrimSpace(flowID) == "" {
 		return nil
@@ -1457,12 +1511,15 @@ func (bridge *Bridge) beginDirectObservation(
 	if strings.TrimSpace(protocolName) == "" {
 		protocolName = "tcp"
 	}
+	if strings.TrimSpace(mode) == "" {
+		mode = "pf_uid"
+	}
 	if strings.TrimSpace(host) == "" {
 		host = destination
 	}
 	store.BeginWithOptions(flowID, telemetry.BeginOptions{
 		ID:            flowID,
-		Mode:          "pf_uid",
+		Mode:          mode,
 		Route:         "direct",
 		Protocol:      protocolName,
 		Source:        client.RemoteAddr().String(),

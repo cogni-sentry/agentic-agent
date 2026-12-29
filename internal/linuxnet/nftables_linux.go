@@ -32,12 +32,15 @@ type NftBackend struct {
 	mu            sync.Mutex
 	interceptPort uint16
 	tableName     string
+	config        NftBackendConfig
+	downgradeQUIC bool
 	rules         string
 	enabled       bool
 }
 
 type NftBackendConfig struct {
 	InterceptPort       uint16
+	DowngradeQUIC       bool
 	EnableIPv6          bool
 	PassThroughPorts    []int
 	ManagementNetworks  []string
@@ -75,6 +78,8 @@ func NewNftBackendWithConfig(config NftBackendConfig) (*NftBackend, error) {
 	return &NftBackend{
 		interceptPort: config.InterceptPort,
 		tableName:     nftTableNameForPort(config.InterceptPort),
+		config:        config,
+		downgradeQUIC: config.DowngradeQUIC,
 		rules:         rules,
 	}, nil
 }
@@ -158,6 +163,17 @@ func renderNftRules(config NftBackendConfig) (string, error) {
 	}
 	fmt.Fprintf(&rules, "    tcp dport 1-65535 redirect to :%d\n", config.InterceptPort)
 	rules.WriteString("  }\n")
+	if config.DowngradeQUIC {
+		rules.WriteString("  chain quic_downgrade {\n")
+		rules.WriteString("    type filter hook output priority 0; policy accept;\n")
+		rules.WriteString("    ip daddr { 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/3 } return\n")
+		rules.WriteString("    ip6 daddr { ::/128, ::1/128, fe80::/10, ff00::/8 } return\n")
+		if !config.EnableIPv6 {
+			rules.WriteString("    meta nfproto ipv6 return\n")
+		}
+		rules.WriteString("    udp dport 443 reject with icmpx type port-unreachable\n")
+		rules.WriteString("  }\n")
+	}
 	rules.WriteString("}\n")
 	return rules.String(), nil
 }
@@ -239,10 +255,52 @@ func (backend *NftBackend) SetEnabled(enabled bool) error {
 		return backend.disableLocked()
 	}
 	_ = backend.disableLocked()
+	return backend.loadRulesLocked(backend.rules)
+}
+
+// SetQUICDowngrade atomically re-renders the filter only when the effective
+// setting changes. The Guard synchronization loop calls this before promoting
+// capture, so a platform or terminal toggle takes effect without a restart.
+func (backend *NftBackend) SetQUICDowngrade(enabled bool) error {
+	if backend == nil {
+		return errors.New("nftables backend is unavailable")
+	}
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if enabled == backend.downgradeQUIC {
+		return nil
+	}
+	config := backend.config
+	config.DowngradeQUIC = enabled
+	nextRules, err := renderNftRules(config)
+	if err != nil {
+		return err
+	}
+	if !backend.enabled {
+		backend.config = config
+		backend.downgradeQUIC = enabled
+		backend.rules = nextRules
+		return nil
+	}
+	previousRules := backend.rules
+	if err := backend.disableLocked(); err != nil {
+		return err
+	}
+	if err := backend.loadRulesLocked(nextRules); err != nil {
+		_ = backend.loadRulesLocked(previousRules)
+		return err
+	}
+	backend.config = config
+	backend.downgradeQUIC = enabled
+	backend.rules = nextRules
+	return nil
+}
+
+func (backend *NftBackend) loadRulesLocked(rules string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), nftCommandTimeout)
 	defer cancel()
 	command := exec.CommandContext(ctx, "nft", "-f", "-")
-	command.Stdin = strings.NewReader(backend.rules)
+	command.Stdin = strings.NewReader(rules)
 	if output, err := command.CombinedOutput(); err != nil {
 		return fmt.Errorf("load nftables interception: %w: %s", err, strings.TrimSpace(string(output)))
 	}

@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -289,6 +290,62 @@ func TestSQLiteSaveSessionsPersistsRowsAndAnalyticsTogether(t *testing.T) {
 	if snapshot.Traffic.Sessions != 2 || snapshot.Traffic.AISessions != 1 ||
 		snapshot.Traffic.NonAISessions != 1 {
 		t.Fatalf("batched analytics = %+v, want one AI and one non-AI session", snapshot.Traffic)
+	}
+}
+
+func TestSQLiteSaveSessionsBatchesMultipleRowsAndUpsertsConflicts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "guard.db")
+	database, err := OpenSQLite(path, SQLiteOptions{Retention: 24 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	now := time.Now().UTC()
+	const count = saveSessionBatchSize*2 + 3
+	sessions := make([]*Session, count)
+	for index := range sessions {
+		sessions[index] = &Session{
+			ID:            fmt.Sprintf("batch-%03d", index),
+			Mode:          "local_mitm",
+			Route:         "local_direct",
+			Protocol:      "https",
+			State:         "closed",
+			TrafficClass:  "non_ai",
+			Destination:   "static.example.test:443",
+			StartedAt:     now.Add(time.Duration(index) * time.Millisecond),
+			UpdatedAt:     now,
+			ResponseBytes: 1024,
+		}
+	}
+	if err := database.SaveSessions(sessions); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := database.LoadSessions(count + 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded) != count {
+		t.Fatalf("persisted sessions = %d, want %d", len(loaded), count)
+	}
+	sessions[0].UpdatedAt = now.Add(time.Minute)
+	sessions[0].ResponseBytes = 4096
+	sessions[0].Error = "updated"
+	if err := database.SaveSessions(sessions[:1]); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := database.SessionByID(sessions[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.ResponseBytes != 4096 || updated.Error != "updated" {
+		t.Fatalf("upserted session = %#v", updated)
+	}
+	snapshot, err := database.analytics.Snapshot(24*time.Hour, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Traffic.Sessions != count {
+		t.Fatalf("analytics sessions = %d, want %d after conflict update", snapshot.Traffic.Sessions, count)
 	}
 }
 

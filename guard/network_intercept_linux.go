@@ -54,6 +54,7 @@ type platformNetworkInterceptConfig struct {
 	CertificateBypass           *transparent.CertificateBypass
 	ExternalAccessBlocked       func(telemetry.ProcessInfo, string) bool
 	Status                      func(telemetry.NetworkInterceptSnapshot)
+	QUICDowngradeEnabled        func() bool
 }
 
 type linuxNativeBackend interface {
@@ -63,13 +64,15 @@ type linuxNativeBackend interface {
 }
 
 type linuxNativeBackendOptions struct {
-	Mode                string
-	CgroupPath          string
-	InterceptPort       uint16
-	EnableIPv6          bool
-	PassThroughPorts    []int
-	ManagementNetworks  []string
-	LocalProxyEndpoints []string
+	Mode                 string
+	CgroupPath           string
+	InterceptPort        uint16
+	DowngradeQUIC        bool
+	DynamicQUICDowngrade bool
+	EnableIPv6           bool
+	PassThroughPorts     []int
+	ManagementNetworks   []string
+	LocalProxyEndpoints  []string
 }
 
 func defaultNetworkInterceptMode() string {
@@ -96,6 +99,11 @@ func startPlatformNetworkIntercept(
 	if err != nil || port <= 0 || port > 65535 {
 		return nil, fmt.Errorf("invalid native Linux intercept port %q", portValue)
 	}
+	downgradeQUIC := false
+	dynamicQUICDowngrade := config.QUICDowngradeEnabled != nil
+	if dynamicQUICDowngrade {
+		downgradeQUIC = config.QUICDowngradeEnabled()
+	}
 	listeners, ipv6Available, err := listenNativeInterceptors(port)
 	if err != nil {
 		return nil, err
@@ -113,13 +121,15 @@ func startPlatformNetworkIntercept(
 	}
 	managementNetworks := linuxManagementNetworks(ctx, config.ManagementEndpoints)
 	backend, selectedMode, fallbackReason, err := newLinuxNativeBackend(linuxNativeBackendOptions{
-		Mode:                mode,
-		CgroupPath:          config.CgroupPath,
-		InterceptPort:       uint16(port),
-		EnableIPv6:          ipv6Available,
-		PassThroughPorts:    config.PassThroughPorts,
-		ManagementNetworks:  managementNetworks,
-		LocalProxyEndpoints: localProxyEndpoints,
+		Mode:                 mode,
+		CgroupPath:           config.CgroupPath,
+		InterceptPort:        uint16(port),
+		DowngradeQUIC:        downgradeQUIC,
+		DynamicQUICDowngrade: dynamicQUICDowngrade,
+		EnableIPv6:           ipv6Available,
+		PassThroughPorts:     config.PassThroughPorts,
+		ManagementNetworks:   managementNetworks,
+		LocalProxyEndpoints:  localProxyEndpoints,
 	})
 	if err != nil {
 		closeListeners()
@@ -171,19 +181,23 @@ func startPlatformNetworkIntercept(
 		}
 	}
 	bridge, err := transparent.NewBridge(transparent.BridgeConfig{
-		GuardSocket:           config.GuardSocket,
-		LocalProxyEndpoints:   append([]string(nil), localProxyEndpoints...),
-		IsLocalProxyProcess:   linuxLocalProxyProcessMatcher(ctx, localProxyEndpoints),
-		Resolver:              backend,
-		ProcessResolver:       processResolver,
-		PolicyResolver:        policyClient,
-		PolicyTimeout:         3 * time.Second,
-		RevalidateInterval:    10 * time.Second,
-		ProcessLookupTimeout:  2 * time.Second,
-		BypassOnPolicyError:   true,
-		PeekTimeout:           150 * time.Millisecond,
-		FlowTimeout:           10 * time.Second,
-		CertificateBypass:     config.CertificateBypass,
+		GuardSocket:          config.GuardSocket,
+		LocalProxyEndpoints:  append([]string(nil), localProxyEndpoints...),
+		IsLocalProxyProcess:  linuxLocalProxyProcessMatcher(ctx, localProxyEndpoints),
+		Resolver:             backend,
+		ProcessResolver:      processResolver,
+		PolicyResolver:       policyClient,
+		PolicyTimeout:        3 * time.Second,
+		RevalidateInterval:   10 * time.Second,
+		ProcessLookupTimeout: 2 * time.Second,
+		BypassOnPolicyError:  true,
+		PeekTimeout:          150 * time.Millisecond,
+		FlowTimeout:          10 * time.Second,
+		CertificateBypass:    config.CertificateBypass,
+		NonAIBypass: func(process telemetry.ProcessInfo, host string, port int) bool {
+			return config.Store != nil &&
+				config.Store.NonAIBypassAllowed(process, host, port)
+		},
 		ExternalAccessBlocked: config.ExternalAccessBlocked,
 		Telemetry:             config.Store,
 		OnNetworkFailure:      onNetworkFailure,
@@ -226,6 +240,16 @@ func startPlatformNetworkIntercept(
 				setStatus(false, "degraded", "Native Linux capture failed; routing directly")
 				continue
 			case <-ticker.C:
+			}
+			if config.QUICDowngradeEnabled != nil {
+				if updater, ok := backend.(interface{ SetQUICDowngrade(bool) error }); ok {
+					if err := updater.SetQUICDowngrade(config.QUICDowngradeEnabled()); err != nil {
+						_ = backend.SetEnabled(false)
+						active = false
+						setStatus(false, "degraded", "QUIC downgrade update failed; routing directly")
+						continue
+					}
+				}
 			}
 			if time.Now().Before(safetyHoldUntil) {
 				if active {
@@ -340,6 +364,7 @@ func newLinuxNativeBackend(
 	tryNftables := func() (linuxNativeBackend, error) {
 		return linuxnet.NewNftBackendWithConfig(linuxnet.NftBackendConfig{
 			InterceptPort:       options.InterceptPort,
+			DowngradeQUIC:       options.DowngradeQUIC,
 			EnableIPv6:          options.EnableIPv6,
 			PassThroughPorts:    append([]int(nil), options.PassThroughPorts...),
 			ManagementNetworks:  append([]string(nil), options.ManagementNetworks...),
@@ -349,13 +374,22 @@ func newLinuxNativeBackend(
 	}
 	switch strings.ToLower(strings.TrimSpace(options.Mode)) {
 	case "ebpf":
+		if options.DynamicQUICDowngrade {
+			return nil, "", "", errors.New("eBPF backend cannot emit UDP/443 ICMP port-unreachable; use nftables or auto")
+		}
 		backend, err := tryEBPF()
 		return backend, "ebpf", "", err
 	case "nftables":
 		backend, err := tryNftables()
 		return backend, "nftables", "", err
 	case "auto":
-		backend, ebpfErr := tryEBPF()
+		var backend linuxNativeBackend
+		var ebpfErr error
+		if !options.DynamicQUICDowngrade {
+			backend, ebpfErr = tryEBPF()
+		} else {
+			ebpfErr = errors.New("eBPF backend cannot dynamically apply UDP/443 ICMP port-unreachable")
+		}
 		if ebpfErr == nil {
 			return backend, "ebpf", "", nil
 		}

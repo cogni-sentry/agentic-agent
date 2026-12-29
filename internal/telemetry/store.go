@@ -18,7 +18,10 @@ import (
 	"agentic-agent/internal/proxypolicy"
 )
 
-const maxRetainedSessions = 500
+const (
+	maxRetainedSessions   = 500
+	sessionPruneBatchSize = 32
+)
 
 type ProcessInfo struct {
 	PID        int    `json:"pid,omitempty"`
@@ -438,19 +441,20 @@ type SkillScanItem struct {
 }
 
 type GuardSnapshot struct {
-	PID              int       `json:"pid"`
-	Ready            bool      `json:"ready"`
-	ProxyEnabled     bool      `json:"proxy_enabled"`
-	StartedAt        time.Time `json:"started_at"`
-	UptimeMS         int64     `json:"uptime_ms"`
-	Listen           string    `json:"listen,omitempty"`
-	BridgeSocket     string    `json:"bridge_socket,omitempty"`
-	ActiveFlows      int       `json:"active_flows"`
-	TotalFlows       uint64    `json:"total_flows"`
-	StoragePath      string    `json:"storage_path,omitempty"`
-	StorageError     string    `json:"storage_error,omitempty"`
-	PolicyConfigured bool      `json:"policy_configured"`
-	PolicyRevision   string    `json:"policy_revision,omitempty"`
+	PID                  int       `json:"pid"`
+	Ready                bool      `json:"ready"`
+	ProxyEnabled         bool      `json:"proxy_enabled"`
+	QUICDowngradeEnabled bool      `json:"quic_downgrade_enabled"`
+	StartedAt            time.Time `json:"started_at"`
+	UptimeMS             int64     `json:"uptime_ms"`
+	Listen               string    `json:"listen,omitempty"`
+	BridgeSocket         string    `json:"bridge_socket,omitempty"`
+	ActiveFlows          int       `json:"active_flows"`
+	TotalFlows           uint64    `json:"total_flows"`
+	StoragePath          string    `json:"storage_path,omitempty"`
+	StorageError         string    `json:"storage_error,omitempty"`
+	PolicyConfigured     bool      `json:"policy_configured"`
+	PolicyRevision       string    `json:"policy_revision,omitempty"`
 }
 
 type GatewaySnapshot struct {
@@ -512,17 +516,22 @@ type processObservation struct {
 }
 
 type BeginOptions struct {
-	ID            string
-	Mode          string
-	Route         string
-	Protocol      string
-	Source        string
-	Destination   string
-	GuardEndpoint string
-	Process       ProcessInfo
-	Method        string
-	Host          string
-	Path          string
+	ID                       string
+	Mode                     string
+	Route                    string
+	Protocol                 string
+	Source                   string
+	Destination              string
+	GuardEndpoint            string
+	Process                  ProcessInfo
+	Method                   string
+	Host                     string
+	Path                     string
+	TrafficClass             string
+	ClassificationConfidence string
+	ClassificationReason     string
+	ClassificationEvidence   []string
+	LocalRoute               string
 }
 
 type EndOptions struct {
@@ -532,6 +541,7 @@ type EndOptions struct {
 	RequestBytes  int64
 	ResponseBytes int64
 	Error         string
+	Latency       time.Duration
 }
 
 type Store struct {
@@ -540,6 +550,7 @@ type Store struct {
 	startedAt                  time.Time
 	ready                      bool
 	proxyEnabled               bool
+	quicDowngradeEnabled       bool
 	listen                     string
 	bridge                     string
 	gateway                    string
@@ -590,6 +601,7 @@ type Store struct {
 	externalAccessObservations map[string]*externalAccessObservationState
 	externalAccessSequence     uint64
 	learnedFlows               map[string]learnedFlowEntry
+	nonAIBypassLocal           []proxypolicy.NonAIBypassRule
 	networkIntercept           NetworkInterceptSnapshot
 	localMITM                  LocalMITMHealthSnapshot
 }
@@ -610,6 +622,7 @@ func NewStore(pid int, startedAt time.Time, gateway, serverName, listen, bridgeS
 		pid:                   pid,
 		startedAt:             startedAt,
 		proxyEnabled:          true,
+		quicDowngradeEnabled:  true,
 		listen:                listen,
 		bridge:                bridgeSocket,
 		gateway:               gateway,
@@ -1606,7 +1619,16 @@ func (store *Store) AttachSQLite(database *SQLiteDB) error {
 	if err != nil {
 		return err
 	}
+	quicDowngradeEnabled, hasQUICDowngradeEnabled, err :=
+		database.LoadQUICDowngradeEnabled()
+	if err != nil {
+		return err
+	}
 	learnedFlows, err := database.LoadLearnedFlowTargets(10000)
+	if err != nil {
+		return err
+	}
+	nonAIBypassLocal, _, err := database.LoadNonAIBypassRules()
 	if err != nil {
 		return err
 	}
@@ -1620,6 +1642,9 @@ func (store *Store) AttachSQLite(database *SQLiteDB) error {
 		database.SaveSessions,
 	)
 	store.learnedFlows = make(map[string]learnedFlowEntry, len(learnedFlows))
+	store.nonAIBypassLocal = append(
+		store.nonAIBypassLocal[:0], nonAIBypassLocal...,
+	)
 	for _, entry := range learnedFlows {
 		store.learnedFlows[learnedFlowKey(entry.Target.Host, entry.Target.TargetIP, entry.Target.Port)] = learnedFlowEntry{
 			target: entry.Target, lastHit: entry.LastHit,
@@ -1658,6 +1683,9 @@ func (store *Store) AttachSQLite(database *SQLiteDB) error {
 	store.assetReviewQueue = assetReview
 	if hasProxyEnabled {
 		store.proxyEnabled = proxyEnabled
+	}
+	if hasQUICDowngradeEnabled {
+		store.quicDowngradeEnabled = quicDowngradeEnabled
 	}
 	skillCount := store.skillScan.Total
 	store.mu.Unlock()
@@ -2567,6 +2595,15 @@ func (store *Store) SetNetworkIntercept(snapshot NetworkInterceptSnapshot) {
 	store.mu.Unlock()
 }
 
+func (store *Store) NetworkInterceptStatus() NetworkInterceptSnapshot {
+	if store == nil {
+		return NetworkInterceptSnapshot{}
+	}
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	return store.networkIntercept
+}
+
 func (store *Store) SetLocalMITMHealth(snapshot LocalMITMHealthSnapshot) {
 	if store == nil {
 		return
@@ -2574,6 +2611,76 @@ func (store *Store) SetLocalMITMHealth(snapshot LocalMITMHealthSnapshot) {
 	store.mu.Lock()
 	store.localMITM = snapshot
 	store.mu.Unlock()
+}
+
+func (store *Store) LocalMITMHealth() LocalMITMHealthSnapshot {
+	if store == nil {
+		return LocalMITMHealthSnapshot{}
+	}
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	return store.localMITM
+}
+
+func (store *Store) SetLocalNonAIBypassRules(
+	rules []proxypolicy.NonAIBypassRule,
+) ([]proxypolicy.NonAIBypassRule, error) {
+	normalized, err := proxypolicy.NormalizeNonAIBypassRules(rules)
+	if err != nil {
+		return nil, err
+	}
+	store.mu.Lock()
+	store.nonAIBypassLocal = append(store.nonAIBypassLocal[:0], normalized...)
+	database := store.persistence
+	store.mu.Unlock()
+	if database != nil {
+		if saveErr := database.SaveNonAIBypassRules(normalized); saveErr != nil {
+			store.recordStorageError(saveErr)
+			return normalized, saveErr
+		}
+	}
+	return normalized, nil
+}
+
+func (store *Store) LocalNonAIBypassRules() []proxypolicy.NonAIBypassRule {
+	if store == nil {
+		return nil
+	}
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	return append([]proxypolicy.NonAIBypassRule(nil), store.nonAIBypassLocal...)
+}
+
+func (store *Store) NonAIBypassAllowed(
+	process ProcessInfo,
+	host string,
+	port int,
+) bool {
+	if store == nil {
+		return false
+	}
+	store.mu.RLock()
+	local := append([]proxypolicy.NonAIBypassRule(nil), store.nonAIBypassLocal...)
+	var managed []proxypolicy.NonAIBypassRule
+	if store.gatewayPolicy != nil && store.gatewayPolicy.Configured {
+		managed = append(
+			[]proxypolicy.NonAIBypassRule(nil),
+			store.gatewayPolicy.NonAIBypassRules...,
+		)
+	}
+	store.mu.RUnlock()
+	for _, rules := range [][]proxypolicy.NonAIBypassRule{managed, local} {
+		if proxypolicy.NonAIBypassDecision(
+			rules,
+			process.AppID,
+			process.Executable,
+			host,
+			port,
+		) {
+			return true
+		}
+	}
+	return false
 }
 
 func (store *Store) GatewayPolicyRevision() string {
@@ -2622,6 +2729,22 @@ func (store *Store) ProxyEnabled() bool {
 	return store.proxyEnabled
 }
 
+func (store *Store) SetQUICDowngradeEnabled(enabled bool) {
+	store.mu.Lock()
+	store.quicDowngradeEnabled = enabled
+	database := store.persistence
+	store.mu.Unlock()
+	if database != nil {
+		store.recordStorageError(database.SaveQUICDowngradeEnabled(enabled))
+	}
+}
+
+func (store *Store) QUICDowngradeEnabled() bool {
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	return store.quicDowngradeEnabled
+}
+
 func (store *Store) ClearClosed() int {
 	store.mu.Lock()
 	removed := 0
@@ -2667,6 +2790,13 @@ func (store *Store) Begin(options BeginOptions) {
 	if options.Protocol == "" {
 		options.Protocol = "tcp"
 	}
+	classification := Session{
+		TrafficClass:             options.TrafficClass,
+		ClassificationConfidence: options.ClassificationConfidence,
+		ClassificationReason:     options.ClassificationReason,
+		ClassificationEvidence:   append([]string(nil), options.ClassificationEvidence...),
+	}
+	normalizeSessionClassification(&classification)
 	session := &Session{
 		ID:                       options.ID,
 		Mode:                     options.Mode,
@@ -2680,9 +2810,11 @@ func (store *Store) Begin(options BeginOptions) {
 		Method:                   options.Method,
 		Host:                     options.Host,
 		Path:                     options.Path,
-		TrafficClass:             "non_ai",
-		ClassificationConfidence: "confirmed",
-		ClassificationReason:     nonAIClassificationReason,
+		TrafficClass:             classification.TrafficClass,
+		ClassificationConfidence: classification.ClassificationConfidence,
+		ClassificationReason:     classification.ClassificationReason,
+		ClassificationEvidence:   classification.ClassificationEvidence,
+		LocalRoute:               strings.TrimSpace(options.LocalRoute),
 		StartedAt:                now,
 		UpdatedAt:                now,
 	}
@@ -3232,6 +3364,9 @@ func (store *Store) End(id string, options EndOptions) {
 	session.RequestBytes = options.RequestBytes
 	session.ResponseBytes = options.ResponseBytes
 	session.Error = options.Error
+	if options.Latency > 0 {
+		session.LatencyMS = options.Latency.Milliseconds()
+	}
 	session.UpdatedAt = now
 	session.EndedAt = &now
 	session.DurationMS = now.Sub(session.StartedAt).Milliseconds()
@@ -3357,17 +3492,18 @@ func (store *Store) Snapshot(resources ResourceSnapshot) Snapshot {
 		Analytics:      analytics,
 		ExternalAccess: store.externalAccessSnapshotLocked(now),
 		Guard: GuardSnapshot{
-			PID:              store.pid,
-			Ready:            store.ready,
-			ProxyEnabled:     store.proxyEnabled,
-			StartedAt:        store.startedAt,
-			UptimeMS:         now.Sub(store.startedAt).Milliseconds(),
-			Listen:           store.listen,
-			BridgeSocket:     store.bridge,
-			TotalFlows:       store.total,
-			StorageError:     store.storageError,
-			PolicyConfigured: store.gatewayPolicy != nil && store.gatewayPolicy.Configured,
-			PolicyRevision:   policyRevision(store.gatewayPolicy),
+			PID:                  store.pid,
+			Ready:                store.ready,
+			ProxyEnabled:         store.proxyEnabled,
+			QUICDowngradeEnabled: store.quicDowngradeEnabled,
+			StartedAt:            store.startedAt,
+			UptimeMS:             now.Sub(store.startedAt).Milliseconds(),
+			Listen:               store.listen,
+			BridgeSocket:         store.bridge,
+			TotalFlows:           store.total,
+			StorageError:         store.storageError,
+			PolicyConfigured:     store.gatewayPolicy != nil && store.gatewayPolicy.Configured,
+			PolicyRevision:       policyRevision(store.gatewayPolicy),
 		},
 		Gateway: GatewaySnapshot{
 			Configured: store.gatewayConfigured,
@@ -3771,19 +3907,26 @@ func (store *Store) pruneLocked() {
 	if len(store.sessions) < maxRetainedSessions {
 		return
 	}
-	var oldestID string
-	var oldest time.Time
+	type candidate struct {
+		id        string
+		startedAt time.Time
+	}
+	candidates := make([]candidate, 0, maxRetainedSessions)
 	for id, session := range store.sessions {
 		if session.State == "active" {
 			continue
 		}
-		if oldestID == "" || session.StartedAt.Before(oldest) {
-			oldestID = id
-			oldest = session.StartedAt
-		}
+		candidates = append(candidates, candidate{id: id, startedAt: session.StartedAt})
 	}
-	if oldestID != "" {
-		delete(store.sessions, oldestID)
+	// Prune a small batch in one map pass. Scanning all retained sessions on
+	// every new request made the high-churn proxy path O(retained sessions)
+	// under the store's global lock.
+	sort.Slice(candidates, func(left, right int) bool {
+		return candidates[left].startedAt.Before(candidates[right].startedAt)
+	})
+	remove := min(len(candidates), sessionPruneBatchSize)
+	for _, oldest := range candidates[:remove] {
+		delete(store.sessions, oldest.id)
 	}
 }
 

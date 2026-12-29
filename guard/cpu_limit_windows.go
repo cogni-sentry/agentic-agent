@@ -9,3 +9,7 @@ func limitGuardRuntimeCPU() error {
 	// per-process CPU rate control attempted here.
 	return nil
 }
+
+func limitAssetScanRuntimeCPU() error {
+	return nil
+}

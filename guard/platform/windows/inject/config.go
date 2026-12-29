@@ -28,8 +28,9 @@ type HookConfig struct {
 	Ports              []int
 	LogPath            string
 	RequireHostname443 bool
-	// BlockQUIC rejects UDP/443 in the hook so browsers fall back to TCP, which
-	// is the only transport the gateway can inspect.
+	// BlockQUIC is retained as an explicit legacy compatibility switch. Native
+	// QUIC interception reflects UDP/443 into the shared frontdoor instead of
+	// relying on TCP fallback, so it is disabled by default.
 	BlockQUIC bool
 	// DeferChildCig defers the Chromium code-integrity (CIG) policy for the
 	// creation call, injects the hook, then re-applies the policy from inside the
@@ -59,7 +60,7 @@ func DefaultHookConfig(guardAddress string, ports []int, logPath string) HookCon
 		Ports:              ports,
 		LogPath:            logPath,
 		RequireHostname443: false,
-		BlockQUIC:          true,
+		BlockQUIC:          false,
 		InjectChildren:     true,
 		DeferChildCig:      true,
 		Enabled:            true,

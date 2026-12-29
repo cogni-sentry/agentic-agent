@@ -36,6 +36,7 @@ const (
 )
 
 type platformNetworkInterceptConfig struct {
+	QUICDowngradeEnabled        func() bool
 	GuardSocket                 string
 	ListenAddress               string
 	LocalProxyListenAddress     string
@@ -223,8 +224,9 @@ type windivertTargetFilter struct {
 
 func (filter *windivertTargetFilter) handleFilter(proxyPort uint16) string {
 	response := fmt.Sprintf("tcp.SrcPort == %d", proxyPort)
+	udpFilter := "udp and outbound and udp.DstPort == 443"
 	if len(filter.networks) == 0 {
-		return "tcp and outbound"
+		return "(tcp and outbound) or (" + udpFilter + ")"
 	}
 	var destinations []string
 	for _, network := range filter.networks {
@@ -250,10 +252,13 @@ func (filter *windivertTargetFilter) handleFilter(proxyPort uint16) string {
 	if len(destinations) == 0 {
 		return "false"
 	}
+	destinationExpression := strings.Join(destinations, " or ")
 	return fmt.Sprintf(
-		"tcp and outbound and ((%s) or %s)",
-		strings.Join(destinations, " or "),
+		"(tcp and outbound and ((%s) or %s)) or "+
+			"(udp and outbound and udp.DstPort == 443 and ((%s)))",
+		destinationExpression,
 		response,
+		destinationExpression,
 	)
 }
 
@@ -646,17 +651,18 @@ type windivertPacketHandle interface {
 }
 
 type windivertReflector struct {
-	handle     windivertPacketHandle
-	proxyPort  uint16
-	routes     *windivertRoutes
-	processes  *netstat.Resolver
-	filter     *windivertTargetFilter
-	nativePass func(netip.Addr, uint16) bool
-	selfPID    int
-	selfPath   string
-	onFailure  func(string)
-	done       chan struct{}
-	debug      bool
+	handle        windivertPacketHandle
+	proxyPort     uint16
+	routes        *windivertRoutes
+	processes     *netstat.Resolver
+	filter        *windivertTargetFilter
+	nativePass    func(netip.Addr, uint16) bool
+	selfPID       int
+	selfPath      string
+	onFailure     func(string)
+	done          chan struct{}
+	debug         bool
+	quicDowngrade func() bool
 }
 
 func openWindivertReflector(
@@ -736,8 +742,28 @@ func (reflector *windivertReflector) Serve(ctx context.Context) error {
 		}
 		decoded, parseErr := windivert.ParseTCP(packet)
 		if parseErr != nil {
+			udpPacket, udpErr := windivert.ParseUDP(packet)
+			if udpErr != nil {
+				if sendErr := reflector.handle.Send(packet, &address); sendErr != nil {
+					return fmt.Errorf("reinject unparsed packet: %w", sendErr)
+				}
+				continue
+			}
+			downgrade := reflector.quicDowngrade != nil && reflector.quicDowngrade()
+			if downgrade && udpPacket.DestPort == 443 &&
+				reflector.handle.Enabled() &&
+				reflector.filter.intercept(udpPacket) {
+				response, rejectErr := windivert.RejectUDPWithICMP(packet, &address)
+				if rejectErr != nil {
+					return fmt.Errorf("build ICMP port-unreachable: %w", rejectErr)
+				}
+				if sendErr := reflector.handle.Send(response, &address); sendErr != nil {
+					return fmt.Errorf("send ICMP port-unreachable: %w", sendErr)
+				}
+				continue
+			}
 			if sendErr := reflector.handle.Send(packet, &address); sendErr != nil {
-				return fmt.Errorf("reinject unparsed packet: %w", sendErr)
+				return fmt.Errorf("reinject bypass UDP packet: %w", sendErr)
 			}
 			continue
 		}
@@ -941,18 +967,22 @@ func startPlatformNetworkIntercept(
 		}
 	}
 	bridge, err := transparent.NewBridge(transparent.BridgeConfig{
-		GuardSocket:           config.GuardSocket,
-		Resolver:              &windivertBridgeResolver{routes: routes, base: processResolver},
-		ProcessResolver:       &windivertBridgeResolver{routes: routes, base: processResolver},
-		LocalProxyEndpoints:   append([]string(nil), localProxyEndpoints...),
-		IsLocalProxyProcess:   windowsLocalProxyProcessMatcher(localProxyEndpoints),
-		PolicyResolver:        policyClient,
-		BypassOnPolicyError:   true,
-		PeekTimeout:           150 * time.Millisecond,
-		FlowTimeout:           10 * time.Second,
-		DirectSourcePortMin:   protocol.GuardDirectSourcePortMin,
-		DirectSourcePortMax:   protocol.GuardDirectSourcePortMax,
-		CertificateBypass:     config.CertificateBypass,
+		GuardSocket:         config.GuardSocket,
+		Resolver:            &windivertBridgeResolver{routes: routes, base: processResolver},
+		ProcessResolver:     &windivertBridgeResolver{routes: routes, base: processResolver},
+		LocalProxyEndpoints: append([]string(nil), localProxyEndpoints...),
+		IsLocalProxyProcess: windowsLocalProxyProcessMatcher(localProxyEndpoints),
+		PolicyResolver:      policyClient,
+		BypassOnPolicyError: true,
+		PeekTimeout:         150 * time.Millisecond,
+		FlowTimeout:         10 * time.Second,
+		DirectSourcePortMin: protocol.GuardDirectSourcePortMin,
+		DirectSourcePortMax: protocol.GuardDirectSourcePortMax,
+		CertificateBypass:   config.CertificateBypass,
+		NonAIBypass: func(process telemetry.ProcessInfo, host string, port int) bool {
+			return config.Store != nil &&
+				config.Store.NonAIBypassAllowed(process, host, port)
+		},
 		ExternalAccessBlocked: config.ExternalAccessBlocked,
 		Telemetry:             config.Store,
 		OnNetworkFailure: func(reason string) {
@@ -978,6 +1008,7 @@ func startPlatformNetworkIntercept(
 		closeListeners(listeners)
 		return nil, err
 	}
+	reflector.quicDowngrade = config.QUICDowngradeEnabled
 	serveContext, cancelServe := context.WithCancel(ctx)
 	bridgeDone := make(chan struct{})
 	go func() {

@@ -85,30 +85,40 @@ func (resolver *CachedPFStateResolver) resolveConnectionIdentity(
 func originalEndpointsForConnection(
 	connection net.Conn,
 ) (netip.AddrPort, netip.AddrPort, error) {
-	local, localOK := connection.LocalAddr().(*net.TCPAddr)
-	remote, remoteOK := connection.RemoteAddr().(*net.TCPAddr)
-	if !localOK || !remoteOK {
-		return netip.AddrPort{}, netip.AddrPort{}, fmt.Errorf("PF destination lookup requires TCP endpoints")
+	return originalEndpointsForAddresses(connection.LocalAddr(), connection.RemoteAddr())
+}
+
+func originalEndpointsForAddresses(
+	localAddress net.Addr,
+	remoteAddress net.Addr,
+) (netip.AddrPort, netip.AddrPort, error) {
+	localIP, localPort, protocol, ok := pfAddress(localAddress)
+	if !ok {
+		return netip.AddrPort{}, netip.AddrPort{}, fmt.Errorf("PF destination lookup received unsupported local endpoint")
+	}
+	remoteIP, remotePort, remoteProtocol, remoteOK := pfAddress(remoteAddress)
+	if !remoteOK || remoteProtocol != protocol {
+		return netip.AddrPort{}, netip.AddrPort{}, fmt.Errorf("PF destination lookup received incompatible remote endpoint")
 	}
 
 	lookup := pfNatLook{
 		af:        syscall.AF_INET,
-		proto:     syscall.IPPROTO_TCP,
+		proto:     protocol,
 		direction: pfOut,
 	}
 	switch {
-	case remote.IP.To4() != nil && local.IP.To4() != nil:
-		copy(lookup.saddr[:net.IPv4len], remote.IP.To4())
-		copy(lookup.daddr[:net.IPv4len], local.IP.To4())
-	case remote.IP.To16() != nil && local.IP.To16() != nil:
-		copy(lookup.saddr[:], remote.IP.To16())
-		copy(lookup.daddr[:], local.IP.To16())
+	case remoteIP.To4() != nil && localIP.To4() != nil:
+		copy(lookup.saddr[:net.IPv4len], remoteIP.To4())
+		copy(lookup.daddr[:net.IPv4len], localIP.To4())
+	case remoteIP.To16() != nil && localIP.To16() != nil:
+		copy(lookup.saddr[:], remoteIP.To16())
+		copy(lookup.daddr[:], localIP.To16())
 		lookup.af = syscall.AF_INET6
 	default:
 		return netip.AddrPort{}, netip.AddrPort{}, fmt.Errorf("PF destination lookup received mixed IP families")
 	}
-	setPFNatLookPort(&lookup.sxport, remote.Port)
-	setPFNatLookPort(&lookup.dxport, local.Port)
+	setPFNatLookPort(&lookup.sxport, remotePort)
+	setPFNatLookPort(&lookup.dxport, localPort)
 
 	fd, err := syscall.Open("/dev/pf", syscall.O_RDONLY, 0)
 	if err != nil {
@@ -135,6 +145,23 @@ func originalEndpointsForConnection(
 	return source, destination, nil
 }
 
+func pfAddress(address net.Addr) (net.IP, int, uint8, bool) {
+	switch value := address.(type) {
+	case *net.TCPAddr:
+		if value == nil {
+			return nil, 0, 0, false
+		}
+		return value.IP, value.Port, syscall.IPPROTO_TCP, true
+	case *net.UDPAddr:
+		if value == nil {
+			return nil, 0, 0, false
+		}
+		return value.IP, value.Port, syscall.IPPROTO_UDP, true
+	default:
+		return nil, 0, 0, false
+	}
+}
+
 func setPFNatLookPort(destination *[4]byte, port int) {
 	binary.NativeEndian.PutUint16(destination[:2], uint16(port))
 }
@@ -144,21 +171,21 @@ func pfNatLookPort(source [4]byte) uint16 {
 }
 
 func isRedirectListenerSelf(local net.Addr, target string) bool {
-	tcpLocal, ok := local.(*net.TCPAddr)
-	if !ok || tcpLocal == nil || tcpLocal.IP == nil {
+	localIP, localPort, _, ok := pfAddress(local)
+	if !ok || localIP == nil {
 		return false
 	}
 	targetAddress, err := netip.ParseAddrPort(target)
 	if err != nil {
 		return false
 	}
-	var localIP netip.Addr
-	if ipv4 := tcpLocal.IP.To4(); ipv4 != nil {
-		localIP = netip.AddrFrom4([4]byte(ipv4))
+	var parsedLocal netip.Addr
+	if ipv4 := localIP.To4(); ipv4 != nil {
+		parsedLocal = netip.AddrFrom4([4]byte(ipv4))
 	} else {
-		localIP, _ = netip.AddrFromSlice(tcpLocal.IP)
+		parsedLocal, _ = netip.AddrFromSlice(localIP)
 	}
-	localAddress := netip.AddrPortFrom(localIP, uint16(tcpLocal.Port))
+	localAddress := netip.AddrPortFrom(parsedLocal, uint16(localPort))
 	return targetAddress == localAddress
 }
 

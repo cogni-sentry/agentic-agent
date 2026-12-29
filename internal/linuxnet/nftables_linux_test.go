@@ -23,6 +23,7 @@ func TestNftablesRulesCaptureAllUIDsAndExplicitBypasses(t *testing.T) {
 		PassThroughPorts:    []int{22, 3389},
 		ManagementNetworks:  []string{"198.51.100.92", "2001:db8::1"},
 		LocalProxyEndpoints: []string{"http://127.0.0.1:7897"},
+		DowngradeQUIC:       true,
 		GuardCgroupPath:     "/agenticguard.slice/agenticguard-guard.slice/agenticguard-guard.service",
 	})
 	if err != nil {
@@ -37,6 +38,9 @@ func TestNftablesRulesCaptureAllUIDsAndExplicitBypasses(t *testing.T) {
 		`ip daddr { 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/3 } return`,
 		`ip6 daddr { ::/128, ::1/128, fe80::/10, ff00::/8 } return`,
 		`tcp dport 1-65535 redirect to :18082`,
+		`chain quic_downgrade`,
+		`type filter hook output priority 0; policy accept`,
+		`udp dport 443 reject with icmpx type port-unreachable`,
 	} {
 		if !strings.Contains(rules, expected) {
 			t.Fatalf("nftables rules do not contain %q:\n%s", expected, rules)
@@ -44,6 +48,9 @@ func TestNftablesRulesCaptureAllUIDsAndExplicitBypasses(t *testing.T) {
 	}
 	if strings.Contains(rules, "skuid") || strings.Contains(rules, "uid") {
 		t.Fatalf("nftables full-TCP rules contain a UID restriction:\n%s", rules)
+	}
+	if strings.Contains(rules, "udp dport 443 redirect") {
+		t.Fatalf("QUIC downgrade still redirects UDP/443 into userspace:\n%s", rules)
 	}
 	management := strings.Index(rules, `ip daddr { 198.51.100.92/32 } return`)
 	redirect := strings.Index(rules, `tcp dport 1-65535 redirect to :18082`)

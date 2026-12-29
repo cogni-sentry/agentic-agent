@@ -176,9 +176,13 @@ func peekCONNECTProtocol(
 	if header[0] == 0x16 && header[1] == 0x03 {
 		name, consumed, err := peekTLSServerName(conn, readWriter.Reader, timeout)
 		if len(consumed) > 0 {
+			// MultiReader replays the complete consumed ClientHello. The
+			// replacement reader only needs the normal streaming buffer;
+			// allocating 64 KiB for every new connection added significant
+			// allocation and GC pressure under browser connection churn.
 			readWriter.Reader = bufio.NewReaderSize(
 				io.MultiReader(bytes.NewReader(consumed), readWriter.Reader),
-				64*1024,
+				4*1024,
 			)
 		}
 		return "tls", name, err
@@ -187,7 +191,7 @@ func peekCONNECTProtocol(
 	if len(consumed) > 0 {
 		readWriter.Reader = bufio.NewReaderSize(
 			io.MultiReader(bytes.NewReader(consumed), readWriter.Reader),
-			64*1024,
+			4*1024,
 		)
 	}
 	if err != nil || strings.TrimSpace(name) == "" {

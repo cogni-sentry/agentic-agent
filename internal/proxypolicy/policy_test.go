@@ -23,6 +23,10 @@ func TestNormalizeAndDecideProxyPolicy(t *testing.T) {
 	if policy.Revision == "" || len(policy.Domains) != 2 || len(policy.Processes) != 2 {
 		t.Fatalf("policy = %#v", policy)
 	}
+	if !policy.QUICDowngradeEnabled() ||
+		policy.DowngradeQUIC == nil || !*policy.DowngradeQUIC {
+		t.Fatalf("QUIC downgrade did not default on: %#v", policy.DowngradeQUIC)
+	}
 	if enabled, matched := ProcessDecision(&policy, "/Applications/Agent.app/Contents/MacOS/agent", "agent", "app"); !matched || !enabled {
 		t.Fatalf("process decision = enabled %v matched %v", enabled, matched)
 	}
@@ -31,6 +35,74 @@ func TestNormalizeAndDecideProxyPolicy(t *testing.T) {
 	}
 	if enabled, matched := DomainDecision(&policy, "www.example.com:443"); !matched || enabled {
 		t.Fatalf("domain wildcard decision = enabled %v matched %v", enabled, matched)
+	}
+}
+
+func TestNormalizePreservesExplicitQUICDowngradeDisable(t *testing.T) {
+	disabled := false
+	policy, err := Normalize(Policy{
+		Configured: true, TrafficEnabled: true,
+		DowngradeQUIC: &disabled,
+	}, time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if policy.QUICDowngradeEnabled() || policy.DowngradeQUIC == nil ||
+		*policy.DowngradeQUIC {
+		t.Fatalf("explicit QUIC downgrade disable was lost: %#v", policy.DowngradeQUIC)
+	}
+}
+
+func TestNormalizeNonAIBypassWhitelistIsExactAndApplicationScoped(t *testing.T) {
+	rules, err := NormalizeNonAIBypassRules([]NonAIBypassRule{
+		{
+			AppID: "com.example.agent", Host: "Telemetry.Example.com.",
+			Enabled: true,
+		},
+		{
+			ProcessPath: "/Applications/Example.app",
+			Host:        "cdn.example.com", Port: 8443, Enabled: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rules) != 2 {
+		t.Fatalf("normalized whitelist = %#v", rules)
+	}
+	foundDefaultPort := false
+	for _, rule := range rules {
+		if rule.AppID == "com.example.agent" && rule.Port == 443 {
+			foundDefaultPort = true
+		}
+	}
+	if !foundDefaultPort {
+		t.Fatalf("default port was not normalized: %#v", rules)
+	}
+	if !NonAIBypassDecision(
+		rules, "com.example.agent", "/Applications/Agent.app/bin/agent",
+		"telemetry.example.com", 443,
+	) {
+		t.Fatal("exact app + host whitelist did not match")
+	}
+	for _, testCase := range []struct {
+		app, path, host string
+		port            int
+	}{
+		{"com.example.other", "/Applications/Other.app/bin/agent", "telemetry.example.com", 443},
+		{"com.example.agent", "/Applications/Agent.app/bin/agent", "telemetry.example.com", 8443},
+		{"com.example.agent", "/Applications/Agent.app/bin/agent", "telemetry.example.com.evil", 443},
+	} {
+		if NonAIBypassDecision(
+			rules, testCase.app, testCase.path, testCase.host, testCase.port,
+		) {
+			t.Fatalf("over-broad whitelist match: %#v", testCase)
+		}
+	}
+	if _, err := NormalizeNonAIBypassRules([]NonAIBypassRule{{
+		AppID: "com.example.agent", Host: "*.example.com", Enabled: true,
+	}}); err == nil {
+		t.Fatal("wildcard provider domain was accepted for non-AI bypass")
 	}
 }
 

@@ -54,7 +54,7 @@ struct Config {
     // ProxyLane-style: 443 without a cached name is still tunnelled by IP; the
 // gateway picks the MITM certificate from the ClientHello SNI.
 bool requireHostnameFor443 = false;
-    bool blockQUIC = true;
+    bool blockQUIC = false;
     // Inject the hook DLL into children at process creation. Chromium sandboxes a
     // child before its first instruction, so post-hoc injection of the network
     // service fails; creation-time injection is the only way in.
@@ -631,7 +631,7 @@ std::wstring ReadTokenFile() {
 void LoadFallbackConfig(Config* config) {
     config->enabled = true;
     config->requireHostnameFor443 = false;
-    config->blockQUIC = true;
+    config->blockQUIC = false;
     config->injectChildren = true;
     config->deferChildCig = true;
     config->guard = sockaddr_in{};
@@ -654,7 +654,7 @@ void LoadConfigLocked() {
     } else {
         config.enabled = ReadDword(key, L"Enabled", 0) != 0;
         config.requireHostnameFor443 = ReadDword(key, L"RequireHostname443", 0) != 0;
-        config.blockQUIC = ReadDword(key, L"BlockQUIC", 1) != 0;
+            config.blockQUIC = ReadDword(key, L"BlockQUIC", 0) != 0;
         config.injectChildren = ReadDword(key, L"InjectChildren", 1) != 0;
     config.deferChildCig = ReadDword(key, L"DeferChildCig", 1) != 0;
         address = ReadString(key, L"GuardAddress");

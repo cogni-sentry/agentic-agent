@@ -11,6 +11,7 @@ export function PolicyPage({
   busy,
   onProcessToggle,
   onGlobalToggle,
+  onQUICDowngradeToggle,
   onReproxy,
 }: {
   snapshot: Snapshot;
@@ -19,6 +20,7 @@ export function PolicyPage({
   busy: boolean;
   onProcessToggle: (policyId: string, enabled: boolean) => Promise<void>;
   onGlobalToggle: (enabled: boolean) => Promise<void>;
+  onQUICDowngradeToggle: (enabled: boolean) => Promise<void>;
   onReproxy: () => Promise<void>;
 }) {
   const [domains, setDomains] = useState<PageResult<DomainSummary> | null>(null);
@@ -173,6 +175,31 @@ export function PolicyPage({
             : globallyPaused ? "恢复保护" : recommendedApps.length ? "一键恢复保护" : "保护已就绪"}
         </button>
       </div>
+
+      <Section
+        title="QUIC 连接降级"
+        description="对目标 UDP/443 返回 ICMP 端口不可达，促使支持回退的应用改用 TCP/TLS，再接受明文检查。关闭后 UDP/443 恢复原始路径。"
+        actions={(
+          <Switch
+            checked={snapshot.guard.quic_downgrade_enabled !== false}
+            disabled={busy}
+            label="QUIC 强制降级到 TLS"
+            onChange={enabled => void onQUICDowngradeToggle(enabled)}
+            testId="quic-downgrade-toggle"
+          />
+        )}
+        testId="quic-downgrade-section"
+      >
+        <div className="policy-row">
+          <div>
+            <strong>默认开启</strong>
+            <span>管理平台下发的新策略可更新此设置；在终端上的修改也会立即持久化并热更新网络规则。</span>
+          </div>
+          <Badge tone={snapshot.guard.quic_downgrade_enabled !== false ? "good" : "neutral"}>
+            {snapshot.guard.quic_downgrade_enabled !== false ? "TLS 降级已启用" : "QUIC 原始路径"}
+          </Badge>
+        </div>
+      </Section>
 
       <details className="advanced-panel" data-testid="advanced-policy">
         <summary data-testid="advanced-policy-summary">

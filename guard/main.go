@@ -71,6 +71,10 @@ func main() {
 	case "run":
 		err = runDaemon(os.Args[2:])
 	case "asset-scan":
+		if limitErr := limitAssetScanRuntimeCPU(); limitErr != nil {
+			err = limitErr
+			break
+		}
 		err = runUserAssetScan(os.Args[2:])
 	case "product-cpu-sync":
 		err = runProductCPUSync()
@@ -1035,7 +1039,8 @@ func runDaemon(arguments []string) error {
 				_ = telemetryStore.ObserveExternalAccessDomain(process, host)
 				return true
 			},
-			Status: networkInterceptStatus,
+			Status:               networkInterceptStatus,
+			QUICDowngradeEnabled: proxy.QUICDowngradeEnabled,
 		})
 		if interceptErr != nil {
 			// Stay in the same service and fail open when the native capture

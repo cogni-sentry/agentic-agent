@@ -99,7 +99,7 @@ func TestConcurrentRequestsEachReceiveRecognitionContext(t *testing.T) {
 	}
 }
 
-func TestSessionClassifiersAreIsolatedByMethodHostAndPath(t *testing.T) {
+func TestSessionClassifierKeepsRecognitionIndependentByRoute(t *testing.T) {
 	trackers := &localMITMSessionClassifiers{}
 	api := trackers.forRequest(http.MethodPost, "www.deepseek.com", "/v1/chat/completions", false)
 	if result, inspected := api.inspectPayload(
@@ -120,7 +120,7 @@ func TestSessionClassifiersAreIsolatedByMethodHostAndPath(t *testing.T) {
 	}
 }
 
-func TestPlainHTTPConnectionRetainsItsFirstRequestClassifier(t *testing.T) {
+func TestPlainHTTPConnectionClassifiesRepeatedPathRequestsIndependently(t *testing.T) {
 	connection := newLocalPlainMITMConnection(
 		"origin.example:80",
 		"origin.example:80",
@@ -152,8 +152,8 @@ func TestPlainHTTPConnectionRetainsItsFirstRequestClassifier(t *testing.T) {
 		"application/json",
 		"origin.example",
 	)
-	if second != first || !inspected || result.Class != aitraffic.ClassAI {
-		t.Fatalf("second plain HTTP request reused=%v result=%#v inspected=%v", second == first, result, inspected)
+	if !inspected || result.Class != aitraffic.ClassAI {
+		t.Fatalf("second plain HTTP request result=%#v inspected=%v", result, inspected)
 	}
 }
 

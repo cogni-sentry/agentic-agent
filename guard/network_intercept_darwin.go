@@ -52,6 +52,7 @@ type platformNetworkInterceptConfig struct {
 	CertificateBypass           *transparent.CertificateBypass
 	ExternalAccessBlocked       func(telemetry.ProcessInfo, string) bool
 	Status                      func(telemetry.NetworkInterceptSnapshot)
+	QUICDowngradeEnabled        func() bool
 }
 
 func defaultNetworkInterceptMode() string {
@@ -235,12 +236,13 @@ func startPlatformNetworkIntercept(
 		default:
 		}
 	}
+	stateResolver := &pfuid.CachedPFStateResolver{TTL: 100 * time.Millisecond}
 	bridge, err := transparent.NewBridge(transparent.BridgeConfig{
 		GuardSocket:            config.GuardSocket,
 		IsLocalProxyEndpoint:   localProxyRegistry.Matches,
 		IsLocalProxyProcess:    darwinLocalProxyProcessMatcher(ctx, localProxyRegistry.Snapshot),
 		IsLocalProxyConnection: darwinLocalProxyConnectionMatcher(ctx, localProxyRegistry.Snapshot),
-		Resolver:               &pfuid.CachedPFStateResolver{TTL: 100 * time.Millisecond},
+		Resolver:               stateResolver,
 		PolicyResolver:         policyClient,
 		DirectDialContext:      platformOriginRelayDialer,
 		BypassOnPolicyError:    true,
@@ -249,8 +251,12 @@ func startPlatformNetworkIntercept(
 		DirectSourcePortMin:    protocol.GuardDirectSourcePortMin,
 		DirectSourcePortMax:    protocol.GuardDirectSourcePortMax,
 		CertificateBypass:      config.CertificateBypass,
-		ExternalAccessBlocked:  config.ExternalAccessBlocked,
-		Telemetry:              config.Store,
+		NonAIBypass: func(process telemetry.ProcessInfo, host string, port int) bool {
+			return config.Store != nil &&
+				config.Store.NonAIBypassAllowed(process, host, port)
+		},
+		ExternalAccessBlocked: config.ExternalAccessBlocked,
+		Telemetry:             config.Store,
 		OnNetworkFailure: func(reason string) {
 			notifyNetworkFailure(reason)
 		},
@@ -265,8 +271,13 @@ func startPlatformNetworkIntercept(
 		managementAddresses, guardEgressSources, localProxyEndpoints, vpnInterfaces, vpnControlEndpoints []string,
 		vpnNATAddress string,
 	) (string, error) {
+		downgradeQUIC := false
+		if config.QUICDowngradeEnabled != nil {
+			downgradeQUIC = config.QUICDowngradeEnabled()
+		}
 		return pfuid.RenderRules(pfuid.RuleConfig{
 			RedirectPort:         redirectPort,
+			DowngradeQUIC:        downgradeQUIC,
 			RedirectIPv4:         redirectHost,
 			AllUsers:             true,
 			EnableIPv6:           config.EnableIPv6,

@@ -328,6 +328,7 @@ func TestDashboardEntryUsesHashedDesktopBundle(t *testing.T) {
 
 type fakeController struct {
 	enabled       bool
+	quicEnabled   bool
 	checkErr      error
 	closed        string
 	processPolicy string
@@ -341,8 +342,12 @@ type fakeController struct {
 	reproxyPolicy string
 }
 
-func (controller *fakeController) TrafficEnabled() bool               { return controller.enabled }
-func (controller *fakeController) SetTrafficEnabled(enabled bool)     { controller.enabled = enabled }
+func (controller *fakeController) TrafficEnabled() bool           { return controller.enabled }
+func (controller *fakeController) SetTrafficEnabled(enabled bool) { controller.enabled = enabled }
+func (controller *fakeController) QUICDowngradeEnabled() bool     { return controller.quicEnabled }
+func (controller *fakeController) SetQUICDowngradeEnabled(enabled bool) {
+	controller.quicEnabled = enabled
+}
 func (controller *fakeController) CheckGateway(context.Context) error { return controller.checkErr }
 func (controller *fakeController) CloseSession(id string) bool {
 	controller.closed = id
@@ -370,7 +375,9 @@ func (controller *fakeController) ReapplyExistingConnections(_ context.Context, 
 
 func TestControlEndpointsRequireTokenAndMutateProxy(t *testing.T) {
 	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
-	controller := &fakeController{enabled: true, checkErr: errors.New("offline")}
+	controller := &fakeController{
+		enabled: true, quicEnabled: true, checkErr: errors.New("offline"),
+	}
 	server := NewServer(store, 1, controller)
 
 	request := httptest.NewRequest(http.MethodPut, "/api/proxy", strings.NewReader(`{"enabled":false}`))
@@ -380,6 +387,36 @@ func TestControlEndpointsRequireTokenAndMutateProxy(t *testing.T) {
 	server.Handler().ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusOK || controller.enabled {
 		t.Fatalf("status = %d enabled = %v", recorder.Code, controller.enabled)
+	}
+
+	request = httptest.NewRequest(
+		http.MethodPut, "/api/quic-downgrade", strings.NewReader(`{"enabled":false}`),
+	)
+	request.Header.Set("X-AgenticGuard-UI-Token", server.token)
+	request.Header.Set("Content-Type", "application/json")
+	recorder = httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK || controller.quicEnabled {
+		t.Fatalf("QUIC downgrade status = %d enabled = %v", recorder.Code, controller.quicEnabled)
+	}
+
+	request = httptest.NewRequest(
+		http.MethodPut,
+		"/api/non-ai-bypass",
+		strings.NewReader(`{"rules":[{"app_id":"com.example.agent","host":"telemetry.example.com","port":443,"enabled":true}]}`),
+	)
+	request.Header.Set("X-AgenticGuard-UI-Token", server.token)
+	request.Header.Set("Content-Type", "application/json")
+	recorder = httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK ||
+		len(store.LocalNonAIBypassRules()) != 1 ||
+		store.LocalNonAIBypassRules()[0].Host != "telemetry.example.com" {
+		t.Fatalf(
+			"non-AI bypass status = %d body = %s",
+			recorder.Code,
+			recorder.Body.String(),
+		)
 	}
 
 	request = httptest.NewRequest(http.MethodPost, "/api/gateway/check", nil)
@@ -426,6 +463,38 @@ func TestControlEndpointsRequireTokenAndMutateProxy(t *testing.T) {
 		!strings.Contains(recorder.Body.String(), `"unsupported":1`) ||
 		controller.reproxyPolicy != "chrome" {
 		t.Fatalf("reproxy status = %d policy = %q body = %s", recorder.Code, controller.reproxyPolicy, recorder.Body.String())
+	}
+}
+
+func TestControlStatusIsLightweightAndReportsWatchdogState(t *testing.T) {
+	store := telemetry.NewStore(42, time.Now(), "", "", "", "", nil)
+	store.SetNetworkIntercept(telemetry.NetworkInterceptSnapshot{
+		Configured: true, Ready: true, State: "ready",
+	})
+	store.SetLocalMITMHealth(telemetry.LocalMITMHealthSnapshot{Ready: true})
+	controller := &fakeController{
+		enabled: true, quicEnabled: true,
+	}
+	server := NewServer(store, 42, controller)
+	recorder := httptest.NewRecorder()
+	server.Handler().ServeHTTP(
+		recorder,
+		httptest.NewRequest(http.MethodGet, "/api/control-status", nil),
+	)
+	var status controlStatus
+	if err := json.Unmarshal(recorder.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if recorder.Code != http.StatusOK ||
+		!status.NetworkInterceptConfigured ||
+		!status.NetworkInterceptReady ||
+		!status.LocalMITMReady ||
+		!status.GuardReady {
+		t.Fatalf("control status = %d %#v", recorder.Code, status)
+	}
+	if strings.Contains(recorder.Body.String(), `"assets"`) ||
+		strings.Contains(recorder.Body.String(), `"sessions"`) {
+		t.Fatalf("lightweight status included dashboard snapshot data: %s", recorder.Body.String())
 	}
 }
 

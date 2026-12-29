@@ -574,6 +574,7 @@ export type Snapshot = {
     pid: number;
     ready: boolean;
     proxy_enabled: boolean;
+    quic_downgrade_enabled?: boolean;
     started_at: string;
     uptime_ms: number;
     listen?: string;

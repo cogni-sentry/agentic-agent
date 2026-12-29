@@ -11,6 +11,7 @@ import (
 )
 
 type platformNetworkInterceptConfig struct {
+	QUICDowngradeEnabled        func() bool
 	GuardSocket                 string
 	ListenAddress               string
 	LocalProxyListenAddress     string

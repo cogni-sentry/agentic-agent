@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"agentic-agent/internal/proxypolicy"
 )
 
 func TestSQLitePersistsSessionsPoliciesAndRuntimeState(t *testing.T) {
@@ -27,6 +29,13 @@ func TestSQLitePersistsSessionsPoliciesAndRuntimeState(t *testing.T) {
 	}
 	store.ConfigureProcessPolicy([]string{"/Applications/Test.app/"}, nil, true)
 	store.SetProxyEnabled(false)
+	store.SetQUICDowngradeEnabled(false)
+	if _, err := store.SetLocalNonAIBypassRules([]proxypolicy.NonAIBypassRule{{
+		AppID: "com.example.agent", Host: "telemetry.example.com",
+		Port: 443, Enabled: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
 	store.Begin(BeginOptions{
 		ID:          "persisted",
 		Mode:        "pf_uid",
@@ -80,6 +89,16 @@ func TestSQLitePersistsSessionsPoliciesAndRuntimeState(t *testing.T) {
 	snapshot := restored.Snapshot(ResourceSnapshot{})
 	if snapshot.Guard.ProxyEnabled {
 		t.Fatal("runtime proxy state was not restored")
+	}
+	if snapshot.Guard.QUICDowngradeEnabled {
+		t.Fatal("runtime QUIC downgrade state was not restored")
+	}
+	if !restored.NonAIBypassAllowed(
+		ProcessInfo{AppID: "com.example.agent"},
+		"telemetry.example.com",
+		443,
+	) {
+		t.Fatal("non-AI bypass whitelist was not restored")
 	}
 	if len(snapshot.Sessions) != 1 || snapshot.Sessions[0].ID != "persisted" || snapshot.Sessions[0].Route != "gateway" {
 		t.Fatalf("sessions = %#v", snapshot.Sessions)

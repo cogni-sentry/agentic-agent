@@ -87,6 +87,102 @@ func ParseTCP(packet []byte) (Packet, error) {
 	}
 }
 
+// ParseUDP decodes an IPv4 or IPv6 packet carrying an unfragmented UDP
+// datagram. Packet.TCPOffset is reused as the transport-header offset.
+func ParseUDP(packet []byte) (Packet, error) {
+	if len(packet) < 20 {
+		return Packet{}, errors.New("packet is shorter than an IPv4 header")
+	}
+	switch packet[0] >> 4 {
+	case 4:
+		headerLength := int(packet[0]&0x0f) * 4
+		if headerLength < 20 || len(packet) < headerLength+8 || packet[9] != 17 {
+			return Packet{}, errors.New("packet is not IPv4/UDP")
+		}
+		if binary.BigEndian.Uint16(packet[6:8])&0x3fff != 0 {
+			return Packet{}, errors.New("fragmented UDP packet cannot be reflected")
+		}
+		return Packet{
+			Source:     netip.AddrFrom4([4]byte(packet[12:16])),
+			Dest:       netip.AddrFrom4([4]byte(packet[16:20])),
+			SourcePort: binary.BigEndian.Uint16(packet[headerLength : headerLength+2]),
+			DestPort:   binary.BigEndian.Uint16(packet[headerLength+2 : headerLength+4]),
+			TCPOffset:  headerLength,
+		}, nil
+	case 6:
+		return parseIPv6UDP(packet)
+	default:
+		return Packet{}, errors.New("packet is not IPv4 or IPv6")
+	}
+}
+
+// RejectUDPWithICMP builds the inbound ICMP port-unreachable response that
+// causes a connected UDP socket to fail promptly and lets the application
+// retry its HTTPS operation over TCP/TLS.
+func RejectUDPWithICMP(packet []byte, address *Address) ([]byte, error) {
+	decoded, err := ParseUDP(packet)
+	if err != nil {
+		return nil, err
+	}
+	if decoded.DestPort != 443 {
+		return nil, errors.New("ICMP rejection is limited to UDP/443")
+	}
+	response, err := BuildICMPPortUnreachable(packet)
+	if err != nil {
+		return nil, err
+	}
+	if address != nil {
+		address.setInbound()
+		if decoded.IPv6 {
+			address.Flags |= flagIPv6
+		} else {
+			address.Flags &^= flagIPv6
+		}
+	}
+	return response, nil
+}
+
+func parseIPv6UDP(packet []byte) (Packet, error) {
+	if len(packet) < 48 {
+		return Packet{}, errors.New("packet is shorter than an IPv6/UDP header")
+	}
+	nextHeader := packet[6]
+	offset := 40
+	for {
+		switch nextHeader {
+		case 0, 43, 44, 60:
+			if len(packet) < offset+8 {
+				return Packet{}, errors.New("truncated IPv6 extension header")
+			}
+			if nextHeader == 44 && binary.BigEndian.Uint16(packet[offset+2:offset+4])&0xfff8 != 0 {
+				return Packet{}, errors.New("fragmented UDP packet cannot be reflected")
+			}
+			length := int(packet[offset+1])*8 + 8
+			nextHeader = packet[offset]
+			offset += length
+		case 51:
+			if len(packet) < offset+8 {
+				return Packet{}, errors.New("truncated IPv6 authentication header")
+			}
+			length := (int(packet[offset+1]) + 2) * 4
+			nextHeader = packet[offset]
+			offset += length
+		default:
+			if nextHeader != 17 || len(packet) < offset+8 {
+				return Packet{}, errors.New("packet is not IPv6/UDP")
+			}
+			return Packet{
+				IPv6:       true,
+				Source:     netip.AddrFrom16([16]byte(packet[8:24])),
+				Dest:       netip.AddrFrom16([16]byte(packet[24:40])),
+				SourcePort: binary.BigEndian.Uint16(packet[offset : offset+2]),
+				DestPort:   binary.BigEndian.Uint16(packet[offset+2 : offset+4]),
+				TCPOffset:  offset,
+			}, nil
+		}
+	}
+}
+
 func parseIPv4TCP(packet []byte) (Packet, error) {
 	headerLength := int(packet[0]&0x0f) * 4
 	if headerLength < 20 || len(packet) < headerLength+20 {

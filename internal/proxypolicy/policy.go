@@ -60,21 +60,40 @@ type LearnedTrafficTarget struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 }
 
+// NonAIBypassRule is an explicit operator allowlist for a dedicated, non-AI
+// destination. It is intentionally scoped to an application identity and an
+// exact host:port; provider domains are never inferred or bypassed globally.
+type NonAIBypassRule struct {
+	AppID       string `json:"app_id,omitempty"`
+	ProcessPath string `json:"process_path,omitempty"`
+	Host        string `json:"host"`
+	Port        int    `json:"port,omitempty"`
+	Enabled     bool   `json:"enabled"`
+}
+
 type Policy struct {
 	Configured            bool                   `json:"configured"`
 	TrafficEnabled        bool                   `json:"traffic_enabled"`
 	RuntimeCaptureEnabled bool                   `json:"runtime_capture_enabled"`
+	DowngradeQUIC         *bool                  `json:"quic_downgrade_enabled,omitempty"`
 	SyncIntervalSeconds   int                    `json:"sync_interval_seconds"`
 	Domains               []DomainRule           `json:"domains"`
 	Processes             []ProcessRule          `json:"processes"`
 	PrivateNetworks       []string               `json:"private_networks,omitempty"`
 	Assets                []AssetRule            `json:"assets,omitempty"`
 	AssetDefaultAction    string                 `json:"asset_default_action,omitempty"`
+	NonAIBypassRules      []NonAIBypassRule      `json:"non_ai_bypass_rules,omitempty"`
 	ProcessProofRules     []ProcessProofRule     `json:"process_proof_rules,omitempty"`
 	LearnedTrafficTargets []LearnedTrafficTarget `json:"learned_traffic_targets,omitempty"`
 	ExternalAccess        ExternalAccessPolicy   `json:"external_access"`
 	Revision              string                 `json:"revision,omitempty"`
 	UpdatedAt             time.Time              `json:"updated_at,omitempty"`
+}
+
+// QUICDowngradeEnabled keeps missing legacy policy fields compatible with the
+// product default: force compatible clients from QUIC to TCP/TLS.
+func (policy Policy) QUICDowngradeEnabled() bool {
+	return policy.DowngradeQUIC == nil || *policy.DowngradeQUIC
 }
 
 func Normalize(policy Policy, now time.Time) (Policy, error) {
@@ -100,6 +119,10 @@ func Normalize(policy Policy, now time.Time) (Policy, error) {
 	}
 	if len(policy.Domains) > 1000 || len(policy.Processes) > 1000 {
 		return Policy{}, errors.New("proxy policy exceeds the 1000-rule limit")
+	}
+	if policy.DowngradeQUIC == nil {
+		enabled := true
+		policy.DowngradeQUIC = &enabled
 	}
 	domains := make(map[string]DomainRule, len(policy.Domains))
 	for _, rule := range policy.Domains {
@@ -154,6 +177,11 @@ func Normalize(policy Policy, now time.Time) (Policy, error) {
 		return Policy{}, err
 	}
 	policy.Assets = assets
+	nonAIBypassRules, err := NormalizeNonAIBypassRules(policy.NonAIBypassRules)
+	if err != nil {
+		return Policy{}, err
+	}
+	policy.NonAIBypassRules = nonAIBypassRules
 	rules, err := normalizeProcessProofRules(policy.ProcessProofRules)
 	if err != nil {
 		return Policy{}, err
@@ -170,6 +198,75 @@ func Normalize(policy Policy, now time.Time) (Policy, error) {
 	}
 	policy.ExternalAccess = externalAccess
 	return finalizePolicy(policy, now)
+}
+
+func NormalizeNonAIBypassRules(rules []NonAIBypassRule) ([]NonAIBypassRule, error) {
+	if len(rules) > 500 {
+		return nil, errors.New("non-AI bypass whitelist exceeds the 500-rule limit")
+	}
+	result := make([]NonAIBypassRule, 0, len(rules))
+	seen := make(map[string]struct{}, len(rules))
+	for _, rule := range rules {
+		rule.AppID = strings.TrimSpace(rule.AppID)
+		rule.ProcessPath = CanonicalProcessPath(rule.ProcessPath)
+		rule.Host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rule.Host), "."))
+		if rule.AppID == "" && rule.ProcessPath == "" {
+			return nil, errors.New("non-AI bypass rule requires app_id or process_path")
+		}
+		if rule.Host == "" || strings.ContainsAny(rule.Host, "*:/[]") {
+			return nil, fmt.Errorf("non-AI bypass rule requires an exact host, got %q", rule.Host)
+		}
+		if rule.Port == 0 {
+			rule.Port = 443
+		}
+		if rule.Port < 1 || rule.Port > 65535 {
+			return nil, fmt.Errorf("non-AI bypass rule port %d is invalid", rule.Port)
+		}
+		key := strings.ToLower(rule.AppID) + "\x00" + rule.ProcessPath + "\x00" +
+			rule.Host + "\x00" + strconv.Itoa(rule.Port)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, rule)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return strings.ToLower(result[i].AppID)+"\x00"+result[i].ProcessPath+
+			"\x00"+result[i].Host+"\x00"+strconv.Itoa(result[i].Port) <
+			strings.ToLower(result[j].AppID)+"\x00"+result[j].ProcessPath+
+				"\x00"+result[j].Host+"\x00"+strconv.Itoa(result[j].Port)
+	})
+	return result, nil
+}
+
+// NonAIBypassDecision matches exact operator allowlist entries. Matching a
+// process path covers a signed application bundle's helper processes only when
+// the operator explicitly supplied that bundle path.
+func NonAIBypassDecision(
+	rules []NonAIBypassRule,
+	appID string,
+	processPath string,
+	host string,
+	port int,
+) bool {
+	appID = strings.ToLower(strings.TrimSpace(appID))
+	processPath = CanonicalProcessPath(processPath)
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	for _, rule := range rules {
+		if !rule.Enabled || rule.Host != host ||
+			(rule.Port != 0 && rule.Port != port) {
+			continue
+		}
+		if rule.AppID != "" && strings.EqualFold(rule.AppID, appID) {
+			return true
+		}
+		if rule.ProcessPath != "" && processPath != "" &&
+			(processPath == rule.ProcessPath ||
+				strings.HasPrefix(processPath, rule.ProcessPath+"/")) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeLearnedTrafficTargets(

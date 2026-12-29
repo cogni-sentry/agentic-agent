@@ -59,6 +59,37 @@ func TestRenderRulesInterceptsNonLoopbackTCPAndExemptsRecursion(t *testing.T) {
 	}
 }
 
+func TestRenderRulesDowngradesQUICWithICMPPortUnreachable(t *testing.T) {
+	rules, err := RenderRules(RuleConfig{
+		RedirectPort:  18082,
+		DowngradeQUIC: true,
+		AllUsers:      true,
+		EnableIPv6:    true,
+		RedirectIPv4:  "127.0.0.2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{
+		"block return-icmp(port-unr) out quick inet proto udp from any to ! 127.0.0.0/8 port 443",
+		"block return-icmp6(port-unr) out quick inet6 proto udp from any to ! ::1 port 443",
+	} {
+		if !strings.Contains(rules, expected) {
+			t.Fatalf("QUIC downgrade PF rules missing %q:\n%s", expected, rules)
+		}
+	}
+	for _, forbidden := range []string{
+		"rdr pass on lo0 inet proto udp",
+		"rdr pass on lo0 inet6 proto udp",
+		"route-to lo0 inet proto udp",
+		"route-to (lo0 ::1) inet6 proto udp",
+	} {
+		if strings.Contains(rules, forbidden) {
+			t.Fatalf("QUIC downgrade rules still redirect UDP via %q:\n%s", forbidden, rules)
+		}
+	}
+}
+
 func TestRenderRulesRejectsProcessScopedPFCapture(t *testing.T) {
 	if _, err := RenderRules(RuleConfig{
 		RedirectPort: 18082,
@@ -122,6 +153,7 @@ func TestRenderRulesPassesNonLLMPortsBeforeRouting(t *testing.T) {
 func TestRenderRulesOrdersManagementBypassBeforeCatchAll(t *testing.T) {
 	rules, err := RenderRules(RuleConfig{
 		RedirectPort:        18082,
+		DowngradeQUIC:       true,
 		AllUsers:            true,
 		EnableIPv6:          true,
 		ManagementAddresses: []string{"198.51.100.92", "2001:db8::1"},

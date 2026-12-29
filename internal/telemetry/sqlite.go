@@ -804,12 +804,16 @@ func scanSessionRow(scanner sqlRowScanner, extra ...any) (*Session, error) {
 	return session, nil
 }
 
-const saveSessionSQL = `INSERT INTO sessions (
+const (
+	saveSessionBatchSize     = 32
+	saveSessionArgumentCount = 23
+	saveSessionInsertSQL     = `INSERT INTO sessions (
 	id, mode, route, protocol, state, source, destination,
 	guard_endpoint, process_json, method, host, path, status_code,
 	request_bytes, response_bytes, classification_json, ai_content_json, latency_ms,
 	started_at, updated_at, ended_at, duration_ms, error
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES `
+	saveSessionConflictSQL = `
 ON CONFLICT(id) DO UPDATE SET
 	mode=excluded.mode, route=excluded.route, protocol=excluded.protocol,
 	state=excluded.state, source=excluded.source, destination=excluded.destination,
@@ -827,6 +831,26 @@ ON CONFLICT(id) DO UPDATE SET
 	started_at=excluded.started_at,
 	updated_at=excluded.updated_at, ended_at=excluded.ended_at,
 	duration_ms=excluded.duration_ms, error=excluded.error`
+	saveSessionPlaceholderSQL = `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+)
+
+func saveSessionsSQL(rows int) string {
+	if rows <= 0 {
+		return ""
+	}
+	var builder strings.Builder
+	builder.Grow(len(saveSessionInsertSQL) + len(saveSessionConflictSQL) +
+		rows*(len(saveSessionPlaceholderSQL)+2))
+	builder.WriteString(saveSessionInsertSQL)
+	for row := 0; row < rows; row++ {
+		if row > 0 {
+			builder.WriteByte(',')
+		}
+		builder.WriteString(saveSessionPlaceholderSQL)
+	}
+	builder.WriteString(saveSessionConflictSQL)
+	return builder.String()
+}
 
 func prepareSessionForStorage(session *Session) (*Session, []any, error) {
 	normalized := *session
@@ -923,28 +947,29 @@ func (store *SQLiteDB) SaveSessions(sessions []*Session) error {
 		return fmt.Errorf("begin session batch: %w", err)
 	}
 	defer transaction.Rollback()
-	statement, err := transaction.Prepare(saveSessionSQL)
-	if err != nil {
-		return fmt.Errorf("prepare session batch: %w", err)
-	}
 	saved := make([]*Session, 0, len(sessions))
-	for _, session := range sessions {
-		if session == nil {
+	for start := 0; start < len(sessions); start += saveSessionBatchSize {
+		end := min(start+saveSessionBatchSize, len(sessions))
+		arguments := make([]any, 0, (end-start)*saveSessionArgumentCount)
+		rows := 0
+		for _, session := range sessions[start:end] {
+			if session == nil {
+				continue
+			}
+			normalized, sessionArguments, prepareErr := prepareSessionForStorage(session)
+			if prepareErr != nil {
+				return prepareErr
+			}
+			arguments = append(arguments, sessionArguments...)
+			saved = append(saved, normalized)
+			rows++
+		}
+		if rows == 0 {
 			continue
 		}
-		normalized, arguments, prepareErr := prepareSessionForStorage(session)
-		if prepareErr != nil {
-			_ = statement.Close()
-			return prepareErr
-		}
-		if _, execErr := statement.Exec(arguments...); execErr != nil {
-			_ = statement.Close()
+		if _, execErr := transaction.Exec(saveSessionsSQL(rows), arguments...); execErr != nil {
 			return fmt.Errorf("save session batch: %w", execErr)
 		}
-		saved = append(saved, normalized)
-	}
-	if err := statement.Close(); err != nil {
-		return fmt.Errorf("close session batch: %w", err)
 	}
 	if store.analytics != nil {
 		if err := markAnalyticsReconcileNeeded(transaction); err != nil {
@@ -1324,6 +1349,84 @@ func (store *SQLiteDB) LoadProxyEnabled() (bool, bool, error) {
 		return false, false, err
 	}
 	return value == "true", true, nil
+}
+
+func (store *SQLiteDB) SaveQUICDowngradeEnabled(enabled bool) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	_, err := store.db.Exec(
+		`INSERT INTO runtime_state(key, value, updated_at)
+		 VALUES ('quic_downgrade_enabled', ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET
+		     value=excluded.value, updated_at=excluded.updated_at`,
+		fmt.Sprintf("%t", enabled),
+		time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (store *SQLiteDB) LoadQUICDowngradeEnabled() (bool, bool, error) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	var value string
+	err := store.db.QueryRow(
+		`SELECT value FROM runtime_state WHERE key='quic_downgrade_enabled'`,
+	).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return value == "true", true, nil
+}
+
+func (store *SQLiteDB) SaveNonAIBypassRules(
+	rules []proxypolicy.NonAIBypassRule,
+) error {
+	encoded, err := json.Marshal(rules)
+	if err != nil {
+		return err
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	_, err = store.db.Exec(
+		`INSERT INTO runtime_state(key, value, updated_at)
+		 VALUES ('non_ai_bypass_rules', ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET
+		     value=excluded.value, updated_at=excluded.updated_at`,
+		string(encoded),
+		time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (store *SQLiteDB) LoadNonAIBypassRules() (
+	[]proxypolicy.NonAIBypassRule,
+	bool,
+	error,
+) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	var value string
+	err := store.db.QueryRow(
+		`SELECT value FROM runtime_state WHERE key='non_ai_bypass_rules'`,
+	).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var rules []proxypolicy.NonAIBypassRule
+	if err := json.Unmarshal([]byte(value), &rules); err != nil {
+		return nil, false, err
+	}
+	normalized, err := proxypolicy.NormalizeNonAIBypassRules(rules)
+	if err != nil {
+		return nil, false, err
+	}
+	return normalized, true, nil
 }
 
 func (store *SQLiteDB) SaveExternalAccessPolicy(payload []byte, updatedAt time.Time) error {

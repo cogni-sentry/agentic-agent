@@ -64,11 +64,11 @@ cat >"$WORK/fake-curl" <<'EOF'
 if [[ -n "${AGENTICGUARD_FAKE_CURL_LOG:-}" ]]; then
     printf '%s\n' "$*" >>"$AGENTICGUARD_FAKE_CURL_LOG"
 fi
-if [[ "$*" == *"/api/snapshot"* ]]; then
+if [[ "$*" == *"/api/control-status"* ]]; then
     if grep -Fxq -- "--network-intercept-capture=true" "${AGENTICGUARD_FAKE_ARGS:-/dev/null}"; then
-        printf '{"network_intercept":{"configured":true,"state":"ready"}}\n'
+        printf '{"network_intercept_configured":true,"network_intercept_ready":true}\n'
     else
-        printf '{"network_intercept":{"configured":false,"state":"stopped"}}\n'
+        printf '{"network_intercept_configured":false,"network_intercept_ready":false}\n'
     fi
     exit 0
 fi
@@ -338,6 +338,7 @@ export AGENTICGUARD_NETWORK_FENCE_PLIST="$WORK/com.agenticguard.network-fence.pl
 export AGENTICGUARD_FAKE_LAUNCHCTL_LOG="$WORK/launchctl.log"
 export AGENTICGUARD_CONTROL_ALLOW_NONROOT=true
 export AGENTICGUARD_GUARD_HEALTH_FAILURE_THRESHOLD=1
+export AGENTICGUARD_RESTART_LOOP_WINDOW_SECONDS=0
 export AGENTICGUARD_FAKE_DESKTOP_RUNNING=false
 export AGENTICGUARD_PFCTL="$WORK/fake-pfctl"
 export AGENTICGUARD_IFCONFIG="$WORK/fake-ifconfig"
@@ -523,6 +524,23 @@ kill -0 "$recovered_pid"
 [[ -e "$AGENTICGUARD_FAKE_PF_ACTIVE_FILE" ]]
 guard_pid="$recovered_pid"
 
+# Repeated PF drift shortly after a Guard restart must back off instead of
+# killing a healthy Guard every few minutes. The 2-second watchdog can observe
+# a flapping anchor faster than a full filesystem scan or VPN transition settles.
+rm -f "$AGENTICGUARD_FAKE_PF_ACTIVE_FILE" \
+    "$WORK/runtime/network-promotion-backoff" \
+    "$WORK/runtime/network-promotion-failures"
+for _ in 1 2 3; do
+    AGENTICGUARD_RESTART_LOOP_WINDOW_SECONDS=600 "$CONTROL" recover-network \
+        >"$WORK/restart-loop-backoff.log" 2>&1
+done
+[[ "$(tr -d '[:space:]' <"$WORK/runtime/guard.pid")" == "$guard_pid" ]]
+[[ -e "$WORK/runtime/network-promotion-backoff" ]]
+grep -Fq "backing off" "$WORK/restart-loop-backoff.log"
+rm -f "$WORK/runtime/network-promotion-backoff" \
+    "$WORK/runtime/network-promotion-failures"
+touch "$AGENTICGUARD_FAKE_PF_ACTIVE_FILE"
+
 # Platform reachability is not local data-plane health. An outage must leave
 # autonomous local MITM interception and its PF rules in place.
 : >"$AGENTICGUARD_FAKE_PF_LOG"
@@ -573,7 +591,9 @@ rm -f "$WORK/runtime/guard-health-failures"
 
 : >"$AGENTICGUARD_FAKE_PF_LOG"
 touch "$AGENTICGUARD_FAKE_PF_ACTIVE_FILE"
-AGENTICGUARD_FAKE_READY=false "$CONTROL" recover-network
+AGENTICGUARD_FAKE_READY=false \
+    AGENTICGUARD_RESTART_LOOP_WINDOW_SECONDS=60 \
+    "$CONTROL" recover-network
 grep -Fq -- "-a com.apple/agenticguard-0123456789abcdef -F all" "$AGENTICGUARD_FAKE_PF_LOG"
 if grep -Fq -- "-a com.apple/agenticguard -F all" "$AGENTICGUARD_FAKE_PF_LOG"; then
     echo "controller touched a shared PF anchor while cleaning one terminal" >&2
@@ -1059,7 +1079,9 @@ guard_pid="$(tr -d '[:space:]' <"$WORK/runtime/guard.pid")"
 "$CONTROL" start
 kill -0 "$guard_pid"
 : >"$AGENTICGUARD_FAKE_PF_LOG"
-AGENTICGUARD_FAKE_READY=false "$CONTROL" recover-network
+AGENTICGUARD_FAKE_READY=false \
+    AGENTICGUARD_RESTART_LOOP_WINDOW_SECONDS=60 \
+    "$CONTROL" recover-network
 kill -0 "$guard_pid"
 grep -Fq -- "-a com.apple/agenticguard-0123456789abcdef -F all" "$AGENTICGUARD_FAKE_PF_LOG"
 "$CONTROL" stop
@@ -1128,6 +1150,7 @@ grep -Fq -- "-setsecurewebproxy Wi-Fi 127.0.0.1 18080" "$AGENTICGUARD_FAKE_NETWO
 [[ "$(sed -n '2p;3p' "$AGENTICGUARD_FAKE_NETWORKSETUP_DIR/webproxy" | tr '\n' ':')" == "127.0.0.1:18080:" ]]
 [[ "$(sed -n '2p;3p' "$AGENTICGUARD_FAKE_NETWORKSETUP_DIR/securewebproxy" | tr '\n' ':')" == "127.0.0.1:18080:" ]]
 AGENTICGUARD_FAKE_SCUTIL_USE_NETWORK_STATE=true AGENTICGUARD_FAKE_READY=false \
+    AGENTICGUARD_RESTART_LOOP_WINDOW_SECONDS=60 \
     "$CONTROL" recover-network
 [[ ! -e "$AGENTICGUARD_RUNTIME_DIR/managed-system-proxy.tsv" ]]
 [[ "$(sed -n '2p;3p' "$AGENTICGUARD_FAKE_NETWORKSETUP_DIR/webproxy" | tr '\n' ':')" == "127.0.0.1:7890:" ]]

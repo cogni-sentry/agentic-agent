@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1390,6 +1391,105 @@ func TestBridgeUsesTLSClientHelloSNIOnArbitraryPort(t *testing.T) {
 	if policy.host != "example.com" {
 		t.Fatalf("policy host = %q", policy.host)
 	}
+}
+
+func TestBridgeExplicitNonAIWhitelistPreservesRawTLSWithoutMITM(t *testing.T) {
+	certificateServer := httptest.NewUnstartedServer(http.NotFoundHandler())
+	certificateServer.StartTLS()
+	originCertificate := certificateServer.TLS.Certificates[0]
+	certificateServer.Close()
+
+	backend, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	backendPort := backend.Addr().(*net.TCPAddr).Port
+	go func() {
+		connection, acceptErr := backend.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer connection.Close()
+		tlsConnection := tls.Server(connection, &tls.Config{
+			Certificates: []tls.Certificate{originCertificate},
+			NextProtos:   []string{"http/1.1"},
+		})
+		if handshakeErr := tlsConnection.Handshake(); handshakeErr != nil {
+			return
+		}
+		payload := make([]byte, 4)
+		if _, readErr := io.ReadFull(tlsConnection, payload); readErr == nil {
+			_, _ = tlsConnection.Write(payload)
+		}
+	}()
+
+	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
+	listener, err := ListenLoopback("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	process := telemetry.ProcessInfo{
+		PID: 123, Name: "agent", Executable: "/Applications/Agent.app/Contents/MacOS/agent",
+	}
+	var whitelistCalls atomic.Int32
+	bridge, err := NewBridge(BridgeConfig{
+		GuardSocket:     filepath.Join(shortTempDir(t), "unused.sock"),
+		Resolver:        staticResolver{target: backend.Addr().String()},
+		ProcessResolver: fixedProcessResolver{process: process},
+		PolicyResolver: &fixedPolicyResolver{
+			decision: ProcessDecision{ProxyEnabled: true, Managed: true},
+		},
+		Telemetry: store,
+		NonAIBypass: func(got telemetry.ProcessInfo, host string, port int) bool {
+			whitelistCalls.Add(1)
+			return got.PID == process.PID && host == "example.com" && port == backendPort
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = bridge.Serve(ctx, listener) }()
+
+	connection, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	_ = connection.SetDeadline(time.Now().Add(5 * time.Second))
+	tlsClient := tls.Client(connection, &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         "example.com",
+		NextProtos:         []string{"http/1.1"},
+	})
+	if err := tlsClient.Handshake(); err != nil {
+		t.Fatalf("raw TLS bypass handshake: %v", err)
+	}
+	if whitelistCalls.Load() == 0 {
+		t.Fatal("whitelist callback was not reached")
+	}
+	if _, err := tlsClient.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 4)
+	if _, err := io.ReadFull(tlsClient, payload); err != nil {
+		t.Fatal(err)
+	}
+	if string(payload) != "ping" || whitelistCalls.Load() == 0 {
+		t.Fatalf("payload=%q whitelist_calls=%d", payload, whitelistCalls.Load())
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		sessions := store.Snapshot(telemetry.ResourceSnapshot{}).Sessions
+		if len(sessions) == 1 && sessions[0].Mode == "non_ai_whitelist" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("whitelist session was not recorded: %#v", store.Snapshot(telemetry.ResourceSnapshot{}).Sessions)
 }
 
 func TestBridgePreservesNativeConnectionWithoutUsableSNI(t *testing.T) {

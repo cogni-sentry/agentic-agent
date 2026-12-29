@@ -39,6 +39,37 @@ var workBuddyAIHosts = map[string]struct{}{
 	"copilot.tencent.com": {},
 }
 
+var doubaoModelAPIHosts = map[string]struct{}{
+	"api3-pc-lq.doubao.com":     {},
+	"api5-pc-lq.doubao.com":     {},
+	"api5-normal-lq.doubao.com": {},
+	"api5-normal.doubao.com":    {},
+}
+
+// classifyDoubaoAIRequest recognizes the desktop client's exact first-party
+// model transport while keeping controls, IM state, telemetry, and other APIs
+// on the provider-owned hosts visible as non-AI traffic.
+func classifyDoubaoAIRequest(request Request) aiBodyMatch {
+	if strings.ToUpper(strings.TrimSpace(request.Method)) != "POST" {
+		return aiBodyMatch{}
+	}
+	host := normalizeHost(request.Host)
+	if _, ok := doubaoModelAPIHosts[host]; !ok {
+		return aiBodyMatch{}
+	}
+	if strings.TrimRight(strings.TrimSpace(request.Path), "/") != "/chat/completion" {
+		return aiBodyMatch{}
+	}
+	if len(strings.TrimSpace(string(request.Body))) == 0 {
+		return aiBodyMatch{}
+	}
+	return aiMessageMatch(
+		"Doubao desktop model generation endpoint",
+		"host="+host+" operation=chat.completion",
+		"llm_http",
+	)
+}
+
 // classifyWorkBuddyAIRequest recognizes WorkBuddy's first-party model
 // transport. The desktop client sends gzip-compressed, OpenAI-compatible JSON
 // to an exact versioned endpoint and may first issue an empty-message prewarm

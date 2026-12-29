@@ -394,10 +394,11 @@ func CertificateSHA1(certificate *x509.Certificate) string {
 // Issuer creates short-lived target certificates signed by the gateway-owned
 // MITM CA. Certificates are cached by normalized host name or IP.
 type Issuer struct {
-	ca    *x509.Certificate
-	key   *ecdsa.PrivateKey
-	mu    sync.Mutex
-	cache map[string]*tls.Certificate
+	ca      *x509.Certificate
+	key     *ecdsa.PrivateKey
+	mu      sync.Mutex
+	cache   map[string]*tls.Certificate
+	configs map[string]*tls.Config
 }
 
 func NewIssuer(ca *x509.Certificate, key *ecdsa.PrivateKey) (*Issuer, error) {
@@ -407,13 +408,22 @@ func NewIssuer(ca *x509.Certificate, key *ecdsa.PrivateKey) (*Issuer, error) {
 	if !ca.IsCA {
 		return nil, errors.New("MITM certificate is not a CA")
 	}
-	return &Issuer{ca: ca, key: key, cache: make(map[string]*tls.Certificate)}, nil
+	return &Issuer{
+		ca: ca, key: key,
+		cache:   make(map[string]*tls.Certificate),
+		configs: make(map[string]*tls.Config),
+	}, nil
 }
 
 func (i *Issuer) TLSConfig() *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"h2", "http/1.1"},
+		// This is the terminal-local TLS leg that Guard terminates itself.
+		// Use the fast, hardware-accelerated classical key exchanges here;
+		// the separate origin connection keeps Go's default curve selection,
+		// including post-quantum-capable options, for data leaving the host.
+		CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			host := normalizeHost(hello.ServerName)
 			if host == "" || host == "<nil>" {
@@ -425,18 +435,29 @@ func (i *Issuer) TLSConfig() *tls.Config {
 }
 
 func (i *Issuer) TLSConfigForHost(fallbackHost string) (*tls.Config, error) {
-	fallback, err := i.Certificate(fallbackHost)
+	host := normalizeHost(fallbackHost)
+	fallback, err := i.Certificate(host)
 	if err != nil {
 		return nil, err
 	}
+	i.mu.Lock()
+	if config := i.configs[host]; config != nil {
+		i.mu.Unlock()
+		return config, nil
+	}
 	config := i.TLSConfig()
 	config.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		host := normalizeHost(hello.ServerName)
-		if host == "" {
+		serverName := normalizeHost(hello.ServerName)
+		if serverName == "" {
 			return fallback, nil
 		}
-		return i.Certificate(host)
+		return i.Certificate(serverName)
 	}
+	// Reusing one Config per target keeps the server's session-ticket keys
+	// stable, allowing resumed TLS connections instead of a fresh full
+	// (including post-quantum) key exchange on every browser reconnect.
+	i.configs[host] = config
+	i.mu.Unlock()
 	return config, nil
 }
 
@@ -659,7 +680,7 @@ func normalizeHost(host string) string {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	return host
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 }
 
 func fileExists(path string) bool {

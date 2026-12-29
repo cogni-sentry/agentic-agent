@@ -15,6 +15,7 @@ GUARD_HEALTH_FAILURE_THRESHOLD="${AGENTICGUARD_GUARD_HEALTH_FAILURE_THRESHOLD:-3
 NETWORK_PATH_PROBE_FILE="$RUNTIME_DIR/network-path-probe-success"
 NETWORK_PATH_PROBE_INTERVAL_SECONDS="${AGENTICGUARD_NETWORK_PATH_PROBE_INTERVAL_SECONDS:-15}"
 GUARD_RESTART_STABILITY_SECONDS="${AGENTICGUARD_RESTART_STABILITY_SECONDS:-60}"
+GUARD_RESTART_LOOP_WINDOW_SECONDS="${AGENTICGUARD_RESTART_LOOP_WINDOW_SECONDS:-600}"
 NETWORK_RECOVERY_FAILURE_THRESHOLD="${AGENTICGUARD_NETWORK_RECOVERY_FAILURE_THRESHOLD:-3}"
 PF_ANCHOR_MISSING_FILE="$RUNTIME_DIR/pf-anchor-missing"
 PF_REPAIR_THRESHOLD="${AGENTICGUARD_PF_REPAIR_THRESHOLD:-3}"
@@ -314,10 +315,10 @@ ensure_network_fence_daemon() {
 }
 
 guard_network_intercept_configured() {
-    local snapshot
-    snapshot="$("$CURL" --noproxy '*' --silent --fail --max-time 2 \
-        http://127.0.0.1:18081/api/snapshot 2>/dev/null || true)"
-    [[ "$snapshot" =~ \"network_intercept\":\{[^}]*\"configured\":true ]]
+    local status
+    status="$("$CURL" --noproxy '*' --silent --fail --max-time 2 \
+        http://127.0.0.1:18081/api/control-status 2>/dev/null || true)"
+    [[ "$status" =~ \"network_intercept_configured\":true ]]
 }
 
 agenticguard_clear_pf_rules() {
@@ -447,6 +448,15 @@ guard_recently_restarted() {
     # before that settles clears healthy rules and immediately races Guard's
     # own drift repair, producing a clear/restore loop visible as outages.
     ((now - last < GUARD_RESTART_STABILITY_SECONDS))
+}
+
+guard_in_restart_loop_window() {
+    local last now
+    [[ -r "$LAST_GUARD_START_FILE" ]] || return 1
+    last="$(/usr/bin/tr -d '[:space:]' <"$LAST_GUARD_START_FILE" 2>/dev/null || true)"
+    [[ "$last" =~ ^[0-9]+$ ]] || return 1
+    now="$(/bin/date +%s)"
+    ((now - last < GUARD_RESTART_LOOP_WINDOW_SECONDS))
 }
 
 guard_desired_running() {
@@ -1876,7 +1886,7 @@ case "${1:-}" in
             if promotion_backoff_active; then
                 exit 0
             fi
-            if guard_recently_restarted; then
+            if guard_in_restart_loop_window; then
                 record_promotion_failure
                 exit 0
             fi
@@ -1945,6 +1955,14 @@ case "${1:-}" in
                     exit 0
                 fi
                 rm -f "$PF_ANCHOR_MISSING_FILE"
+                if promotion_backoff_active; then
+                    exit 0
+                fi
+                if guard_in_restart_loop_window; then
+                    echo "Managed PF anchor is repeatedly inactive after a recent Guard restart; backing off" >&2
+                    record_promotion_failure
+                    exit 0
+                fi
                 echo "Managed PF anchor is inactive; restarting Guard interception" >&2
                 stop_managed_guards || exit 1
                 agenticguard_clear_pf_rules

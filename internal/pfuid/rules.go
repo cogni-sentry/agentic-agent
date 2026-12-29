@@ -21,6 +21,7 @@ const (
 
 type RuleConfig struct {
 	RedirectPort        int
+	DowngradeQUIC       bool
 	RedirectIPv4        string
 	AllUsers            bool
 	EnableIPv6          bool
@@ -296,7 +297,6 @@ func RenderRules(config RuleConfig) (string, error) {
 			redirectDestination6, dstPorts, config.RedirectPort,
 		)
 	}
-
 	if passPortSet != "" {
 		fmt.Fprintf(
 			&rules,
@@ -391,6 +391,23 @@ func RenderRules(config RuleConfig) (string, error) {
 			"pass out quick route-to (lo0 ::1) inet6 proto tcp from any to %s port %s\n",
 			redirectDestination6, dstPorts,
 		)
+	}
+	if config.DowngradeQUIC {
+		// QUIC is unreliable over an intercepting TCP-only proxy. Return a
+		// real ICMP port-unreachable response so compatible clients promptly
+		// retry over TCP/TLS, where the normal local MITM path can inspect it.
+		fmt.Fprintf(
+			&rules,
+			"block return-icmp(port-unr) out quick inet proto udp from any to %s port 443\n",
+			redirectDestination4,
+		)
+		if config.EnableIPv6 {
+			fmt.Fprintf(
+				&rules,
+				"block return-icmp6(port-unr) out quick inet6 proto udp from any to %s port 443\n",
+				redirectDestination6,
+			)
+		}
 	}
 	return rules.String(), nil
 }

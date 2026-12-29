@@ -1,69 +1,28 @@
 package explicit
 
 import (
-	"strings"
-	"sync"
-
 	"agentic-agent/internal/aitraffic"
 )
 
 const localMITMNonAIMatchReason = "no known large-language-model message format matched"
 
-type localMITMSessionDecision uint8
+// Recognition is intentionally independent per request: a non-AI response on
+// one route must never disable inspection of a later model call on the same
+// route. The old per-connection method/host/path classifier map therefore
+// retained state that no longer affected decisions. Keep the small API used by
+// the forwarding and WebSocket paths, but share one stateless classifier
+// instead of allocating a map entry and lock for every distinct browser URL.
+type localMITMSessionClassifier struct{}
 
-const (
-	localMITMUndecided localMITMSessionDecision = iota
-	localMITMAI
-	localMITMDirect
-)
+type localMITMSessionClassifiers struct{}
 
-// localMITMSessionClassifier allocates one independent 1 MiB recognition
-// context for every request. A non-AI result is not cached across later
-// requests: the same endpoint may carry ordinary control traffic and a model
-// call at different times.
-type localMITMSessionClassifier struct {
-	mu       sync.Mutex
-	requests int
-	bytes    int
-	active   bool
-	decision localMITMSessionDecision
-	ai       aitraffic.Result
-}
+var localMITMStatelessClassifier localMITMSessionClassifier
 
-type localMITMSessionClassifiers struct {
-	mu          sync.Mutex
-	classifiers map[string]*localMITMSessionClassifier
-}
-
-func (trackers *localMITMSessionClassifiers) forRequest(
-	method string,
-	host string,
-	path string,
-	webSocket bool,
+func (*localMITMSessionClassifiers) forRequest(
+	_, _, _ string,
+	_ bool,
 ) *localMITMSessionClassifier {
-	if trackers == nil {
-		return &localMITMSessionClassifier{}
-	}
-	parts := []string{
-		strings.ToUpper(strings.TrimSpace(method)),
-		normalizeLocalMITMHost(host),
-		strings.TrimSpace(path),
-	}
-	if webSocket {
-		parts = append(parts, "websocket")
-	}
-	key := strings.Join(parts, "\x00")
-	trackers.mu.Lock()
-	defer trackers.mu.Unlock()
-	if trackers.classifiers == nil {
-		trackers.classifiers = make(map[string]*localMITMSessionClassifier)
-	}
-	classifier := trackers.classifiers[key]
-	if classifier == nil {
-		classifier = &localMITMSessionClassifier{}
-		trackers.classifiers[key] = classifier
-	}
-	return classifier
+	return &localMITMStatelessClassifier
 }
 
 type localMITMInspectionReservation struct {
@@ -78,11 +37,8 @@ func (classifier *localMITMSessionClassifier) beginRequest() (
 	bool,
 ) {
 	if classifier == nil {
-		classifier = &localMITMSessionClassifier{}
+		classifier = &localMITMStatelessClassifier
 	}
-	classifier.mu.Lock()
-	defer classifier.mu.Unlock()
-	classifier.requests++
 	return localMITMInspectionReservation{
 		classifier: classifier,
 		reserved:   localMITMSampleBytes,
@@ -132,9 +88,6 @@ func (reservation *localMITMInspectionReservation) complete(
 	if inspected > reservation.reserved {
 		inspected = reservation.reserved
 	}
-	classifier := reservation.classifier
-	classifier.mu.Lock()
-	defer classifier.mu.Unlock()
 	if result.Class == aitraffic.ClassAI {
 		if result.Provider == "" {
 			result.Provider = host
@@ -170,12 +123,7 @@ func (classifier *localMITMSessionClassifier) inspectPayload(
 }
 
 func (classifier *localMITMSessionClassifier) streamInspectionPending() bool {
-	if classifier == nil {
-		return false
-	}
-	classifier.mu.Lock()
-	defer classifier.mu.Unlock()
-	return true
+	return classifier != nil
 }
 
 func (classifier *localMITMSessionClassifier) budgetExhaustedResult() aitraffic.Result {

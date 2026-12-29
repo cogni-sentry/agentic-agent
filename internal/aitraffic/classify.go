@@ -70,6 +70,13 @@ func Classify(request Request) Result {
 			Provider: normalizeHost(request.Host), Protocol: match.Protocol,
 		}
 	}
+	if match := classifyDoubaoAIRequest(request); match.Found {
+		return Result{
+			Class: ClassAI, Confidence: ConfidenceConfirmed,
+			Reason: match.Reason, Evidence: []string{match.Evidence},
+			Provider: normalizeHost(request.Host), Protocol: match.Protocol,
+		}
+	}
 	if match := classifyBrowserAIRequest(request); match.Found {
 		return Result{
 			Class: ClassAI, Confidence: ConfidenceConfirmed,

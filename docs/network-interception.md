@@ -4,9 +4,11 @@ Agentic Guard 使用操作系统原生网络接管后端，不依赖第三方网
 
 ## 通用流程
 
-1. 操作系统网络接管后端保留原始目标，并把符合条件的 TCP 连接送到 Guard。
+1. 操作系统网络接管后端只把符合条件的 TCP 连接送到 Guard。QUIC 降级开启时，
+   内核在 UDP/443 出站路径直接返回 ICMP Port Unreachable；Guard 不接收或回源 UDP。
 2. Guard 把连接归属到进程或 AI 资产。
-3. Guard 完成本地 TLS 终止、HTTP/H2 解析和 `ai` / `non_ai` 二态识别。AI 分类只看客户端请求方向：
+3. Guard 完成本地 TLS 终止、HTTP/1.1 或 HTTP/2 解析和 `ai` / `non_ai`
+   二态识别。AI 分类只看客户端请求方向：
    标准 `system`、`developer`、`user`、`assistant`、`model`、`tool`、`function`
    消息、等价的 OpenAI/Anthropic/Gemini/Responses/MCP/A2A 调用结构，或第一方浏览器
    AI provider 目录中的域名与已解密通用生成操作同时匹配。静态资源、登录、设置、
@@ -93,19 +95,38 @@ Provider、协议（HTTP 模型 API、MCP、A2A、Embedding、WebSocket）、进
 展示分类原因、本地路由和流量；因策略直连或客户端证书拒绝而产生的历史 bypass
 仍单独标记，但不会基于非 AI 结论缓存整台主机。
 
-## QUIC 与原生客户端覆盖
+## QUIC 降级与 TLS 接管
 
-当前 macOS PF、Linux eBPF/nftables 和 Windows WinDivert 主路径接管的是 TCP。
-原生 AI 客户端可能通过 UDP/443 使用 QUIC/HTTP3 承载模型请求，因此“看到控制接口、
-历史接口或普通 HTTPS 流量”不等于模型对话已经进入 MITM。
+Guard 不终止或回源 QUIC，而是采用内核级降级方案，让应用主动回到可检查的 TCP/TLS：
 
-Guard 不默认阻断 UDP/443，也不使用全局丢包强迫客户端改走 TCP。QUIC 无法检查时，
-业务继续沿原网络路径联网，传输状态必须如实显示，并由本地历史适配器在不重复 MITM
-内容的前提下回退。需要完整模型覆盖的终端必须启用本地 QUIC MITM；显式开启、健康检查
-失败自动恢复原网络的受管 TCP 代理只能作为受控过渡模式。
+- macOS PF 对出站 UDP/443 使用 `block return-icmp(port-unr)`，IPv6 使用
+  `return-icmp6(port-unr)`。
+- Linux nftables 在独立 filter output chain 对 UDP/443 使用
+  `reject with icmpx type port-unreachable`。
+- Windows WinDivert 丢弃匹配的出站 UDP/443，并构造带原始报文引用的 IPv4 ICMP
+  Destination Unreachable 或 IPv6 ICMPv6 Destination Unreachable 回送本机发送端。
 
-原生豆包的应用身份归并、传输状态、受管 TCP 代理、QUIC MITM 范围、实施顺序和验收门禁
-见[原生豆包 QUIC 对话覆盖整改方案](doubao-quic-coverage.md)。
+支持回退的客户端会立即把该 HTTPS 操作切换到 TCP/TLS，随后由现有 TLS MITM 检查。
+Guard 不打开 UDP 监听、不保存 QUIC 状态、不做 HTTP/3 终止或独立 QUIC 回源。QUIC
+降级默认开启，可在终端“保护设置”或管理平台的代理策略中关闭；关闭后 UDP/443 恢复
+原始路径且不再返回 ICMP。管理平台下发新策略和终端修改都会持久化并热更新规则，无需
+重启 Guard。
+
+该方案要求客户端支持从 QUIC 回退到 TCP/TLS。只提供 HTTP/3、WebTransport 或私有
+QUIC 的服务会在降级开启时不可用；可通过开关关闭。UDP/443 以外的 UDP 和 DNS 不在
+降级或 TLS 检查范围内。
+
+## 显式非 AI 白名单
+
+对明确只承载非 AI 流量的目标，管理平台代理策略和终端 `/api/non-ai-bypass` 可以
+配置白名单。规则必须同时指定应用身份（`app_id` 或 `process_path`）与精确
+`host:port`，不允许 Provider 通配符或自动域名旁路。Guard 完成有界的 TLS SNI
+探测后命中规则，保留原始 TLS 字节直连源站，不再执行本地 TLS 终止和内容分类；
+会话显示为 `mode=non_ai_whitelist`。
+
+白名单不应填写同时承载模型 API 的共享主机。例如豆包的版本化模型主机虽然也承载
+控制接口，仍不可整站加入白名单；只能用于管理员确认整台主机或端口均为非 AI 的
+专用目标。
 
 ## macOS
 
@@ -249,7 +270,8 @@ curl --proxy http://127.0.0.1:18080 \
   主机和原因，不能静默消失。同一应用身份在同一 CA 生命周期内发往该目标的所有后续
   控制连接和不同端口都必须直接走原始 TLS/TCP 回源。
 - 网络熔断不会等待管理平台恢复，优先恢复业务网络。
-- UDP、DNS 和 QUIC 当前不在 Guard HTTP/TLS 检查范围内。
+- QUIC 降级开启时，UDP/443 由 PF 直接返回 ICMP Port Unreachable；关闭时 UDP/443
+  恢复原始路径。其他 UDP 和 DNS 不在 Guard HTTP/TLS 检查范围内。
 
 macOS 可使用 `e2e/macos/isolated-network-e2e.sh` 做单目标
 验收。该脚本禁用本机代理端口发现，只捕获一个固定测试地址，验证真实 PF、

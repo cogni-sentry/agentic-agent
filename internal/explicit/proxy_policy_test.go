@@ -26,9 +26,11 @@ func TestGatewayPolicySyncAndAcknowledgement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	quicDowngrade := false
 	policy, err := proxypolicy.Normalize(proxypolicy.Policy{
 		Configured: true, TrafficEnabled: true, RuntimeCaptureEnabled: true,
-		Domains: []proxypolicy.DomainRule{{Pattern: "api.example.com", Enabled: true}},
+		DowngradeQUIC: &quicDowngrade,
+		Domains:       []proxypolicy.DomainRule{{Pattern: "api.example.com", Enabled: true}},
 		Processes: []proxypolicy.ProcessRule{{
 			Path: "/Applications/Agent.app", Enabled: true,
 		}},
@@ -109,6 +111,9 @@ func TestGatewayPolicySyncAndAcknowledgement(t *testing.T) {
 	}
 	if !proxy.localAIAuditWaitEnabled() {
 		t.Fatal("AI decision wait policy was not applied from heartbeat")
+	}
+	if proxy.QUICDowngradeEnabled() || store.QUICDowngradeEnabled() {
+		t.Fatal("gateway QUIC downgrade policy was not applied to the terminal")
 	}
 	if !store.GatewayRuntimeCaptureEnabled() {
 		t.Fatal("runtime capture policy was not applied with the proxy policy")

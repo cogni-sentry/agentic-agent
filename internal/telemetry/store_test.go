@@ -302,6 +302,30 @@ func TestSnapshotBoundsSessionsAndOmitsSkillFileCatalog(t *testing.T) {
 	}
 }
 
+func TestStorePrunesClosedSessionBatchWithoutEvictingActiveFlows(t *testing.T) {
+	store := NewStore(1, time.Now(), "", "", "", "", nil)
+	store.Begin(BeginOptions{ID: "pinned-active", Mode: "local_mitm"})
+	for index := 0; index < maxRetainedSessions+sessionPruneBatchSize+7; index++ {
+		id := fmt.Sprintf("closed-%04d", index)
+		store.Begin(BeginOptions{ID: id, Mode: "local_mitm"})
+		store.End(id, EndOptions{State: "closed"})
+	}
+	store.mu.RLock()
+	retained := len(store.sessions)
+	_, activePresent := store.sessions["pinned-active"]
+	_, newestPresent := store.sessions[fmt.Sprintf("closed-%04d", maxRetainedSessions+sessionPruneBatchSize+6)]
+	store.mu.RUnlock()
+	if retained > maxRetainedSessions {
+		t.Fatalf("retained sessions = %d, want at most %d", retained, maxRetainedSessions)
+	}
+	if !activePresent {
+		t.Fatal("active flow was evicted by closed-session pruning")
+	}
+	if !newestPresent {
+		t.Fatal("newest closed flow was evicted by closed-session pruning")
+	}
+}
+
 func TestStoreTracksHeartbeatFailures(t *testing.T) {
 	store := NewStore(1, time.Now(), "", "", "", "", nil)
 	store.RecordHeartbeat(errors.New("gateway unavailable"), 25*time.Millisecond)

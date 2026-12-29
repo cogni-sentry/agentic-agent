@@ -46,12 +46,21 @@ const (
 	localMITMRequestCaptureBytes = 8 << 20
 	localMITMResponseSampleBytes = 1 << 20
 	localMITMResponseDecodeBytes = 1 << 20
+	localMITMHTTP2FrameSize      = 256 << 10
+	localMITMHTTP2StreamWindow   = 1 << 20
+	localMITMHTTP2ConnWindow     = 2 << 20
 	// A loopback VPN/enterprise proxy can accept an HTTP request and then stop
 	// responding. Bound only idempotent requests so a stuck local route can
 	// fall back to a directly reachable origin instead of leaving pages loading.
 	localOriginProxySafeHeaderTimeout = 3 * time.Second
 	localOriginDirectBypassFailureTTL = 5 * time.Minute
 )
+
+var localMITMResponseCopyBuffers = sync.Pool{
+	New: func() any {
+		return make([]byte, 32<<10)
+	},
+}
 
 type terminalCertificateIssuer interface {
 	TLSConfigForHost(host string) (*tls.Config, error)
@@ -61,6 +70,7 @@ type localMITMConnection struct {
 	target      string
 	destination string
 	source      string
+	mode        string
 	process     telemetry.ProcessInfo
 	origin      *localMITMOriginState
 	classifier  *localMITMSessionClassifier
@@ -120,6 +130,7 @@ type localMITMForwardContext struct {
 }
 
 type originalUpstreamProxyContextKey struct{}
+type localMITMOriginRoundTripperContextKey struct{}
 
 func withOriginalUpstreamProxy(
 	ctx context.Context,
@@ -147,9 +158,14 @@ func originalUpstreamProxy(ctx context.Context) string {
 
 func newLocalOriginTransport() *http.Transport {
 	return &http.Transport{
-		Proxy:                 nil,
-		ForceAttemptHTTP2:     true,
-		DisableCompression:    true,
+		Proxy:              nil,
+		ForceAttemptHTTP2:  true,
+		DisableCompression: true,
+		HTTP2: &http.HTTP2Config{
+			MaxReadFrameSize:              localMITMHTTP2FrameSize,
+			MaxReceiveBufferPerStream:     localMITMHTTP2StreamWindow,
+			MaxReceiveBufferPerConnection: localMITMHTTP2ConnWindow,
+		},
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
@@ -690,8 +706,11 @@ func (p *Proxy) serveLocalMITMHTTP2(
 	meta localMITMConnection,
 ) {
 	server := &http2.Server{
-		MaxConcurrentStreams: 256,
-		IdleTimeout:          2 * time.Minute,
+		MaxConcurrentStreams:         256,
+		MaxReadFrameSize:             localMITMHTTP2FrameSize,
+		MaxUploadBufferPerConnection: localMITMHTTP2ConnWindow,
+		MaxUploadBufferPerStream:     localMITMHTTP2StreamWindow,
+		IdleTimeout:                  2 * time.Minute,
 	}
 	server.ServeConn(connection, &http2.ServeConnOpts{
 		Context: ctx,
@@ -710,14 +729,31 @@ func (p *Proxy) serveLocalMITMHTTP2(
 				}
 			}
 			writer.WriteHeader(response.StatusCode)
-			_, _ = copyLocalMITMResponse(writer, response.Body)
+			// Flushing after every read is required for streaming bodies whose
+			// end is not known in advance (SSE and similar protocols). For a
+			// fixed-length non-streaming response it only creates extra
+			// HTTP/2 DATA frames and TLS/socket writes.
+			flushEveryRead := localMITMResponseFlushEveryRead(response)
+			_, _ = copyLocalMITMResponse(writer, response.Body, flushEveryRead)
 		}),
 	})
 }
 
-func copyLocalMITMResponse(writer http.ResponseWriter, body io.Reader) (int64, error) {
+func localMITMResponseFlushEveryRead(response *http.Response) bool {
+	if response == nil {
+		return true
+	}
+	return response.ContentLength < 0 ||
+		strings.HasPrefix(
+			strings.ToLower(strings.TrimSpace(response.Header.Get("Content-Type"))),
+			"text/event-stream",
+		)
+}
+
+func copyLocalMITMResponse(writer http.ResponseWriter, body io.Reader, flushEveryRead bool) (int64, error) {
 	flusher, _ := writer.(http.Flusher)
-	buffer := make([]byte, 32<<10)
+	buffer := localMITMResponseCopyBuffers.Get().([]byte)
+	defer localMITMResponseCopyBuffers.Put(buffer)
 	var total int64
 	for {
 		count, readErr := body.Read(buffer)
@@ -727,7 +763,7 @@ func copyLocalMITMResponse(writer http.ResponseWriter, body io.Reader) (int64, e
 			if writeErr != nil {
 				return total, writeErr
 			}
-			if flusher != nil {
+			if flushEveryRead && flusher != nil {
 				flusher.Flush()
 			}
 		}
@@ -769,11 +805,13 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		}
 		target = net.JoinHostPort(host, port)
 	}
-	if isWebSocketHandshake(request) {
+	webSocket := isWebSocketHandshake(request)
+	if webSocket {
 		enableLocalMITMWebSocketInspection(request)
 	}
-	webSocket := isWebSocketHandshake(request)
-	sessionIdentity := p.aiChatSessionIdentity(request, meta.process)
+	// Session identity is only consumed by AI recognition and audit. Avoid
+	// allocating and normalizing it for the common non-AI browser request.
+	sessionIdentity := ""
 	chatSessionID := strings.TrimSpace(
 		request.Header.Get(protocol.HeaderChatSessionID),
 	)
@@ -847,6 +885,7 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				int64(len(sample)) == request.ContentLength)
 		if sampleComplete && inspectionDecoded &&
 			plainLocalMITMContentEncoding(request.Header.Get("Content-Encoding")) {
+			sessionIdentity = p.aiChatSessionIdentity(request, meta.process)
 			incrementInspection, _ = inspectAIRequestIncrementWithIdentity(
 				request, host, inspectionBody, sessionIdentity,
 			)
@@ -895,6 +934,7 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		}
 	}()
 	if classification.Class == aitraffic.ClassAI {
+		sessionIdentity = p.aiChatSessionIdentity(request, meta.process)
 		if sampleComplete && incrementPlan == nil {
 			requestContent = telemetry.AnalyzeRequestContent(inspectionBody)
 			requestContent.Truncated = requestContent.Truncated || inspectionTruncated
@@ -957,6 +997,10 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		}
 	}
 	flowID := flowid.NewFallback()
+	sessionMode := strings.TrimSpace(meta.mode)
+	if sessionMode == "" {
+		sessionMode = "local_mitm"
+	}
 	if p.config.Telemetry != nil {
 		requestBytes := int64(0)
 		if request.ContentLength > 0 {
@@ -967,18 +1011,19 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		)
 		if decision.Action == proxypolicy.ExternalAccessBlock {
 			p.config.Telemetry.BeginWithOptions(flowID, telemetry.BeginOptions{
-				Mode: "local_mitm", Route: "blocked", Protocol: scheme,
+				Mode: sessionMode, Route: "blocked", Protocol: scheme,
 				Source: meta.source, Destination: target,
 				GuardEndpoint: p.config.GatewayAddress,
 				Process:       meta.process, Method: request.Method,
 				Host: host, Path: request.URL.Path,
-			})
-			p.config.Telemetry.SetClassification(
-				flowID, string(classification.Class), string(classification.Confidence),
-				"blocked by terminal external access policy", []string{
+				TrafficClass:             string(classification.Class),
+				ClassificationConfidence: string(classification.Confidence),
+				ClassificationReason:     "blocked by terminal external access policy",
+				ClassificationEvidence: []string{
 					"external_access:" + decision.Source,
-				}, "blocked",
-			)
+				},
+				LocalRoute: "blocked",
+			})
 			p.config.Telemetry.End(flowID, telemetry.EndOptions{
 				State: "blocked", Route: "blocked", StatusCode: http.StatusForbidden,
 				Error: "external access policy blocked request",
@@ -998,17 +1043,17 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 	}
 	if p.config.Telemetry != nil {
 		p.config.Telemetry.BeginWithOptions(flowID, telemetry.BeginOptions{
-			Mode: "local_mitm", Route: route, Protocol: scheme,
+			Mode: sessionMode, Route: route, Protocol: scheme,
 			Source: meta.source, Destination: target,
 			GuardEndpoint: p.config.GatewayAddress,
 			Process:       meta.process, Method: request.Method,
 			Host: host, Path: request.URL.Path,
+			TrafficClass:             string(classification.Class),
+			ClassificationConfidence: string(classification.Confidence),
+			ClassificationReason:     classification.Reason,
+			ClassificationEvidence:   classification.Evidence,
+			LocalRoute:               route,
 		})
-		p.config.Telemetry.SetClassification(
-			flowID, string(classification.Class),
-			string(classification.Confidence), classification.Reason,
-			classification.Evidence, route,
-		)
 		if classification.Class == aitraffic.ClassAI {
 			if sessionID := strings.TrimSpace(request.Header.Get(protocol.HeaderChatSessionID)); sessionID != "" {
 				p.config.Telemetry.SetChatSessionID(flowID, sessionID)
@@ -1021,7 +1066,6 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				})
 			}
 		}
-		p.config.Telemetry.UpdateProcess(flowID, meta.process)
 	}
 	started := time.Now()
 	var requestCounter *localMITMRequestBodyCounter
@@ -2008,8 +2052,8 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 			State: "closed", Route: route, StatusCode: response.StatusCode,
 			RequestBytes:  requestBytes,
 			ResponseBytes: int64(max(0, int(response.ContentLength))),
+			Latency:       time.Since(started),
 		})
-		p.config.Telemetry.RecordLatency(flowID, time.Since(started))
 	}
 	return response, request.Close, nil
 }
@@ -2346,19 +2390,10 @@ func (p *Proxy) roundTripLocalOriginWithDestination(
 	forward := request.Clone(request.Context())
 	forward.RequestURI = ""
 	forward.Header = request.Header.Clone()
-	removeMetadataHeaders(forward.Header)
-	removeProxyHeaders(forward.Header)
-	upgradeConnection := append([]string(nil), forward.Header.Values("Connection")...)
-	upgradeProtocol := append([]string(nil), forward.Header.Values("Upgrade")...)
-	removeHopHeaders(forward.Header)
-	if strings.EqualFold(strings.TrimSpace(request.Header.Get("Upgrade")), "websocket") {
-		for _, value := range upgradeConnection {
-			forward.Header.Add("Connection", value)
-		}
-		for _, value := range upgradeProtocol {
-			forward.Header.Add("Upgrade", value)
-		}
-	}
+	sanitizeLocalOriginHeaders(
+		forward.Header,
+		strings.EqualFold(strings.TrimSpace(request.Header.Get("Upgrade")), "websocket"),
+	)
 	originAuthority, hostHeader := localOriginAuthority(request.Host, target)
 	forward.URL = &url.URL{
 		Scheme:   scheme,
@@ -2368,6 +2403,11 @@ func (p *Proxy) roundTripLocalOriginWithDestination(
 		RawQuery: request.URL.RawQuery,
 	}
 	forward.Host = hostHeader
+	if originTransport, ok := forward.Context().Value(
+		localMITMOriginRoundTripperContextKey{},
+	).(http.RoundTripper); ok && originTransport != nil {
+		return originTransport.RoundTrip(forward)
+	}
 	if proxyAddress := originalUpstreamProxy(request.Context()); proxyAddress != "" {
 		transport, transportErr := p.localOriginTransportForProxy(proxyAddress)
 		if transportErr != nil {
@@ -2849,8 +2889,8 @@ func sampleLocalMITMRequest(
 	limit int,
 	maxNoProgressReads int,
 ) ([]byte, io.ReadCloser, bool, error) {
-	if body == nil {
-		return nil, nil, false, nil
+	if body == nil || body == http.NoBody || contentLength == 0 {
+		return nil, body, false, nil
 	}
 	if limit <= 0 {
 		limit = localMITMSampleBytes
@@ -2863,7 +2903,8 @@ func sampleLocalMITMRequest(
 		capacity = int(contentLength)
 	}
 	raw := make([]byte, 0, capacity)
-	buffer := make([]byte, min(limit, 8<<10))
+	var scratch [8 << 10]byte
+	buffer := scratch[:min(limit, len(scratch))]
 	zeroProgressReads := 0
 	sawEOF := false
 	for len(raw) < limit {

@@ -230,6 +230,7 @@ type Proxy struct {
 	healthURL                      string
 	ready                          atomic.Bool
 	enabled                        atomic.Bool
+	quicDowngradeEnabled           atomic.Bool
 	healthMu                       sync.Mutex
 	healthState                    gatewayHealthState
 	recoveryProbeActive            bool
@@ -535,7 +536,11 @@ func NewProxy(config Config) (*Proxy, error) {
 		}
 	}
 	proxy.enabled.Store(true)
+	proxy.quicDowngradeEnabled.Store(true)
 	if config.Telemetry != nil {
+		proxy.quicDowngradeEnabled.Store(
+			config.Telemetry.QUICDowngradeEnabled(),
+		)
 		config.Telemetry.ConfigureProcessPolicy(
 			config.PFUIDPrefixes,
 			config.PFUIDProcessNames,
@@ -779,6 +784,23 @@ func (p *Proxy) SetTrafficEnabled(enabled bool) {
 	}
 	p.reapplyExistingConnectionsAsync("traffic enabled")
 	p.notifyPolicyChanged("traffic enabled")
+}
+
+func (p *Proxy) QUICDowngradeEnabled() bool {
+	return p == nil || p.quicDowngradeEnabled.Load()
+}
+
+func (p *Proxy) SetQUICDowngradeEnabled(enabled bool) {
+	if p == nil {
+		return
+	}
+	previous := p.quicDowngradeEnabled.Swap(enabled)
+	if p.config.Telemetry != nil {
+		p.config.Telemetry.SetQUICDowngradeEnabled(enabled)
+	}
+	if previous != enabled {
+		p.notifyPolicyChanged("QUIC downgrade setting changed")
+	}
 }
 
 // SetProcessProxy changes the gateway routing policy for one observed
@@ -1898,7 +1920,9 @@ func (p *Proxy) handleLocalMITMHTTPForward(
 		writer.Header().Set("Connection", "close")
 	}
 	writer.WriteHeader(response.StatusCode)
-	_, _ = copyLocalMITMResponse(writer, response.Body)
+	_, _ = copyLocalMITMResponse(
+		writer, response.Body, localMITMResponseFlushEveryRead(response),
+	)
 }
 
 func (p *Proxy) handleDirectForward(w http.ResponseWriter, request *http.Request) (int64, int64, int, string) {
@@ -2505,6 +2529,13 @@ func (p *Proxy) applyGatewayPolicy(policy proxypolicy.Policy) {
 	externalBlockChanged := policyChanged && (previousExternalBlocked || newExternalBlocked)
 	if p.config.Telemetry != nil {
 		p.config.Telemetry.ApplyGatewayPolicy(policy)
+	}
+	if policy.Configured && policy.DowngradeQUIC != nil {
+		enabled := *policy.DowngradeQUIC
+		p.quicDowngradeEnabled.Store(enabled)
+		if p.config.Telemetry != nil {
+			p.config.Telemetry.SetQUICDowngradeEnabled(enabled)
+		}
 	}
 	if len(policy.Assets) > 0 || policy.AssetDefaultAction != "" || externalBlockChanged {
 		// Bypass or legacy direct connections cannot be retroactively decrypted.
@@ -4155,53 +4186,63 @@ func learnedDirectKey(process telemetry.ProcessInfo, host string, port int) stri
 	}, "\x00")
 }
 
+var proxyHeaderDenylist = canonicalHeaderSet([]string{
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	protocol.HeaderAppID,
+	protocol.HeaderTeamID,
+	protocol.HeaderEnvironment,
+	protocol.HeaderProcessPath,
+	protocol.HeaderFlowID,
+	protocol.HeaderNetworkSessionID,
+	protocol.HeaderChatSessionID,
+	protocol.HeaderTerminalID,
+	protocol.HeaderTargetScheme,
+	protocol.HeaderTrustedBridge,
+	protocol.HeaderMode,
+	protocol.HeaderSource,
+	protocol.HeaderDestination,
+	protocol.HeaderOriginalProxy,
+	protocol.HeaderClientUID,
+	protocol.HeaderClientPID,
+	protocol.HeaderClientName,
+	protocol.HeaderProcessStart,
+	protocol.HeaderBootID,
+	protocol.HeaderExecutableSHA256,
+	protocol.HeaderProcessProof,
+	protocol.HeaderProcessProofTime,
+	protocol.HeaderProcessProofAID,
+	protocol.HeaderProcessVerified,
+	protocol.HeaderMCPMethod,
+	protocol.HeaderMCPTool,
+	protocol.HeaderMCPResource,
+	protocol.HeaderMCPSessionID,
+	protocol.HeaderRAGCollection,
+	protocol.HeaderA2ATaskID,
+	protocol.HeaderA2ASkill,
+	protocol.HeaderModelDeployment,
+	protocol.HeaderPolicyRevision,
+	protocol.HeaderAccessDecisionID,
+	protocol.HeaderAccessAID,
+	protocol.HeaderAccessIID,
+	protocol.HeaderAccessEID,
+	protocol.HeaderAccessTID,
+	protocol.HeaderAccessAction,
+	protocol.HeaderAccessResourceID,
+	protocol.HeaderAgentPass,
+})
+
+func canonicalHeaderSet(names []string) map[string]struct{} {
+	result := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		result[http.CanonicalHeaderKey(name)] = struct{}{}
+	}
+	return result
+}
+
 func removeProxyHeaders(headers http.Header) {
-	for _, name := range []string{
-		"Proxy-Authorization",
-		"Proxy-Connection",
-		protocol.HeaderAppID,
-		protocol.HeaderTeamID,
-		protocol.HeaderEnvironment,
-		protocol.HeaderProcessPath,
-		protocol.HeaderFlowID,
-		protocol.HeaderNetworkSessionID,
-		protocol.HeaderChatSessionID,
-		protocol.HeaderTerminalID,
-		protocol.HeaderTargetScheme,
-		protocol.HeaderTrustedBridge,
-		protocol.HeaderMode,
-		protocol.HeaderSource,
-		protocol.HeaderDestination,
-		protocol.HeaderOriginalProxy,
-		protocol.HeaderClientUID,
-		protocol.HeaderClientPID,
-		protocol.HeaderClientName,
-		protocol.HeaderProcessStart,
-		protocol.HeaderBootID,
-		protocol.HeaderExecutableSHA256,
-		protocol.HeaderProcessProof,
-		protocol.HeaderProcessProofTime,
-		protocol.HeaderProcessProofAID,
-		protocol.HeaderProcessVerified,
-		protocol.HeaderMCPMethod,
-		protocol.HeaderMCPTool,
-		protocol.HeaderMCPResource,
-		protocol.HeaderMCPSessionID,
-		protocol.HeaderRAGCollection,
-		protocol.HeaderA2ATaskID,
-		protocol.HeaderA2ASkill,
-		protocol.HeaderModelDeployment,
-		protocol.HeaderPolicyRevision,
-		protocol.HeaderAccessDecisionID,
-		protocol.HeaderAccessAID,
-		protocol.HeaderAccessIID,
-		protocol.HeaderAccessEID,
-		protocol.HeaderAccessTID,
-		protocol.HeaderAccessAction,
-		protocol.HeaderAccessResourceID,
-		protocol.HeaderAgentPass,
-	} {
-		headers.Del(name)
+	for name := range proxyHeaderDenylist {
+		delete(headers, name)
 	}
 }
 
@@ -4332,53 +4373,80 @@ func setIfNotEmpty(headers http.Header, key, value string) {
 	}
 }
 
+var metadataHeaderDenylist = canonicalHeaderSet([]string{
+	protocol.HeaderAppID,
+	protocol.HeaderTeamID,
+	protocol.HeaderProcessPath,
+	protocol.HeaderFlowID,
+	protocol.HeaderNetworkSessionID,
+	protocol.HeaderTerminalID,
+	protocol.HeaderTargetScheme,
+	protocol.HeaderTrustedBridge,
+	protocol.HeaderMode,
+	protocol.HeaderSource,
+	protocol.HeaderDestination,
+	protocol.HeaderOriginalProxy,
+	protocol.HeaderTargetHost,
+	protocol.HeaderClientUID,
+	protocol.HeaderClientPID,
+	protocol.HeaderClientName,
+	protocol.HeaderProcessStart,
+	protocol.HeaderBootID,
+	protocol.HeaderExecutableSHA256,
+	protocol.HeaderMCPMethod,
+	protocol.HeaderMCPTool,
+	protocol.HeaderMCPResource,
+	protocol.HeaderMCPSessionID,
+	protocol.HeaderRAGCollection,
+	protocol.HeaderA2ATaskID,
+	protocol.HeaderA2ASkill,
+	protocol.HeaderModelDeployment,
+})
+
+var hopHeaderDenylist = canonicalHeaderSet([]string{
+	"Connection",
+	"Proxy-Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+})
+
 func removeMetadataHeaders(headers http.Header) {
-	for _, name := range []string{
-		protocol.HeaderAppID,
-		protocol.HeaderTeamID,
-		protocol.HeaderProcessPath,
-		protocol.HeaderFlowID,
-		protocol.HeaderNetworkSessionID,
-		protocol.HeaderTerminalID,
-		protocol.HeaderTargetScheme,
-		protocol.HeaderTrustedBridge,
-		protocol.HeaderMode,
-		protocol.HeaderSource,
-		protocol.HeaderDestination,
-		protocol.HeaderOriginalProxy,
-		protocol.HeaderTargetHost,
-		protocol.HeaderClientUID,
-		protocol.HeaderClientPID,
-		protocol.HeaderClientName,
-		protocol.HeaderProcessStart,
-		protocol.HeaderBootID,
-		protocol.HeaderExecutableSHA256,
-		protocol.HeaderMCPMethod,
-		protocol.HeaderMCPTool,
-		protocol.HeaderMCPResource,
-		protocol.HeaderMCPSessionID,
-		protocol.HeaderRAGCollection,
-		protocol.HeaderA2ATaskID,
-		protocol.HeaderA2ASkill,
-		protocol.HeaderModelDeployment,
-	} {
-		headers.Del(name)
+	for name := range metadataHeaderDenylist {
+		delete(headers, name)
 	}
 }
 
 func removeHopHeaders(headers http.Header) {
-	for _, name := range []string{
-		"Connection",
-		"Proxy-Connection",
-		"Keep-Alive",
-		"Proxy-Authenticate",
-		"Proxy-Authorization",
-		"Te",
-		"Trailer",
-		"Transfer-Encoding",
-		"Upgrade",
-	} {
-		headers.Del(name)
+	for name := range hopHeaderDenylist {
+		delete(headers, name)
+	}
+}
+
+// sanitizeLocalOriginHeaders strips all Guard metadata, proxy controls and
+// hop-by-hop fields in one pass over the request's actual header map. Calling
+// three fixed deny-lists of roughly sixty Header.Del operations normalized
+// every name even when the request did not contain it.
+func sanitizeLocalOriginHeaders(headers http.Header, preserveUpgrade bool) {
+	for name := range headers {
+		if _, blocked := proxyHeaderDenylist[name]; blocked {
+			delete(headers, name)
+			continue
+		}
+		if _, blocked := metadataHeaderDenylist[name]; blocked {
+			delete(headers, name)
+			continue
+		}
+		if _, blocked := hopHeaderDenylist[name]; blocked {
+			if preserveUpgrade && (name == "Connection" || name == "Upgrade") {
+				continue
+			}
+			delete(headers, name)
+		}
 	}
 }
 

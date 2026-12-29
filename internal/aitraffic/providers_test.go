@@ -43,6 +43,44 @@ func TestClassifyRegisteredBrowserAIConversations(t *testing.T) {
 	}
 }
 
+func TestClassifyDoubaoDesktopModelEndpoint(t *testing.T) {
+	for _, host := range []string{
+		"api3-pc-lq.doubao.com",
+		"api5-pc-lq.doubao.com",
+		"api5-normal-lq.doubao.com",
+		"api5-normal.doubao.com",
+	} {
+		result := Classify(Request{
+			Method: "POST", Host: host, Path: "/chat/completion",
+			ContentType: "application/octet-stream",
+			Body:        []byte(`opaque-protobuf-envelope`),
+		})
+		if result.Class != ClassAI ||
+			result.Reason != "Doubao desktop model generation endpoint" ||
+			result.Protocol != "llm_http" {
+			t.Fatalf("Doubao classification for %q = %#v", host, result)
+		}
+	}
+	for _, request := range []Request{
+		{
+			Method: "POST", Host: "api3-pc-lq.doubao.com",
+			Path: "/im/conversation/info", Body: []byte("state"),
+		},
+		{
+			Method: "GET", Host: "api3-pc-lq.doubao.com",
+			Path: "/chat/completion",
+		},
+		{
+			Method: "POST", Host: "api3-pc-lq.doubao.com",
+			Path: "/chat/completion",
+		},
+	} {
+		if result := Classify(request); result.Class != ClassNonAI {
+			t.Fatalf("non-generation Doubao traffic was classified AI: %#v => %#v", request, result)
+		}
+	}
+}
+
 func TestRegisteredProviderHeuristicRejectsNonConversationTraffic(t *testing.T) {
 	for _, testCase := range []struct {
 		name    string

@@ -34,7 +34,7 @@ func TestWindowsFullTCPCaptureOnlyBypassesPortsManagementAndUnproxyableNetworks(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if expression := filter.handleFilter(18082); expression != "tcp and outbound" {
+	if expression := filter.handleFilter(18082); expression != "(tcp and outbound) or (udp and outbound and udp.DstPort == 443)" {
 		t.Fatalf("address-agnostic kernel filter = %q; must cover physical and VPN interfaces", expression)
 	}
 	cases := []struct {
@@ -176,6 +176,7 @@ func TestWindowsInterceptKernelFilterIsDestinationScoped(t *testing.T) {
 		"ip.DstAddr >= 203.0.113.0 and ip.DstAddr <= 203.0.113.255",
 		"ipv6.DstAddr == 2001:db8::10",
 		"tcp.SrcPort == 18082",
+		"udp and outbound and udp.DstPort == 443",
 	} {
 		if !strings.Contains(expression, expected) {
 			t.Fatalf("kernel filter %q does not contain %q", expression, expected)

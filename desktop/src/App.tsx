@@ -47,8 +47,13 @@ import { DiagnosticsPage } from "./pages/DiagnosticsPage";
 import { AlertManagementPage } from "./pages/AlertManagementPage";
 import { MacOSAccessDialog } from "./components/MacOSAccessDialog";
 import {
+  HIDDEN_WATCH_INTERVAL_MS,
   LOCAL_CONVERSATION_DEBOUNCE_MS,
+  assetScanModes,
+  nextFullScanDelay,
+  readLastFullAssetScan,
   watchedScanDelay,
+  writeLastFullAssetScan,
 } from "./assetWatch";
 import { CredentialImport } from "./components/CredentialImport";
 import { Spinner } from "./components/Primitives";
@@ -147,6 +152,7 @@ export default function App() {
   const [macOSAccessError, setMacOSAccessError] = useState("");
   const [userScanRequest, setUserScanRequest] = useState(0);
   const userScanRunning = useRef(false);
+  const handledUserScanRequest = useRef(0);
   const contentRef = useRef<HTMLDivElement>(null);
   const visibleSnapshot = useMemo(
     () => snapshot ? applyAlertDispositions(snapshot, alertDispositions) : snapshot,
@@ -218,13 +224,24 @@ export default function App() {
     let active = true;
     let retryTimer: number | undefined;
     let debounceTimer: number | undefined;
+    let fullTimer: number | undefined;
+    let initialPreviewTimer: number | undefined;
+    let watchTimer: number | undefined;
     let retryDelay = 30_000;
     let lastScanCompletedAt = 0;
     let lastWatchScanAt = 0;
     let watchPending = false;
+    let fullPending = false;
     let watchCheckRunning = false;
     let previousWatchToken = "";
+    let lastFullCoverageComplete = false;
+    const forcedScan = userScanRequest !== handledUserScanRequest.current;
+    handledUserScanRequest.current = userScanRequest;
+    let lastFullAttemptAt = forcedScan
+      ? 0
+      : readLastFullAssetScan(window.localStorage);
     const debounceDelay = LOCAL_CONVERSATION_DEBOUNCE_MS;
+    const initialScanDelay = 2_500;
 
     const scheduleWatchScan = (delay = debounceDelay) => {
       if (!active) return;
@@ -248,36 +265,41 @@ export default function App() {
       await runScan("watch");
     };
 
-    const runScan = async (kind: "full" | "watch") => {
-      if (!active) return;
+    const runScan = async (kind: "full" | "watch"): Promise<boolean> => {
+      if (!active) return false;
       if (userScanRunning.current) {
         watchPending = true;
-        return;
+        return false;
       }
       userScanRunning.current = true;
       watchPending = false;
+      if (kind === "full") lastFullCoverageComplete = false;
+      let completed = false;
       try {
-        // Publish the bounded process pass first so installed/running AI apps
-        // appear without waiting for a large full filesystem inventory. The
-        // full pass remains authoritative for files, Skills and coverage.
-        const modes = kind === "watch"
-          ? ["processes"] as const
-          : ["processes", "full"] as const;
+        // Full discovery already includes process discovery. The initial
+        // process preview is a separate, single timer, so a full scan must
+        // never repeat that pass.
+        const modes = assetScanModes(kind);
         for (const mode of modes) {
-        const payload = JSON.parse(await runUserAssetScan(mode)) as {
-          assets?: Array<Record<string, unknown>>;
-          [key: string]: unknown;
-        };
-        if (Array.isArray(payload.assets)) {
-          payload.assets = payload.assets.map(asset => {
-            const metadataOnly = { ...asset };
-            delete metadataOnly.local_sessions;
-            return metadataOnly;
-          });
-        }
+          const payload = JSON.parse(await runUserAssetScan(mode)) as {
+            assets?: Array<Record<string, unknown>>;
+            report?: { coverage?: { complete?: boolean } };
+            [key: string]: unknown;
+          };
+          if (Array.isArray(payload.assets)) {
+            payload.assets = payload.assets.map(asset => {
+              const metadataOnly = { ...asset };
+              delete metadataOnly.local_sessions;
+              return metadataOnly;
+            });
+          }
           await guardRequest("/api/assets/inventory", "POST", payload);
+          if (mode === "full" && payload.report?.coverage?.complete === true) {
+            lastFullCoverageComplete = true;
+          }
           if (active) await refresh();
         }
+        completed = true;
         if (retryTimer !== undefined) window.clearTimeout(retryTimer);
         retryTimer = undefined;
         retryDelay = 30_000;
@@ -285,7 +307,10 @@ export default function App() {
         if (active) {
           console.error("user asset scan failed", cause);
           window.clearTimeout(retryTimer);
-          retryTimer = window.setTimeout(() => void runScan(kind), retryDelay);
+          retryTimer = window.setTimeout(
+            () => void (kind === "full" ? runScheduledFullScan() : runScan("watch")),
+            retryDelay,
+          );
           retryDelay = Math.min(retryDelay * 2, 5 * 60_000);
         }
       } finally {
@@ -296,6 +321,38 @@ export default function App() {
           scheduleWatchScan();
         }
       }
+      return completed;
+    };
+
+    const runScheduledFullScan = async () => {
+      fullTimer = undefined;
+      if (!active) return;
+      if (document.visibilityState === "hidden") {
+        fullPending = true;
+        return;
+      }
+      if (userScanRunning.current) {
+        fullTimer = window.setTimeout(() => void runScheduledFullScan(), 1_000);
+        return;
+      }
+      const completed = await runScan("full");
+      if (!active || !completed) return;
+      lastFullAttemptAt = Date.now();
+      if (lastFullCoverageComplete) {
+        writeLastFullAssetScan(window.localStorage, lastFullAttemptAt);
+      }
+      scheduleFullScan();
+    };
+
+    const scheduleFullScan = (delay?: number) => {
+      if (!active) return;
+      if (fullTimer !== undefined) window.clearTimeout(fullTimer);
+      const wait = delay ?? (
+        lastFullAttemptAt > 0
+          ? nextFullScanDelay(Date.now(), lastFullAttemptAt)
+          : initialScanDelay
+      );
+      fullTimer = window.setTimeout(() => void runScheduledFullScan(), wait);
     };
 
     const checkForLocalConversationChanges = async () => {
@@ -322,17 +379,36 @@ export default function App() {
       }
     };
 
-    const initial = window.setTimeout(() => void runScan("full"), 2000);
-    const fullTimer = window.setInterval(() => void runScan("full"), 15 * 60 * 1000);
-    const watchTimer = window.setInterval(() => void checkForLocalConversationChanges(), 5_000);
+    const resetWatchTimer = () => {
+      if (watchTimer !== undefined) window.clearInterval(watchTimer);
+      watchTimer = window.setInterval(
+        () => void checkForLocalConversationChanges(),
+        document.visibilityState === "hidden" ? HIDDEN_WATCH_INTERVAL_MS : 5_000,
+      );
+    };
+    const handleVisibility = () => {
+      resetWatchTimer();
+      if (document.visibilityState === "visible" && fullPending) {
+        fullPending = false;
+        scheduleFullScan(0);
+      }
+    };
+
+    initialPreviewTimer = window.setTimeout(() => {
+      if (document.visibilityState !== "hidden") void runScan("watch");
+    }, 2_000);
+    scheduleFullScan();
+    resetWatchTimer();
     void checkForLocalConversationChanges();
+    document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       active = false;
-      window.clearTimeout(initial);
-      window.clearInterval(fullTimer);
-      window.clearInterval(watchTimer);
+      window.clearTimeout(initialPreviewTimer);
+      if (fullTimer !== undefined) window.clearTimeout(fullTimer);
+      if (watchTimer !== undefined) window.clearInterval(watchTimer);
       window.clearTimeout(retryTimer);
       window.clearTimeout(debounceTimer);
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [macOSAccess.deferScan, macOSAccess.pending, refresh, userScanRequest]);
 
@@ -473,6 +549,15 @@ export default function App() {
     await runMutation(
       () => guardRequest("/api/proxy", "PUT", { enabled }),
       enabled ? "本机保护已恢复" : "本机保护已暂停；AI 应用仍可联网",
+    );
+  };
+
+  const toggleQUICDowngrade = async (enabled: boolean) => {
+    await runMutation(
+      () => guardRequest("/api/quic-downgrade", "PUT", { enabled }),
+      enabled
+        ? "已开启 QUIC 降级，客户端将回退到可检查的 TLS"
+        : "已关闭 QUIC 降级，UDP/443 将恢复原始路径",
     );
   };
 
@@ -823,6 +908,7 @@ export default function App() {
               busy={busy}
               onProcessToggle={toggleProcess}
               onGlobalToggle={toggleGlobal}
+              onQUICDowngradeToggle={toggleQUICDowngrade}
               onReproxy={reproxyExisting}
             />
           ) : null}
