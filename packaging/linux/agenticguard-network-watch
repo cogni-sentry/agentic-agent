@@ -41,8 +41,8 @@ terminate_exact_guard_pid() {
     pid="$1"
     case "$pid" in ''|*[!0-9]*) return 0 ;; esac
     # A stopped process cannot handle SIGTERM until it receives SIGCONT. Sending
-    # both resumes only the exact old PID and lets Guard close eBPF/cgroup links
-    # cleanly instead of asking systemd to restart an unresponsive generation.
+    # both resumes only the exact old PID so Guard can run its normal cleanup
+    # instead of asking systemd to restart an unresponsive generation.
     "$KILL" -CONT "$pid" 2>/dev/null || true
     "$KILL" -TERM "$pid" 2>/dev/null || true
     waited=0

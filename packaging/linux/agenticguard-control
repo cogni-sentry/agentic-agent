@@ -237,7 +237,7 @@ start_guard() {
         --app-id "$GUARD_APP_ID" \
         --state-file "$GUARD_STATE_FILE" \
         --state-db "$GUARD_STATE_DB" \
-        --db-max-bytes "${GUARD_DB_MAX_BYTES:-1073741824}" \
+        --db-max-bytes "${GUARD_DB_MAX_BYTES:-805306368}" \
         --db-retention "${GUARD_DB_RETENTION:-168h}" \
         --db-retain-sessions "${GUARD_DB_RETAIN_SESSIONS:-0}" \
         --bridge-socket "$GUARD_BRIDGE_SOCKET" \
@@ -252,7 +252,6 @@ start_guard() {
         --asset-cpu-budget "${GUARD_ASSET_CPU_BUDGET:-10}" \
         --network-intercept="$network_intercept" \
         --network-intercept-mode "${GUARD_NETWORK_INTERCEPT_MODE:-auto}" \
-        --network-intercept-cgroup "${GUARD_NETWORK_INTERCEPT_CGROUP:-/sys/fs/cgroup}" \
         --pass-through-tcp-ports "${GUARD_PASS_THROUGH_TCP_PORTS:-22,3389}"
     case "$local_intercept_proxy" in
         http://127.*:*|https://127.*:*|http://localhost:*|https://localhost:*)

@@ -4,7 +4,7 @@
 
 | 平台 | 网络入口 | 完整安装包 |
 | --- | --- | --- |
-| Linux | eBPF，回退 nftables | 自解压 `.run` |
+| Linux | nftables | 自解压 `.run` |
 | Windows | WinDivert | NSIS `.exe` |
 | macOS | PF | `.pkg` 与便携 ZIP |
 

@@ -253,7 +253,6 @@ desktop_env_file="$(mktemp)"
     grep -v \
         -e '^GUARD_DESKTOP_ENABLED=' \
         -e '^GUARD_DESKTOP_USER=' \
-        -e '^GUARD_NETWORK_INTERCEPT_CGROUP=' \
         -e '^GUARD_ADR_ENABLED=' \
         -e '^GUARD_ADR_BINARY=' \
         -e '^GUARD_ADR_CONFIG=' \
@@ -265,7 +264,6 @@ desktop_env_file="$(mktemp)"
     else
         printf "GUARD_DESKTOP_USER=''\n"
     fi
-    printf "GUARD_NETWORK_INTERCEPT_CGROUP='/sys/fs/cgroup'\n"
     printf "GUARD_ADR_ENABLED='false'\n"
 } >"$desktop_env_file"
 chmod 0600 "$desktop_env_file"

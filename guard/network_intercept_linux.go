@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -14,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"agentic-agent/internal/linuxnet"
@@ -24,15 +22,12 @@ import (
 
 const linuxNetworkSafetyCooldown = 30 * time.Second
 
-const linuxNativeProcessesCgroup = "processes"
-
 type platformNetworkInterceptConfig struct {
 	GuardSocket                 string
 	ListenAddress               string
 	LocalProxyListenAddress     string
 	InternalLoopbackEndpoints   []string
 	Mode                        string
-	CgroupPath                  string
 	Store                       *telemetry.Store
 	EnableIPv6                  bool
 	DestPorts                   string
@@ -60,19 +55,18 @@ type platformNetworkInterceptConfig struct {
 type linuxNativeBackend interface {
 	transparent.DestinationResolver
 	SetEnabled(bool) error
+	SetQUICDowngrade(bool) error
 	Close() error
 }
 
 type linuxNativeBackendOptions struct {
-	Mode                 string
-	CgroupPath           string
-	InterceptPort        uint16
-	DowngradeQUIC        bool
-	DynamicQUICDowngrade bool
-	EnableIPv6           bool
-	PassThroughPorts     []int
-	ManagementNetworks   []string
-	LocalProxyEndpoints  []string
+	Mode                string
+	InterceptPort       uint16
+	DowngradeQUIC       bool
+	EnableIPv6          bool
+	PassThroughPorts    []int
+	ManagementNetworks  []string
+	LocalProxyEndpoints []string
 }
 
 func defaultNetworkInterceptMode() string {
@@ -100,8 +94,7 @@ func startPlatformNetworkIntercept(
 		return nil, fmt.Errorf("invalid native Linux intercept port %q", portValue)
 	}
 	downgradeQUIC := false
-	dynamicQUICDowngrade := config.QUICDowngradeEnabled != nil
-	if dynamicQUICDowngrade {
+	if config.QUICDowngradeEnabled != nil {
 		downgradeQUIC = config.QUICDowngradeEnabled()
 	}
 	listeners, ipv6Available, err := listenNativeInterceptors(port)
@@ -120,16 +113,14 @@ func startPlatformNetworkIntercept(
 		return nil, err
 	}
 	managementNetworks := linuxManagementNetworks(ctx, config.ManagementEndpoints)
-	backend, selectedMode, fallbackReason, err := newLinuxNativeBackend(linuxNativeBackendOptions{
-		Mode:                 mode,
-		CgroupPath:           config.CgroupPath,
-		InterceptPort:        uint16(port),
-		DowngradeQUIC:        downgradeQUIC,
-		DynamicQUICDowngrade: dynamicQUICDowngrade,
-		EnableIPv6:           ipv6Available,
-		PassThroughPorts:     config.PassThroughPorts,
-		ManagementNetworks:   managementNetworks,
-		LocalProxyEndpoints:  localProxyEndpoints,
+	backend, selectedMode, err := newLinuxNativeBackend(linuxNativeBackendOptions{
+		Mode:                mode,
+		InterceptPort:       uint16(port),
+		DowngradeQUIC:       downgradeQUIC,
+		EnableIPv6:          ipv6Available,
+		PassThroughPorts:    config.PassThroughPorts,
+		ManagementNetworks:  managementNetworks,
+		LocalProxyEndpoints: localProxyEndpoints,
 	})
 	if err != nil {
 		closeListeners()
@@ -153,9 +144,6 @@ func startPlatformNetworkIntercept(
 			LocalProxyEndpoints: append([]string(nil), localProxyEndpoints...),
 			IPv6:                ipv6Available,
 		})
-	}
-	if fallbackReason != "" {
-		log.Printf("native Linux interception fell back to %s: %s", selectedMode, fallbackReason)
 	}
 	if err := backend.SetEnabled(false); err != nil {
 		backend.Close()
@@ -242,13 +230,11 @@ func startPlatformNetworkIntercept(
 			case <-ticker.C:
 			}
 			if config.QUICDowngradeEnabled != nil {
-				if updater, ok := backend.(interface{ SetQUICDowngrade(bool) error }); ok {
-					if err := updater.SetQUICDowngrade(config.QUICDowngradeEnabled()); err != nil {
-						_ = backend.SetEnabled(false)
-						active = false
-						setStatus(false, "degraded", "QUIC downgrade update failed; routing directly")
-						continue
-					}
+				if err := backend.SetQUICDowngrade(config.QUICDowngradeEnabled()); err != nil {
+					_ = backend.SetEnabled(false)
+					active = false
+					setStatus(false, "degraded", "QUIC downgrade update failed; routing directly")
+					continue
 				}
 			}
 			if time.Now().Before(safetyHoldUntil) {
@@ -296,15 +282,6 @@ func startPlatformNetworkIntercept(
 				setStatus(false, state, message)
 				continue
 			}
-			if selectedMode == "ebpf" && !linuxSystemWideInterceptCgroup(config.CgroupPath) {
-				if _, moveErr := moveNativeProcessesToCgroup(config.CgroupPath, config.Store); moveErr != nil {
-					log.Printf("native eBPF cgroup reconciliation failed: %v", moveErr)
-					_ = backend.SetEnabled(false)
-					active = false
-					setStatus(false, "degraded", "eBPF cgroup reconciliation failed; routing directly")
-					continue
-				}
-			}
 			if err := backend.SetEnabled(true); err != nil {
 				_ = backend.SetEnabled(false)
 				active = false
@@ -348,19 +325,7 @@ func startPlatformNetworkIntercept(
 
 func newLinuxNativeBackend(
 	options linuxNativeBackendOptions,
-) (linuxNativeBackend, string, string, error) {
-	tryEBPF := func() (linuxNativeBackend, error) {
-		if err := linuxnet.Supported(); err != nil {
-			return nil, err
-		}
-		return linuxnet.NewBackend(linuxnet.BackendConfig{
-			CgroupPath:          options.CgroupPath,
-			InterceptPort:       options.InterceptPort,
-			StartDisabled:       true,
-			ManagementNetworks:  append([]string(nil), options.ManagementNetworks...),
-			LocalProxyEndpoints: append([]string(nil), options.LocalProxyEndpoints...),
-		})
-	}
+) (linuxNativeBackend, string, error) {
 	tryNftables := func() (linuxNativeBackend, error) {
 		return linuxnet.NewNftBackendWithConfig(linuxnet.NftBackendConfig{
 			InterceptPort:       options.InterceptPort,
@@ -373,33 +338,11 @@ func newLinuxNativeBackend(
 		})
 	}
 	switch strings.ToLower(strings.TrimSpace(options.Mode)) {
-	case "ebpf":
-		if options.DynamicQUICDowngrade {
-			return nil, "", "", errors.New("eBPF backend cannot emit UDP/443 ICMP port-unreachable; use nftables or auto")
-		}
-		backend, err := tryEBPF()
-		return backend, "ebpf", "", err
-	case "nftables":
+	case "auto", "nftables":
 		backend, err := tryNftables()
-		return backend, "nftables", "", err
-	case "auto":
-		var backend linuxNativeBackend
-		var ebpfErr error
-		if !options.DynamicQUICDowngrade {
-			backend, ebpfErr = tryEBPF()
-		} else {
-			ebpfErr = errors.New("eBPF backend cannot dynamically apply UDP/443 ICMP port-unreachable")
-		}
-		if ebpfErr == nil {
-			return backend, "ebpf", "", nil
-		}
-		backend, nftErr := tryNftables()
-		if nftErr != nil {
-			return nil, "", "", fmt.Errorf("native interception unavailable: eBPF: %v; nftables: %w", ebpfErr, nftErr)
-		}
-		return backend, "nftables", ebpfErr.Error(), nil
+		return backend, "nftables", err
 	default:
-		return nil, "", "", fmt.Errorf("unsupported native Linux interception mode %q", options.Mode)
+		return nil, "", fmt.Errorf("unsupported native Linux interception mode %q; use nftables or auto", options.Mode)
 	}
 }
 
@@ -414,10 +357,6 @@ func currentLinuxProcessCgroup() string {
 		}
 	}
 	return ""
-}
-
-func linuxSystemWideInterceptCgroup(path string) bool {
-	return filepath.Clean(strings.TrimSpace(path)) == "/sys/fs/cgroup"
 }
 
 func linuxManagementNetworks(ctx context.Context, endpoints []string) []string {
@@ -566,82 +505,4 @@ func listenNativeInterceptors(port int) ([]net.Listener, bool, error) {
 		log.Printf("native IPv6 intercept listener is unavailable: %v", err)
 	}
 	return listeners, ipv6 != nil, nil
-}
-
-// moveNativeProcessesToCgroup moves only interactive users and explicitly
-// selected root processes; Guard and its descendants are always excluded.
-func moveNativeProcessesToCgroup(cgroupPath string, store *telemetry.Store) (int, error) {
-	if store == nil {
-		return 0, errors.New("process inventory store is unavailable")
-	}
-	if err := os.MkdirAll(cgroupPath, 0o755); err != nil {
-		return 0, fmt.Errorf("create native cgroup: %w", err)
-	}
-	// The interception root cannot accept member processes after runtime
-	// capture enables controllers for its ADR child (the cgroup v2 no-internal-
-	// processes rule). Keep the eBPF links on the root so they apply to all
-	// descendants, and place intercepted processes in a leaf below it.
-	processCgroup := nativeProcessCgroupPath(cgroupPath)
-	if err := os.MkdirAll(processCgroup, 0o755); err != nil {
-		return 0, fmt.Errorf("create native process cgroup: %w", err)
-	}
-	target := filepath.Join(processCgroup, "cgroup.procs")
-	scope := strings.TrimPrefix(filepath.Clean(cgroupPath), "/sys/fs/cgroup")
-	moved := 0
-	var failures []string
-	for _, process := range store.CurrentProcesses() {
-		if process.PID <= 0 || process.PID == os.Getpid() ||
-			(process.UID < 1000 && !store.ProcessProxyEnabled(process)) ||
-			telemetry.IsAgenticGuardHostProcess(process) ||
-			nativeProcessInCgroup(process.PID, scope) {
-			continue
-		}
-		file, err := os.OpenFile(target, os.O_WRONLY|os.O_APPEND, 0)
-		if err == nil {
-			_, err = file.WriteString(strconv.Itoa(process.PID))
-		}
-		if file != nil {
-			closeErr := file.Close()
-			if err == nil {
-				err = closeErr
-			}
-		}
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
-				continue
-			}
-			// A process can temporarily have threads that the kernel cannot
-			// migrate together. Retry it on the next reconciliation instead of
-			// disabling interception for the entire host.
-			if errors.Is(err, syscall.EBUSY) {
-				continue
-			}
-			failures = append(failures, fmt.Sprintf("pid %d: %v", process.PID, err))
-			continue
-		}
-		moved++
-	}
-	if len(failures) > 0 {
-		return moved, errors.New(strings.Join(failures, "; "))
-	}
-	return moved, nil
-}
-
-func nativeProcessCgroupPath(cgroupPath string) string {
-	return filepath.Join(filepath.Clean(cgroupPath), linuxNativeProcessesCgroup)
-}
-
-func nativeProcessInCgroup(pid int, scope string) bool {
-	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cgroup"))
-	if err != nil {
-		return false
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		value, ok := strings.CutPrefix(line, "0::")
-		if !ok {
-			continue
-		}
-		return value == scope || strings.HasPrefix(value, strings.TrimSuffix(scope, "/")+"/")
-	}
-	return false
 }

@@ -324,8 +324,12 @@ func TestSQLiteCapacityCleanupIncludesConversationMessageLedger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.DeletedMessages == 0 || result.AfterBytes > 2<<20 {
-		t.Fatalf("maintenance = %#v, want message cleanup below 2 MiB", result)
+	if result.DeletedMessages != capacityCleanupBatch(8) ||
+		result.AfterBytes >= result.BeforeBytes {
+		t.Fatalf(
+			"maintenance = %#v, want oldest %d messages removed",
+			result, capacityCleanupBatch(8),
+		)
 	}
 	var watermarks int
 	if err := database.db.QueryRow(
@@ -335,6 +339,15 @@ func TestSQLiteCapacityCleanupIncludesConversationMessageLedger(t *testing.T) {
 	}
 	if watermarks != 0 {
 		t.Fatalf("watermarks after capacity cleanup = %d, want 0", watermarks)
+	}
+	for round := 0; round < 10 && result.AfterBytes > 2<<20; round++ {
+		result, err = database.Maintain(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if result.AfterBytes > 2<<20 {
+		t.Fatalf("repeated bounded maintenance did not converge: %#v", result)
 	}
 }
 

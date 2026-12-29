@@ -15,17 +15,21 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"agentic-agent/internal/storagepolicy"
 )
 
 var ErrIdentityConflict = errors.New("AI capture identity conflicts with existing content")
 
 const (
 	captureRetention     = time.Hour
-	captureMaxBytes      = int64(256 << 20)
+	captureMaxBytes      = storagepolicy.CaptureBytes
 	orphanStageRetention = 10 * time.Minute
 	capturePruneInterval = 30 * time.Second
+	capturePressureGrace = time.Minute
 )
 
 type Capture struct {
@@ -38,6 +42,18 @@ type Capture struct {
 type Store struct {
 	dir       string
 	lastPrune atomic.Int64
+	pruneMu   sync.Mutex
+}
+
+// PruneResult reports the physical bytes affected by one capture maintenance
+// pass. Capture and pending counts include expired and pressure-triggered
+// removals; the result never includes capture contents.
+type PruneResult struct {
+	BeforeBytes    int64
+	AfterBytes     int64
+	RemovedCapture int
+	RemovedPending int
+	RemovedStages  int
 }
 
 func New(dir string) (*Store, error) {
@@ -125,23 +141,30 @@ func (store *Store) Write(id string, source io.Reader) (Capture, error) {
 }
 
 func (store *Store) pruneCaptures(now time.Time) {
+	_ = store.pruneCapturesWithPolicy(now, false)
+}
+
+func (store *Store) pruneCapturesWithPolicy(now time.Time, force bool) PruneResult {
+	var result PruneResult
+	store.pruneMu.Lock()
+	defer store.pruneMu.Unlock()
 	nowUnix := now.Unix()
 	previous := store.lastPrune.Load()
-	if previous != 0 && nowUnix-previous < int64(capturePruneInterval/time.Second) {
-		return
+	if !force && previous != 0 &&
+		nowUnix-previous < int64(capturePruneInterval/time.Second) {
+		return result
 	}
-	if !store.lastPrune.CompareAndSwap(previous, nowUnix) {
-		return
-	}
+	store.lastPrune.Store(nowUnix)
 	entries, err := os.ReadDir(store.dir)
 	if err != nil {
-		return
+		return result
 	}
-	referenced := store.referencedCaptures(entries)
+	referenced := store.captureReferences(entries)
 	type candidate struct {
-		path    string
-		size    int64
-		modTime time.Time
+		path       string
+		size       int64
+		modTime    time.Time
+		references []captureReference
 	}
 	var totalBytes int64
 	candidates := make([]candidate, 0)
@@ -154,49 +177,90 @@ func (store *Store) pruneCaptures(now time.Time) {
 			continue
 		}
 		path := filepath.Join(store.dir, entry.Name())
-		if strings.HasPrefix(entry.Name(), ".stream-") && strings.HasSuffix(entry.Name(), ".part") {
-			if info.ModTime().Before(now.Add(-orphanStageRetention)) {
-				_ = os.Remove(path)
-				continue
-			}
+		// Both immutable capture writes and streaming decode stages use a
+		// temporary .part file. Count their physical footprint, but do not
+		// remove a recent stage that an active request may still be using.
+		if strings.HasSuffix(entry.Name(), ".part") {
+			result.BeforeBytes += info.Size()
 			totalBytes += info.Size()
+			if info.ModTime().Before(now.Add(-orphanStageRetention)) {
+				if os.Remove(path) == nil {
+					totalBytes -= info.Size()
+					result.RemovedStages++
+				}
+			}
 			continue
 		}
+		result.BeforeBytes += info.Size()
+		totalBytes += info.Size()
 		if !strings.HasSuffix(entry.Name(), ".bin") {
 			continue
 		}
-		totalBytes += info.Size()
-		if referenced[filepath.Clean(path)] {
-			continue
-		}
-		if info.ModTime().Before(now.Add(-captureRetention)) {
+		references := referenced[filepath.Clean(path)]
+		if len(references) == 0 && info.ModTime().Before(now.Add(-captureRetention)) {
 			if os.Remove(path) == nil {
 				totalBytes -= info.Size()
+				result.RemovedCapture++
 			}
 			continue
 		}
-		candidates = append(candidates, candidate{path: path, size: info.Size(), modTime: info.ModTime()})
+		candidates = append(candidates, candidate{
+			path: path, size: info.Size(), modTime: info.ModTime(),
+			references: references,
+		})
 	}
+	result.AfterBytes = totalBytes
 	if totalBytes <= captureMaxBytes {
-		return
+		return result
 	}
+	removalTarget := (totalBytes + storagepolicy.CleanupDivisor - 1) /
+		storagepolicy.CleanupDivisor
+	var removed int64
 	sort.Slice(candidates, func(left, right int) bool {
 		return candidates[left].modTime.Before(candidates[right].modTime)
 	})
 	for _, item := range candidates {
-		if totalBytes <= captureMaxBytes {
+		if removed >= removalTarget {
 			break
 		}
-		if os.Remove(item.path) == nil {
-			totalBytes -= item.size
+		if item.modTime.After(now.Add(-capturePressureGrace)) {
+			continue
+		}
+		// Remove the capture first. If that fails, retain its pending report so
+		// a transient filesystem error cannot silently discard an audit entry
+		// whose referenced content still exists.
+		if os.Remove(item.path) != nil {
+			continue
+		}
+		totalBytes -= item.size
+		removed += item.size
+		result.RemovedCapture++
+		for _, pending := range item.references {
+			if os.Remove(filepath.Join(store.dir, pending.name)) != nil {
+				continue
+			}
+			totalBytes -= pending.size
+			removed += pending.size
+			result.RemovedPending++
 		}
 	}
+	result.AfterBytes = totalBytes
+	return result
 }
 
-func (store *Store) referencedCaptures(entries []os.DirEntry) map[string]bool {
-	result := make(map[string]bool)
+type captureReference struct {
+	name string
+	size int64
+}
+
+func (store *Store) captureReferences(entries []os.DirEntry) map[string][]captureReference {
+	index := make(map[string]map[string]int64)
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(store.dir, entry.Name()))
@@ -211,12 +275,39 @@ func (store *Store) referencedCaptures(entries []os.DirEntry) map[string]bool {
 			continue
 		}
 		for _, path := range []string{value.RequestCaptureFile, value.ResponseCaptureFile} {
-			if strings.TrimSpace(path) != "" {
-				result[filepath.Clean(path)] = true
+			path = strings.TrimSpace(path)
+			if path == "" {
+				continue
 			}
+			if !filepath.IsAbs(path) {
+				path = filepath.Join(store.dir, path)
+			}
+			path = filepath.Clean(path)
+			if index[path] == nil {
+				index[path] = make(map[string]int64)
+			}
+			index[path][entry.Name()] = info.Size()
+		}
+	}
+	result := make(map[string][]captureReference, len(index))
+	for path, documents := range index {
+		for name, size := range documents {
+			result[path] = append(result[path], captureReference{name: name, size: size})
 		}
 	}
 	return result
+}
+
+// PruneNow applies the storage-pressure policy immediately instead of waiting
+// for the next published capture. The oldest 20% of eligible capture bytes are
+// removed; pending outbox documents that reference those captures are removed
+// in the same pass so recovery never observes a dangling file.
+func (store *Store) PruneNow() PruneResult {
+	var result PruneResult
+	if store == nil {
+		return result
+	}
+	return store.pruneCapturesWithPolicy(time.Now().UTC(), true)
 }
 
 func (store *Store) Describe(id string) (Capture, error) {

@@ -57,7 +57,7 @@ origin relay 或上传型运行时采集。
 | `--listen` | `127.0.0.1:18080` | 本地显式代理 |
 | `--ui-listen` | `127.0.0.1:18081` | 本地 UI/API |
 | `--network-intercept` | `true` | 请求系统级网络接管 |
-| `--network-intercept-mode` | 平台默认 | `auto`、`ebpf`、`nftables`、`pf` 或 `windivert` |
+| `--network-intercept-mode` | 平台默认 | `auto`、`nftables`、`pf` 或 `windivert`；当前 Guard 的动态 QUIC 开关所用的 Linux 后端为 nftables |
 | `--pass-through-tcp-ports` | `22,3389` | SSH/RDP 直通端口 |
 | `--runtime-capture` | 默认关闭 | 启用由管理平台显式下发的可选运行时插件 |
 | `--gateway-failure-mode` | `fail-open` | 兼容开关；平台网络中断始终本地回源，显式策略仍可阻断 |
@@ -133,6 +133,6 @@ make desktop-e2e
 2. 平台不可用时查看 `platform_available=false`，不要据此停止本地代理。
 3. `network_intercept.configured=false` 表示系统级保护未生效，先看诊断和看门狗。
 4. 检查本地 MITM CA、Transport CA、终端证书有效期和系统信任。
-5. 出现 PF/eBPF/nftables/WinDivert 异常时执行 `agenticguard-control stop`，先确认
+5. 出现 PF/nftables/WinDivert 异常时执行 `agenticguard-control stop`，先确认
    捕获规则、系统代理和普通网络恢复，再调查内部故障。
 6. 安全看门狗或捕获金丝雀失败后不要连续强制重启；修复原因后再显式 `start`。

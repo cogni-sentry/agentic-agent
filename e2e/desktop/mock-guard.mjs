@@ -13,6 +13,7 @@ function initialSnapshot() {
       pid: 4242,
       ready: true,
       proxy_enabled: true,
+      quic_downgrade_enabled: true,
       started_at: new Date(Date.now() - 93_000).toISOString(),
       uptime_ms: 93_000,
       listen: "127.0.0.1:18081",

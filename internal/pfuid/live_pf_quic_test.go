@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"syscall"
@@ -58,10 +59,35 @@ func TestLivePFQUICDowngradeThenTLS(t *testing.T) {
 	if target == "" {
 		target = "https://cloudflare-quic.com/"
 	}
-	host := strings.TrimPrefix(target, "https://")
-	host = strings.Split(host, "/")[0]
+	parsedTarget, err := url.Parse(target)
+	if err != nil || parsedTarget.Scheme != "https" || parsedTarget.Hostname() == "" {
+		t.Fatalf("invalid AGENTICGUARD_LIVE_QUIC_URL %q", target)
+	}
+	host := parsedTarget.Hostname()
+	targetPort := parsedTarget.Port()
+	if targetPort == "" {
+		targetPort = "443"
+	}
+	if targetPort != "443" {
+		t.Fatalf("AGENTICGUARD_LIVE_QUIC_URL must use HTTPS port 443 for the QUIC downgrade check, got %s", targetPort)
+	}
+	addresses, err := net.LookupIP(host)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", host, err)
+	}
+	var targetIP net.IP
+	for _, address := range addresses {
+		if ipv4 := address.To4(); ipv4 != nil {
+			targetIP = ipv4
+			break
+		}
+	}
+	if targetIP == nil {
+		t.Fatalf("target %s has no IPv4 address for the downgrade check", host)
+	}
+	targetAddress := net.JoinHostPort(targetIP.String(), targetPort)
 	connection, err := net.DialUDP("udp4", nil, &net.UDPAddr{
-		IP: net.ParseIP("1.1.1.1"), Port: 443,
+		IP: targetIP, Port: 443,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -77,12 +103,16 @@ func TestLivePFQUICDowngradeThenTLS(t *testing.T) {
 		t.Fatalf("QUIC attempt was not rejected with ICMP port-unreachable: %v", err)
 	}
 
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	transport := &http.Transport{
 		Proxy: nil,
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
 		},
 		ForceAttemptHTTP2: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp4", targetAddress)
+		},
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 20 * time.Second}
@@ -110,10 +140,25 @@ func TestLivePFQUICDowngradeThenTLS(t *testing.T) {
 	if response.TLS == nil {
 		t.Fatal("retry did not use TLS")
 	}
+	if len(response.TLS.PeerCertificates) == 0 {
+		t.Fatal("TLS retry did not return a peer certificate")
+	}
+	issuer := response.TLS.PeerCertificates[0].Issuer
+	issuedByGuard := false
+	for _, organization := range issuer.Organization {
+		if strings.EqualFold(organization, "AgenticGuard") {
+			issuedByGuard = true
+			break
+		}
+	}
+	if !issuedByGuard {
+		t.Fatalf("TLS retry bypassed the installed local MITM CA: issuer=%q", issuer.String())
+	}
 	t.Logf(
-		"host=%s QUIC=ECONNREFUSED TLS=%x status=%d",
-		host,
+		"host=%s address=%s QUIC=ECONNREFUSED TLS=%x issuer=%q status=%d",
+		host, targetAddress,
 		response.TLS.Version,
+		issuer.String(),
 		response.StatusCode,
 	)
 }

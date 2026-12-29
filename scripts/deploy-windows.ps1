@@ -24,7 +24,7 @@ param(
     [string]$HookDllDirectory = '',
     [ValidateRange(0.1, 10.0)]
     [double]$AssetCPUBudget = 3.0,
-    [long]$DBMaxBytes = 1073741824,
+    [long]$DBMaxBytes = 805306368,
     [string]$DBRetention = '168h',
     [int]$DBRetainSessions = 0,
     [string[]]$SteerApp = @(),
@@ -1068,61 +1068,50 @@ if (Test-Path -LiteralPath $desktopBackupDirectory) {
     }
 }
 
-# WinDivert's production ingress is TCP. Chromium browsers otherwise use
-# HTTP/3 over UDP for AI sites and bypass the capture path entirely. Disable
-# QUIC only for installed Chromium browsers, preserving the exact pre-product
-# policy values so uninstall can restore them without leaving managed state.
-$previousBrowserQuicPolicies = $null
+# Older preview builds disabled Chromium QUIC through machine policies. QUIC
+# downgrade is now controlled by WinDivert and the Guard setting, so upgrades
+# restore that obsolete browser policy once instead of leaving it permanently
+# disabled outside the product's runtime control.
+$legacyBrowserQuicPolicies = $null
 if (Test-Path -LiteralPath $previousStatePath) {
     try {
         $policyState = Get-Content -LiteralPath $previousStatePath -Raw | ConvertFrom-Json
         if ($policyState.PSObject.Properties.Name -contains 'browser_quic_policies') {
-            $previousBrowserQuicPolicies = $policyState.browser_quic_policies
+            $legacyBrowserQuicPolicies = $policyState.browser_quic_policies
         }
     } catch { }
 }
-$browserQuicPolicies = [ordered]@{}
-$browserPolicyTargets = @(
-    @{
-        Name = 'Edge'
-        Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
-        Installed = (Test-Path -LiteralPath (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe')) -or
-            (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe'))
-    },
-    @{
-        Name = 'Chrome'
-        Path = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
-        Installed = (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe')) -or
-            (Test-Path -LiteralPath (Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe')) -or
-            (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe'))
-    }
-)
-foreach ($target in $browserPolicyTargets) {
-    if (-not $target.Installed) { continue }
-    $keyExisted = Test-Path -LiteralPath $target.Path
-    $currentPolicy = if ($keyExisted) {
-        Get-ItemProperty -Path $target.Path -ErrorAction SilentlyContinue
-    } else { $null }
-    $currentHasQuic = $currentPolicy -and
-        ($currentPolicy.PSObject.Properties.Name -contains 'QuicAllowed')
-    $original = [ordered]@{
-        key_existed = [bool]$keyExisted
-        quic_allowed_present = [bool]$currentHasQuic
-        quic_allowed = $(if ($currentHasQuic) { [int]$currentPolicy.QuicAllowed } else { 0 })
-    }
-    if ($previousBrowserQuicPolicies -and
-        $previousBrowserQuicPolicies.PSObject.Properties.Name -contains $target.Name) {
-        $previous = $previousBrowserQuicPolicies.($target.Name)
-        $original = [ordered]@{
-            key_existed = [bool]$previous.key_existed
-            quic_allowed_present = [bool]$previous.quic_allowed_present
-            quic_allowed = [int]$previous.quic_allowed
+if ($legacyBrowserQuicPolicies) {
+    foreach ($policy in @(
+        @{ Name = 'Chrome'; Path = 'HKLM:\SOFTWARE\Policies\Google\Chrome' },
+        @{ Name = 'Edge'; Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' }
+    )) {
+        if ($legacyBrowserQuicPolicies.PSObject.Properties.Name -notcontains $policy.Name) {
+            continue
         }
+        $restore = $legacyBrowserQuicPolicies.($policy.Name)
+        if ([bool]$restore.quic_allowed_present) {
+            if (-not (Test-Path -LiteralPath $policy.Path)) {
+                New-Item -Path $policy.Path -Force | Out-Null
+            }
+            New-ItemProperty -Path $policy.Path -Name 'QuicAllowed' `
+                -PropertyType DWord -Value ([int]$restore.quic_allowed) -Force | Out-Null
+        } elseif (Test-Path -LiteralPath $policy.Path) {
+            Remove-ItemProperty -Path $policy.Path -Name 'QuicAllowed' `
+                -ErrorAction SilentlyContinue
+        }
+        if (-not [bool]$restore.key_existed -and (Test-Path -LiteralPath $policy.Path)) {
+            $remaining = Get-ItemProperty -Path $policy.Path -ErrorAction SilentlyContinue
+            $otherProperties = @($remaining.PSObject.Properties | Where-Object {
+                $_.Name -notlike 'PS*' -and $_.Name -ne 'QuicAllowed'
+            })
+            $childKeys = @(Get-ChildItem -LiteralPath $policy.Path -ErrorAction SilentlyContinue)
+            if ($otherProperties.Count -eq 0 -and $childKeys.Count -eq 0) {
+                Remove-Item -LiteralPath $policy.Path -Force
+            }
+        }
+        Write-Step ("已恢复旧版 " + $policy.Name + " QUIC 浏览器策略")
     }
-    New-Item -Path $target.Path -Force | Out-Null
-    New-ItemProperty -Path $target.Path -Name 'QuicAllowed' `
-        -PropertyType DWord -Value 0 -Force | Out-Null
-    $browserQuicPolicies[$target.Name] = $original
 }
 
 $installState = [ordered]@{
@@ -1140,7 +1129,6 @@ $installState = [ordered]@{
     ssl_cert_file_original = $sslFileOriginal
     ssl_cert_dir = $sslCertDir
     ssl_cert_dir_original = $sslDirOriginal
-    browser_quic_policies = $browserQuicPolicies
     network_intercept_mode = 'windivert'
     network_intercept_requested = $NetworkIntercept
     network_intercept_effective = $effectiveNetworkIntercept

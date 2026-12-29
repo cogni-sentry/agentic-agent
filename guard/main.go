@@ -173,7 +173,7 @@ func runDaemon(arguments []string) error {
 	pfAnchorFile := flags.String("pf-anchor-file", "", "per-terminal PF anchor lease file with mode 0600")
 	pfAnchorScope := flags.String("pf-anchor-scope", "", "optional isolated scope used to derive the macOS PF anchor; defaults to the terminal ID")
 	stateDB := flags.String("state-db", "", "SQLite database for sessions and process policy")
-	dbMaxBytes := flags.Int64("db-max-bytes", telemetry.DefaultDatabaseMaxBytes, "maximum combined bytes retained by terminal SQLite databases (hard limit 1 GiB)")
+	dbMaxBytes := flags.Int64("db-max-bytes", telemetry.DefaultDatabaseMaxBytes, "maximum combined bytes retained by terminal SQLite databases (hard limit 768 MiB)")
 	dbRetention := flags.Duration("db-retention", telemetry.DefaultRetention, "maximum age of terminal SQLite telemetry and analytics (default 168 hours)")
 	dbRetainSessions := flags.Int("db-retain-sessions", telemetry.DefaultDatabaseRetainSessions, "optional hard cap on closed sessions; 0 uses time and size limits only")
 	bridgeSocket := flags.String("bridge-socket", "", "trusted local bridge Unix socket (defaults next to state file)")
@@ -233,7 +233,7 @@ func runDaemon(arguments []string) error {
 		false,
 		"preflight the explicit proxy without installing OS capture or forcing unclassified traffic through the Gateway",
 	)
-	networkInterceptMode := flags.String("network-intercept-mode", envOrDefault("AGENTICGUARD_NETWORK_INTERCEPT_MODE", defaultNetworkInterceptMode()), "network-wide TCP interception backend: auto, ebpf, nftables, pf, or windivert")
+	networkInterceptMode := flags.String("network-intercept-mode", envOrDefault("AGENTICGUARD_NETWORK_INTERCEPT_MODE", defaultNetworkInterceptMode()), "network-wide TCP interception backend: auto, nftables, pf, or windivert")
 	networkInterceptListen := flags.String("network-intercept-listen", pfuid.DefaultRedirectListen, "loopback listener used by the macOS PF transparent bridge")
 	networkInterceptIPv6 := flags.Bool("network-intercept-ipv6", true, "intercept IPv6 TCP when the platform backend supports it")
 	networkInterceptPorts := flags.String("network-intercept-ports", envOrDefault("AGENTICGUARD_NETWORK_INTERCEPT_PORTS", "1:65535"), "PF destination TCP port range or list")
@@ -265,7 +265,6 @@ func runDaemon(arguments []string) error {
 			return nil
 		},
 	)
-	networkInterceptCgroup := flags.String("network-intercept-cgroup", envOrDefault("AGENTICGUARD_NETWORK_INTERCEPT_CGROUP", "/sys/fs/cgroup"), "cgroup v2 scope for native Linux eBPF interception; production uses the system root")
 	gatewayFailureMode := flags.String("gateway-failure-mode", explicit.GatewayFailureModeFailOpen, "legacy policy-blocking compatibility switch; management-platform network loss always uses terminal direct fallback")
 	originRelayEnabled := flags.Bool("origin-relay", false, "register terminal origin egress relay with the gateway")
 	originRelayEgressProxy := flags.String("origin-relay-egress-proxy", "", "HTTP CONNECT proxy used for relayed origin connections, for example the VPN local proxy")
@@ -320,7 +319,7 @@ func runDaemon(arguments []string) error {
 	}
 	*networkInterceptMode = strings.ToLower(strings.TrimSpace(*networkInterceptMode))
 	if !validNetworkInterceptMode(*networkInterceptMode) {
-		return errors.New("--network-intercept-mode must be pf, windivert, auto, ebpf, or nftables")
+		return errors.New("--network-intercept-mode must be pf, windivert, auto, or nftables")
 	}
 	if *networkIntercept {
 		if err := requireLoopback(*networkInterceptListen); err != nil {
@@ -649,7 +648,6 @@ func runDaemon(arguments []string) error {
 				runtime.GOOS == "windows" && strings.EqualFold(strings.TrimSpace(*networkInterceptMode), "windivert") ||
 				runtime.GOOS == "linux" &&
 					(strings.EqualFold(strings.TrimSpace(*networkInterceptMode), "auto") ||
-						strings.EqualFold(strings.TrimSpace(*networkInterceptMode), "ebpf") ||
 						strings.EqualFold(strings.TrimSpace(*networkInterceptMode), "nftables"))),
 		HookToken: readHookToken(*stateFile),
 		CertificateRejectedHandler: func(target string, process telemetry.ProcessInfo) {
@@ -873,6 +871,41 @@ func runDaemon(arguments []string) error {
 			result.TrimmedSessions,
 		)
 	})
+	go func() {
+		maintainCaptures := func() {
+			if ctx.Err() != nil {
+				return
+			}
+			result, err := proxy.PruneAICaptureStorage()
+			if err != nil {
+				log.Printf("AI capture maintenance: %v", err)
+				return
+			}
+			if result.BeforeBytes == result.AfterBytes &&
+				result.RemovedPending == 0 && result.RemovedStages == 0 {
+				return
+			}
+			log.Printf(
+				"AI capture maintenance: before=%d after=%d removed_captures=%d removed_pending=%d removed_stages=%d",
+				result.BeforeBytes,
+				result.AfterBytes,
+				result.RemovedCapture,
+				result.RemovedPending,
+				result.RemovedStages,
+			)
+		}
+		maintainCaptures()
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				maintainCaptures()
+			}
+		}
+	}()
 	if managementConfigured {
 		go proxy.RunHealthMonitorWithTimeout(ctx, *heartbeatInterval, *heartbeatTimeout, *heartbeatFailures, func(healthErr error) {
 			current := currentLease
@@ -1009,7 +1042,6 @@ func runDaemon(arguments []string) error {
 			LocalProxyListenAddress:   *listenAddress,
 			InternalLoopbackEndpoints: internalLoopbackEndpoints,
 			Mode:                      *networkInterceptMode,
-			CgroupPath:                *networkInterceptCgroup,
 			Store:                     telemetryStore,
 			EnableIPv6:                *networkInterceptIPv6,
 			DestPorts:                 *networkInterceptPorts,
@@ -1257,7 +1289,7 @@ func networkInterceptActivationTransition(active *atomic.Bool, ready bool) bool 
 
 func validNetworkInterceptMode(value string) bool {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "pf", "windivert", "auto", "ebpf", "nftables":
+	case "pf", "windivert", "auto", "nftables":
 		return true
 	default:
 		return false
@@ -1272,7 +1304,7 @@ func platformNetworkInterceptEnabled(mode string) bool {
 	if mode == "windivert" {
 		return runtime.GOOS == "windows"
 	}
-	return runtime.GOOS == "linux" && (mode == "auto" || mode == "ebpf" || mode == "nftables")
+	return runtime.GOOS == "linux" && (mode == "auto" || mode == "nftables")
 }
 
 func parsePassThroughTCPPorts(value string) ([]int, error) {

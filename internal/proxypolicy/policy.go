@@ -257,12 +257,12 @@ func NonAIBypassDecision(
 			(rule.Port != 0 && rule.Port != port) {
 			continue
 		}
-		if rule.AppID != "" && strings.EqualFold(rule.AppID, appID) {
-			return true
-		}
-		if rule.ProcessPath != "" && processPath != "" &&
-			(processPath == rule.ProcessPath ||
-				strings.HasPrefix(processPath, rule.ProcessPath+"/")) {
+		appMatched := rule.AppID == "" || strings.EqualFold(rule.AppID, appID)
+		pathMatched := rule.ProcessPath == "" ||
+			(processPath != "" &&
+				(processPath == rule.ProcessPath ||
+					strings.HasPrefix(processPath, rule.ProcessPath+"/")))
+		if appMatched && pathMatched {
 			return true
 		}
 	}

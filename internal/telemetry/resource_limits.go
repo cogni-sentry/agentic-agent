@@ -6,14 +6,19 @@ import (
 	"runtime"
 	"runtime/debug"
 	"time"
+
+	"agentic-agent/internal/storagepolicy"
 )
 
 const (
-	// Hard per-terminal resource budgets. CPUPercent is measured relative to
-	// one fully occupied core, so 20% is 0.2 core.
+	// Product acceptance thresholds. CPUPercent is measured relative to one
+	// fully occupied core, so 20% is the 0.2-core validation target used by
+	// resource tests and live installation checks. Platform hard backstops are
+	// configured separately because only some operating systems expose a
+	// process-level CPU rate limit.
 	MaxTerminalCPUPercent  = 20.0
 	MaxTerminalMemoryBytes = uint64(500 << 20)
-	MaxTerminalDiskBytes   = int64(1 << 30)
+	MaxTerminalDiskBytes   = storagepolicy.TotalBytes
 
 	// The Go soft limit controls how much live heap the collector targets. The
 	// executable, stacks, mappings and native bookkeeping add substantially

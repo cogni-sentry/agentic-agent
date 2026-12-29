@@ -158,9 +158,9 @@ else
 fi
 
 if "$PYTHON" -c "import sys; sys.exit(0 if float('$resource_cpu') <= 20.0 else 1)"; then
-    pass "terminal CPU=${resource_cpu}% (<= 20% = 0.2 core)"
+    pass "terminal CPU=${resource_cpu}% (<= 20% = 0.2-core acceptance target)"
 else
-    fail "terminal CPU=${resource_cpu}% exceeds hard 0.2-core budget"
+    fail "terminal CPU=${resource_cpu}% exceeds the 0.2-core acceptance target"
 fi
 if (( resource_memory <= 524288000 )); then
     pass "terminal memory=${resource_memory} bytes (<= 500 MiB)"

@@ -33,7 +33,10 @@
 - 没有管理地址、证书缺失或管理凭据无效时以本地独立模式启动；本地 MITM CA、识别、
   资产、会话、SQLite 与 Desktop 不依赖管理平台，凭据错误不能被当作继续使用不完整
   mTLS 配置的理由。
-- 终端内部故障触发 fail-open，立即清理 PF/eBPF/WinDivert，优先恢复业务网络。
+- 终端内部故障触发 fail-open，立即清理 PF/nftables/WinDivert，优先恢复业务网络。
+- Guard 不接收 UDP、不解密 QUIC。QUIC 降级默认开启，三个平台对 UDP/443 返回
+  ICMP Port Unreachable，等待支持回退的客户端自行改用 TCP/TLS；关闭开关后
+  UDP/443 恢复原始路径。该机制不是 QUIC 内容检查，也不能覆盖仅支持 QUIC 的客户端。
 - PF 透明金丝雀失败后保持直连；2 秒网络守护采用 60 秒起、逐次翻倍且最多 30 分钟
   的指数退避重新验证，不得形成秒级重启循环。瞬时代理/VPN 或启动竞态恢复后可自动
   重新接管，显式启动可立即重试。
@@ -61,7 +64,7 @@
 | 平台 | 流量入口 | 启动预检 | 平台离线策略 | 崩溃/退出清理 |
 | --- | --- | --- | --- | --- |
 | macOS | PF | 本地 MITM + 系统信任链 + 显式数据路径 + PF 透明金丝雀；管理凭据不是前置条件 | 保持 PF/本地 MITM，AI 流量直接回源 | Guard 退出立即清锚点 + 主安全看门狗 + 独立常驻 `network-fence` |
-| Linux | eBPF / nftables | 本地 MITM 与后端自检；管理凭据不是前置条件 | 保持本地代理，AI 流量直接回源 | SIGTERM backend.Close + 控制器清理 nft table + 单服务内独立 `agenticguard-network-watch` 子进程（TERM+CONT，超时 KILL） |
+| Linux | nftables + 动态 QUIC filter chain | 本地 MITM 与后端自检；管理凭据不是前置条件 | 保持本地代理，AI 流量直接回源 | SIGTERM backend.Close + 控制器清理 nft table + 单服务内独立 `agenticguard-network-watch` 子进程（TERM+CONT，超时 KILL） |
 | Windows | WinDivert | 本地 MITM、终端 CA 信任与驱动自检；管理凭据不是前置条件 | 保持本地代理，AI 流量直接回源 | 过滤器关闭 + network-safety 清理 |
 
 ## 直连例外
@@ -109,7 +112,7 @@ macOS 默认保持用户原系统/VPN 代理设置不变，由 PF 捕获应用�
   SSE 事件和 WebSocket 帧会在 8 MiB 预算内还原后再判定。
 - AI 请求增量处理属于 macOS、Linux、Windows 共用数据面，必须在
   `internal/explicit` 的本地 MITM 管线中实现并进行三端构建/平台测试；PF、
-  eBPF/nftables、WinDivert 只提供流量入口，不得各自维护不同增量语义。
+  nftables、WinDivert 只提供流量入口，不得各自维护不同增量语义。
 - `non_ai` 在终端沿原网络链路回源；只有匹配已知模型消息格式的 `ai` 在平台可用时
   向 Gateway 上报明文审计。
 - 平台可用时，源站连接和响应交付仍由终端完成；请求发送前和响应交付前是否等待
@@ -120,6 +123,8 @@ macOS 默认保持用户原系统/VPN 代理设置不变，由 PF 捕获应用�
 - 平台恢复后自动恢复明文上报和可选的 AI 决策等待，不改变终端本地回源主体。
 - MITM 异常、内部 panic、捕获后端异常或持续本地网络阻塞触发熔断，清空系统捕获规则。
 - Guard 正常退出、异常退出和 watchdog 兜底都必须幂等清空 PF/nftables/WinDivert。
+- 独立看门狗状态采集统一使用轻量 `/api/control-status`；周期守护不得读取完整
+  `/api/snapshot`，避免高负载时因资源采样、分析查询和大 JSON 序列化误判 Guard。
 - macOS 的常驻观测器只清理网络策略并辅助终止同一个持续无响应的 PID；新启动 PID 拥有独立宽限期，避免与正常重启竞争。
 - PF 子 anchor 有规则不代表已生效，必须确认主规则集引用了 Apple anchors。
 - macOS 透明桥使用 `127.0.0.2` 专用回环别名；Guard、主看门狗、独立观测器、安装器和卸载器清规则时必须同步终止该重定向状态，避免旧 state 指向已停止或复用的端口。
@@ -141,9 +146,9 @@ Windows 构建脚本也支持：
 ## 验收矩阵
 
 - macOS：`./scripts/verify-macos-agent.sh`
-- Linux：`./packaging/linux/test-control.sh`、`test-network-watch.sh`，以及分别设置
-  `AGENTICGUARD_E2E_NETWORK_MODE=ebpf` 和 `AGENTICGUARD_E2E_NETWORK_MODE=nftables`
-  运行 `./e2e/linux/proxy-circuit.sh`。两种模式都必须独立验证在线双向
+- Linux：`./packaging/linux/test-control.sh`、`test-network-watch.sh`，以及设置
+  `AGENTICGUARD_E2E_NETWORK_MODE=nftables` 运行 `./e2e/linux/proxy-circuit.sh`。
+  nftables 模式必须独立验证在线双向
   审计、平台断网、SIGSTOP 熔断、规则清理和原服务恢复；完整安装包使用
   `make package-linux-e2e`。
 - Windows：`pwsh -NoProfile -File .\e2e\windows\windivert-e2e.ps1`

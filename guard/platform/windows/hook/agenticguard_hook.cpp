@@ -54,7 +54,6 @@ struct Config {
     // ProxyLane-style: 443 without a cached name is still tunnelled by IP; the
 // gateway picks the MITM certificate from the ClientHello SNI.
 bool requireHostnameFor443 = false;
-    bool blockQUIC = false;
     // Inject the hook DLL into children at process creation. Chromium sandboxes a
     // child before its first instruction, so post-hoc injection of the network
     // service fails; creation-time injection is the only way in.
@@ -631,7 +630,6 @@ std::wstring ReadTokenFile() {
 void LoadFallbackConfig(Config* config) {
     config->enabled = true;
     config->requireHostnameFor443 = false;
-    config->blockQUIC = false;
     config->injectChildren = true;
     config->deferChildCig = true;
     config->guard = sockaddr_in{};
@@ -654,9 +652,8 @@ void LoadConfigLocked() {
     } else {
         config.enabled = ReadDword(key, L"Enabled", 0) != 0;
         config.requireHostnameFor443 = ReadDword(key, L"RequireHostname443", 0) != 0;
-            config.blockQUIC = ReadDword(key, L"BlockQUIC", 0) != 0;
         config.injectChildren = ReadDword(key, L"InjectChildren", 1) != 0;
-    config.deferChildCig = ReadDword(key, L"DeferChildCig", 1) != 0;
+        config.deferChildCig = ReadDword(key, L"DeferChildCig", 1) != 0;
         address = ReadString(key, L"GuardAddress");
         if (!ParseGuardAddress(address, config.guard)) {
             Log("config: invalid GuardAddress; hooks stay disabled");
@@ -720,7 +717,6 @@ void LoadConfigLocked() {
             return length > 0 ? narrow : "<invalid>";
         }(),
         ports, config.requireHostnameFor443 ? 1 : 0);
-    Log("config: blockQUIC=%d", config.blockQUIC ? 1 : 0);
     Log("config: injectChildren=%d", config.injectChildren ? 1 : 0);
     Log("config: deferChildCig=%d", config.deferChildCig ? 1 : 0);
     Log("config: identityToken=%d", config.clientToken.empty() ? 0 : 1);
@@ -2212,21 +2208,7 @@ bool TryRedirect(SOCKET socket, const sockaddr* address, int length, bool* redir
     return true;
 }
 
-bool BlockedQuicDatagram(SOCKET socket, const sockaddr* address) {
-    if (!g_config.blockQUIC || address == nullptr) {
-        return false;
-    }
-    if (SocketType(socket) != SOCK_DGRAM) {
-        return false;
-    }
-    return PortOf(address) == 443;
-}
-
 int WSAAPI HookConnect(SOCKET socket, const struct sockaddr* address, int length) {
-    if (BlockedQuicDatagram(socket, address)) {
-        WSASetLastError(WSAECONNREFUSED);
-        return SOCKET_ERROR;
-    }
     if (TryForwardLocalProxy(socket, address)) {
         if (IsNonBlocking(socket)) {
             WSASetLastError(WSAEWOULDBLOCK);
@@ -2273,10 +2255,6 @@ int WSAAPI HookIoctlSocket(SOCKET socket, long command, u_long* argument) {
 
 int WSAAPI HookWSAConnect(SOCKET socket, const struct sockaddr* address, int length,
                           LPWSABUF callerData, LPWSABUF calleeData, LPQOS sqos, LPQOS gqos) {
-    if (BlockedQuicDatagram(socket, address)) {
-        WSASetLastError(WSAECONNREFUSED);
-        return SOCKET_ERROR;
-    }
     bool redirected = false;
     bool redirectedOk = SafeTryRedirect(socket, address, length, &redirected);
     if (redirectedOk) {
@@ -2445,26 +2423,12 @@ HANDLE WINAPI HookCreateIoCompletionPort(
 
 int WSAAPI HookSendTo(SOCKET socket, const char* buffer, int length, int flags,
                       const struct sockaddr* to, int toLength) {
-    __try {
-        if (g_config.blockQUIC && to != nullptr && PortOf(to) == 443) {
-            WSASetLastError(WSAECONNREFUSED);
-            return SOCKET_ERROR;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
     return g_realSendTo(socket, buffer, length, flags, to, toLength);
 }
 
 int WSAAPI HookWSASendTo(SOCKET socket, LPWSABUF buffers, DWORD bufferCount, LPDWORD sent,
                          DWORD flags, const struct sockaddr* to, int toLength,
                          LPWSAOVERLAPPED overlapped, LPWSAOVERLAPPED_COMPLETION_ROUTINE completion) {
-    __try {
-        if (g_config.blockQUIC && to != nullptr && PortOf(to) == 443) {
-            WSASetLastError(WSAECONNREFUSED);
-            return SOCKET_ERROR;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
     return g_realWSASendTo(socket, buffers, bufferCount, sent, flags, to, toLength, overlapped, completion);
 }
 

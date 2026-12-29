@@ -57,6 +57,17 @@ func (p *Proxy) writeLocalAICapture(
 	return store.Write(captureID, source)
 }
 
+// PruneAICaptureStorage applies the capture directory's time and capacity
+// policy. Guard calls it on its periodic maintenance path so an offline
+// management platform cannot let pending captures grow without bound.
+func (p *Proxy) PruneAICaptureStorage() (aicapture.PruneResult, error) {
+	store, err := p.localAICaptureStore()
+	if err != nil {
+		return aicapture.PruneResult{}, err
+	}
+	return store.PruneNow(), nil
+}
+
 func openLocalAICapture(capture aicapture.Capture) (*os.File, error) {
 	return os.Open(capture.Path)
 }

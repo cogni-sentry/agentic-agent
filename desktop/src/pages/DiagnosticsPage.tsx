@@ -135,7 +135,7 @@ export function DiagnosticsPage({
               </dl>
               <div className="coverage-panel" data-testid="network-coverage">
                 <div className="coverage-heading">
-                  <div><strong>保护范围</strong><span>网络层接管全部业务 TCP，仅 SSH 22、RDP 3389 和管理平台例外；无法识别协议或取得明文时立即回源。</span></div>
+                  <div><strong>保护范围</strong><span>网络层接管全部业务 TCP，仅 SSH 22、RDP 3389 和管理平台例外；QUIC 降级通过 UDP/443 端口不可达促使客户端回退 TLS，Guard 不解析 QUIC 明文。</span></div>
                   <Badge tone={coverage.unsupported.length ? "warn" : "good"}>
                     {coverage.unsupported.length ? `TCP 已接管 · ${coverage.unsupported.length} 类未接管` : "传输层完整"}
                   </Badge>
@@ -145,7 +145,7 @@ export function DiagnosticsPage({
                   <div className={network.local_proxy_endpoints?.length || !network.ready ? "covered" : "uncovered"}><span>本地 HTTP 代理</span><strong>{network.local_proxy_endpoints?.length ? "已展开检查" : network.ready ? "未检测到" : "等待接管"}</strong><small>浏览器 CONNECT 不再绕过</small></div>
                   <div className="covered"><span>无法识别/取明文</span><strong>立即回源</strong><small>不等待平台，不再绕回 Guard</small></div>
                   <div className={coverage.dns ? "covered" : "uncovered"}><span>域名查询</span><strong>{coverage.dns ? "已保护" : "保持直连"}</strong><small>使用系统解析</small></div>
-                  <div className={coverage.quic ? "covered" : "uncovered"}><span>快速 UDP</span><strong>{coverage.quic ? "已保护" : "保持直连"}</strong><small>QUIC / HTTP3</small></div>
+                  <div className={coverage.quicDowngrade ? "covered" : "uncovered"}><span>QUIC / UDP 443</span><strong>{coverage.quicDowngrade ? "已降级到 TLS" : "原始路径"}</strong><small>{coverage.quicDowngrade ? "ICMP 端口不可达后回退" : "不解析 QUIC 明文"}</small></div>
                 </div>
                 <div className="coverage-foot">
                   <span><strong>{coverage.activeGateway}</strong> 条活动连接经 Gateway</span>

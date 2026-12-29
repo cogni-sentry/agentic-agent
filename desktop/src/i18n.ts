@@ -1325,7 +1325,20 @@ const supplementalTranslations: Record<string, string> = {
   "立即回源": "Immediate origin fallback",
   "保持直连": "Keep direct",
   "使用系统解析": "Use system resolution",
-  "快速 UDP": "QUIC/UDP",
+  "QUIC / UDP 443": "QUIC / UDP 443",
+  "已降级到 TLS": "Downgraded to TLS",
+  "原始路径": "Original path",
+  "ICMP 端口不可达后回退": "Falls back after ICMP port unreachable",
+  "不解析 QUIC 明文": "QUIC payload is not inspected",
+  "QUIC 连接降级": "QUIC connection downgrade",
+  "对目标 UDP/443 返回 ICMP 端口不可达，促使支持回退的应用改用 TCP/TLS，再接受明文检查。关闭后 UDP/443 恢复原始路径。":
+    "Returns ICMP port-unreachable for UDP/443 so compatible apps fall back to TCP/TLS for plaintext inspection. Disable to restore the original UDP/443 path.",
+  "QUIC 强制降级到 TLS": "Force QUIC downgrade to TLS",
+  "默认开启": "Enabled by default",
+  "管理平台下发的新策略可更新此设置；在终端上的修改也会立即持久化并热更新网络规则。":
+    "A new management policy can update this setting; terminal changes are persisted and applied to network rules immediately.",
+  "TLS 降级已启用": "TLS downgrade enabled",
+  "QUIC 原始路径": "Original QUIC path",
   "通常由平台管理员提供，格式为地址:端口。": "Usually provided by an administrator as address:port.",
   "留空时使用 Gateway 地址中的主机名。": "Leave empty to use the host from the gateway address.",
   "浏览器预览模式只读；请在 AgenticGuard Desktop App 中修改连接。":
@@ -1486,8 +1499,8 @@ const supplementalTranslations: Record<string, string> = {
     "Review runtime evidence, related Skills and MCP servers, network targets, and proxy status.",
   "识别到的 AI 应用默认受保护；你可以主动停止某个应用或整体网络保护。":
     "Recognized AI apps are protected by default. You can pause protection for one app or globally.",
-  "网络层接管全部业务 TCP，仅 SSH 22、RDP 3389 和管理平台例外；无法识别协议或取得明文时立即回源。":
-    "Network interception covers all business TCP except SSH 22, RDP 3389, and the management service. Unrecognized protocols or opaque traffic fall back immediately.",
+  "网络层接管全部业务 TCP，仅 SSH 22、RDP 3389 和管理平台例外；QUIC 降级通过 UDP/443 端口不可达促使客户端回退 TLS，Guard 不解析 QUIC 明文。":
+    "Network interception covers all business TCP except SSH 22, RDP 3389, and the management service. QUIC downgrade returns UDP/443 port-unreachable so clients fall back to TLS; Guard does not inspect QUIC plaintext.",
   "策略生效": "policy active",
   "高级设置": "Advanced settings",
   "策略模拟": "Policy simulation",

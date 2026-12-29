@@ -111,9 +111,26 @@ func TestMaintenanceTruncatesWALAfterCapacityCompaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.DeletedSessions == 0 || after.Size() >= before.Size()/2 {
-		t.Fatalf("maintenance did not truncate capacity: before=%d after=%d deleted=%d",
+	if result.DeletedSessions != capacityCleanupBatch(24) ||
+		after.Size() >= before.Size() {
+		t.Fatalf("maintenance did not remove the oldest fifth: before=%d after=%d deleted=%d",
 			before.Size(), after.Size(), result.DeletedSessions)
+	}
+	wal, err := os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wal.Size() >= 1<<20 {
+		t.Fatalf("maintenance left oversized WAL: %d bytes", wal.Size())
+	}
+	for round := 0; round < 10 && result.AfterBytes > 4<<20; round++ {
+		result, err = database.Maintain(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if result.AfterBytes > 4<<20 {
+		t.Fatalf("repeated bounded maintenance did not converge: %#v", result)
 	}
 }
 
@@ -149,7 +166,20 @@ func TestMaintenanceTrimsActiveConversationContentBeforeExceedingQuota(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.TrimmedSessions == 0 || result.AfterBytes > 4<<20 {
+	wantFirstBatch := capacityCleanupBatch(sessionCount)
+	if result.TrimmedSessions != wantFirstBatch || result.AfterBytes >= result.BeforeBytes {
+		t.Fatalf(
+			"active-session first cleanup = %#v, want oldest %d",
+			result, wantFirstBatch,
+		)
+	}
+	for round := 0; round < 10 && result.AfterBytes > 4<<20; round++ {
+		result, err = database.Maintain(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if result.AfterBytes > 4<<20 {
 		t.Fatalf("active-session capacity cleanup = %#v, want <= 4 MiB", result)
 	}
 	sessions, err := database.LoadSessions(sessionCount)

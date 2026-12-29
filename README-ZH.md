@@ -1,7 +1,7 @@
 # Agentic Agent
 
 [![开源协议：Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-D22128?logo=apache&logoColor=white)](LICENSE)
-[![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Go 1.26.11+](https://img.shields.io/badge/Go-1.26.11%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Desktop：Tauri](https://img.shields.io/badge/Desktop-Tauri-24C8DB?logo=tauri&logoColor=white)](desktop/README.md)
 ![macOS](https://img.shields.io/badge/macOS-supported-000000?logo=apple&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-supported-FCC624?logo=linux&logoColor=black)
@@ -31,9 +31,11 @@ AgenticGuard 目前处于早期未签名预览阶段。macOS、Linux 和 Windows
 本预览版用于评估，不应作为生产环境的安全边界。安装需要管理员或 root 权限，并会配置
 系统级网络接管、本地证书信任、服务和生命周期控制。请在安装前阅读
 [跨平台安装流程与授权边界](docs/installer-flow.md)。当前系统级网络检查范围覆盖兼容的
-HTTP/TLS AI 流量，不包括 UDP、DNS 和 QUIC。非 AI 或无法识别的连接，以及捕获后端
-故障，均按文档中的回源或 fail-open 规则处理。AgenticGuard 不能替代操作系统隔离、
-最小权限、短期最小范围凭据，或重要操作前的人工审批。
+HTTP/TLS AI 流量；Guard 不检查 QUIC/HTTP3 明文、DNS 或 UDP/443 以外的 UDP。默认情况下，
+平台网络层对出站 UDP/443 返回 ICMP Port Unreachable，促使支持回退的客户端改用可检查的
+TCP/TLS；该 QUIC 降级可在终端或管理策略中关闭，关闭后 UDP/443 恢复原始路径。非 AI
+或无法识别的连接，以及捕获后端故障，均按文档中的回源或 fail-open 规则处理。
+AgenticGuard 不能替代操作系统隔离、最小权限、短期最小范围凭据，或重要操作前的人工审批。
 
 ## 项目价值
 
@@ -76,8 +78,10 @@ HTTP/TLS AI 流量，不包括 UDP、DNS 和 QUIC。非 AI 或无法识别的连
 契约，不携带或依赖服务端实现。没有管理凭据时自动进入本地独立模式；AI/非 AI 分流、
 内容边界、本地资产与会话、资源趋势和 SQLite 统计继续工作。
 
-统计分析使用独立 `guard.db.analytics`，默认保留七天，且主库、WAL 与分析库共享
-1 GiB 硬上限。源站回源始终由终端本地完成。
+统计分析使用独立 `guard.db.analytics`，默认保留七天。主库、WAL 与分析库共享
+768 MiB，AI capture、暂存文件与待补传 outbox 共享余下 256 MiB，使产品数据目录
+保持在 1 GiB 预算内。任一分配超限时，每次维护清理最老约 20% 的可清理数据，
+活动会话、配置与当前连接不会被删除。源站回源始终由终端本地完成。
 
 系统级捕获、管理服务可达性和捕获后端失败属于不同状态。服务离线不撤销本地捕获；
 捕获后端预检或运行中探针失败必须 fail-open。状态语义和运维步骤见：
@@ -131,7 +135,7 @@ make desktop-web
 
 `npm --prefix desktop run build` 也会自动同步嵌入 Web 资源。
 
-构建 Linux Guard 和 eBPF 资产：
+构建 Linux Guard 目标：
 
 ```bash
 make build-guard-linux

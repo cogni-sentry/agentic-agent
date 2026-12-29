@@ -15,7 +15,7 @@ $recoveryPath = Join-Path $InstallDir 'network-safety-recovery.json'
 $directMarkerPath = Join-Path $InstallDir 'network-safety-direct.txt'
 $heartbeatPath = Join-Path $InstallDir 'network-safety-heartbeat.json'
 $logPath = Join-Path $InstallDir 'network-safety.log'
-$snapshotUrl = 'http://127.0.0.1:18081/api/snapshot'
+$controlStatusUrl = 'http://127.0.0.1:18081/api/control-status'
 $healthUrl = 'http://127.0.0.1:18080/healthz'
 $guardPath = if ($GuardExecutable) { $GuardExecutable } else { Join-Path $InstallDir 'guard.exe' }
 $systemProxyGuardPath = Join-Path $InstallDir 'system-proxy-guard.ps1'
@@ -87,16 +87,16 @@ function Test-LocalGuardHealth {
     }
 }
 
-function Test-NetworkCaptureActive {
+function Test-NetworkCaptureReady {
     try {
-        $snapshot = Invoke-RestMethod -Uri $snapshotUrl -TimeoutSec 2
-        if ($null -eq $snapshot.network_intercept) {
+        $status = Invoke-RestMethod -Uri $controlStatusUrl -TimeoutSec 2
+        if ($null -eq $status.network_intercept_ready) {
             return $false
         }
-        return [bool]$snapshot.network_intercept.enabled
+        return [bool]$status.network_intercept_ready
     } catch {
-        # If the local snapshot is unavailable the process may be wedged with
-        # an open WinDivert handle. Keep the conservative circuit-breaker path.
+        # If the lightweight status feed is unavailable the process may be
+        # wedged with an open WinDivert handle. Keep the conservative path.
         return $true
     }
 }
@@ -220,7 +220,7 @@ do {
                 Set-ConsecutiveFailures 0
                 Remove-Item -LiteralPath $recoveryPath -Force -ErrorAction SilentlyContinue
                 Remove-Item -LiteralPath $directMarkerPath -Force -ErrorAction SilentlyContinue
-            } elseif (-not (Test-NetworkCaptureActive)) {
+            } elseif (-not (Test-NetworkCaptureReady)) {
                 # Gateway loss is not itself a network hazard. WinDivert has
                 # already switched to pass-through/direct mode, so keep Guard
                 # alive to retry the control plane automatically.

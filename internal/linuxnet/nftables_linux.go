@@ -258,9 +258,11 @@ func (backend *NftBackend) SetEnabled(enabled bool) error {
 	return backend.loadRulesLocked(backend.rules)
 }
 
-// SetQUICDowngrade atomically re-renders the filter only when the effective
-// setting changes. The Guard synchronization loop calls this before promoting
-// capture, so a platform or terminal toggle takes effect without a restart.
+// SetQUICDowngrade re-renders the exact filter table only when the effective
+// setting changes. Existing rules are removed before the replacement is
+// loaded, so capture is briefly fail-open during the update. The Guard
+// synchronization loop calls this before promoting capture, allowing a
+// platform or terminal toggle to take effect without a restart.
 func (backend *NftBackend) SetQUICDowngrade(enabled bool) error {
 	if backend == nil {
 		return errors.New("nftables backend is unavailable")

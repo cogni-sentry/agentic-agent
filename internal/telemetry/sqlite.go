@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"agentic-agent/internal/proxypolicy"
+	"agentic-agent/internal/storagepolicy"
 
 	_ "modernc.org/sqlite"
 )
@@ -1676,75 +1677,69 @@ func (store *SQLiteDB) Maintain(ctx context.Context) (MaintenanceResult, error) 
 	if err != nil {
 		return result, err
 	}
-	// Active sessions and live configuration are never discarded.
-	for current > targetBytes {
+	// Active sessions and live configuration are never discarded. A pressure
+	// pass removes at most the oldest fifth of each eligible data class. If
+	// the file remains over budget, later classes can also make their bounded
+	// contribution in this pass; the next maintenance cycle continues from the
+	// newly oldest data instead of looping and deleting an arbitrary multiple.
+	if current > targetBytes {
 		var closed int
 		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE state!='active'`).Scan(&closed); err != nil {
 			return result, err
 		}
-		if closed == 0 {
-			break
-		}
-		// One compaction is expensive. Remove enough of the oldest closed
-		// rows in one batch to cover the overage with headroom, then compact
-		// once. The old ten-percent loop could VACUUM the complete database
-		// repeatedly while Guard was serving traffic.
-		limit := int(int64(closed) * (current - targetBytes) * 5 / 4 / max(int64(1), current))
-		limit = min(closed, max(1, limit))
-		removed, err := store.deleteSessionQuery(
-			ctx,
-			`SELECT id FROM sessions WHERE state!='active'
-			 ORDER BY julianday(updated_at) ASC LIMIT ?`,
-			limit,
-		)
-		if err != nil {
-			return result, fmt.Errorf("enforce sqlite capacity: %w", err)
-		}
-		result.DeletedSessions += removed
-		if removed == 0 {
-			break
-		}
-		if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-			return result, err
-		}
-		if err := store.compactLocked(ctx); err != nil {
-			return result, fmt.Errorf("compact sqlite after capacity cleanup: %w", err)
-		}
-		if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-			return result, fmt.Errorf("truncate sqlite after capacity cleanup: %w", err)
-		}
-		current, err = store.fileBytesLocked()
-		if err != nil {
-			return result, err
+		limit := capacityCleanupBatch(int64(closed))
+		if limit > 0 {
+			removed, err := store.deleteSessionQuery(
+				ctx,
+				`SELECT id FROM sessions WHERE state!='active'
+				 ORDER BY julianday(updated_at) ASC LIMIT ?`,
+				limit,
+			)
+			if err != nil {
+				return result, fmt.Errorf("enforce sqlite capacity: %w", err)
+			}
+			result.DeletedSessions += removed
+			if removed > 0 {
+				if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+					return result, err
+				}
+				if err := store.compactLocked(ctx); err != nil {
+					return result, fmt.Errorf("compact sqlite after capacity cleanup: %w", err)
+				}
+				if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+					return result, fmt.Errorf("truncate sqlite after capacity cleanup: %w", err)
+				}
+				current, err = store.fileBytesLocked()
+				if err != nil {
+					return result, err
+				}
+			}
 		}
 	}
 	// Active sessions and live configuration are valuable, but a large
 	// normalized transcript must not make the database permanently exceed its
 	// quota. Preserve session identity, status and compact security matches;
 	// remove only the oldest bulk previews/structures and mark them truncated.
-	for current > targetBytes {
-		trimmed, trimErr := store.trimOldestSessionContentLocked(
-			ctx, current-targetBytes,
-		)
+	if current > targetBytes {
+		trimmed, trimErr := store.trimOldestSessionContentLocked(ctx)
 		if trimErr != nil {
 			return result, trimErr
 		}
 		result.TrimmedSessions += trimmed
-		if trimmed == 0 {
-			break
-		}
-		if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-			return result, err
-		}
-		if err := store.compactLocked(ctx); err != nil {
-			return result, fmt.Errorf("compact sqlite after content cleanup: %w", err)
-		}
-		if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-			return result, fmt.Errorf("truncate sqlite after content cleanup: %w", err)
-		}
-		current, err = store.fileBytesLocked()
-		if err != nil {
-			return result, err
+		if trimmed > 0 {
+			if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+				return result, err
+			}
+			if err := store.compactLocked(ctx); err != nil {
+				return result, fmt.Errorf("compact sqlite after content cleanup: %w", err)
+			}
+			if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+				return result, fmt.Errorf("truncate sqlite after content cleanup: %w", err)
+			}
+			current, err = store.fileBytesLocked()
+			if err != nil {
+				return result, err
+			}
 		}
 	}
 	// The AI message ledger can be much larger than the session rows that refer
@@ -1752,29 +1747,26 @@ func (store *SQLiteDB) Maintain(ctx context.Context) (MaintenanceResult, error) 
 	// what keeps SQLite above the shared capacity threshold. Invalidating the
 	// small derived watermarks forces any future replay of a still-used
 	// conversation to be classified and reported again from complete content.
-	for current > targetBytes {
-		removed, removeErr := store.deleteOldestConversationMessagesLocked(
-			ctx, current-targetBytes,
-		)
+	if current > targetBytes {
+		removed, removeErr := store.deleteOldestConversationMessagesLocked(ctx)
 		if removeErr != nil {
 			return result, fmt.Errorf("enforce sqlite history capacity: %w", removeErr)
 		}
 		result.DeletedMessages += removed
-		if removed == 0 {
-			break
-		}
-		if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-			return result, err
-		}
-		if err := store.compactLocked(ctx); err != nil {
-			return result, fmt.Errorf("compact sqlite after message cleanup: %w", err)
-		}
-		if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-			return result, fmt.Errorf("truncate sqlite after message cleanup: %w", err)
-		}
-		current, err = store.fileBytesLocked()
-		if err != nil {
-			return result, err
+		if removed > 0 {
+			if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+				return result, err
+			}
+			if err := store.compactLocked(ctx); err != nil {
+				return result, fmt.Errorf("compact sqlite after message cleanup: %w", err)
+			}
+			if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+				return result, fmt.Errorf("truncate sqlite after message cleanup: %w", err)
+			}
+			current, err = store.fileBytesLocked()
+			if err != nil {
+				return result, err
+			}
 		}
 	}
 	if store.analytics != nil {
@@ -1808,33 +1800,33 @@ func (store *SQLiteDB) Maintain(ctx context.Context) (MaintenanceResult, error) 
 
 func (store *SQLiteDB) deleteOldestConversationMessagesLocked(
 	ctx context.Context,
-	overageBytes int64,
 ) (int64, error) {
-	if overageBytes <= 0 {
+	var total int64
+	if err := store.db.QueryRowContext(
+		ctx, `SELECT COUNT(*) FROM ai_conversation_messages`,
+	).Scan(&total); err != nil {
+		return 0, err
+	}
+	limit := capacityCleanupBatch(total)
+	if limit == 0 {
 		return 0, nil
 	}
 	rows, err := store.db.QueryContext(ctx, `
-		SELECT rowid, length(content)
+		SELECT rowid
 		  FROM ai_conversation_messages
 		 ORDER BY julianday(last_seen_at) ASC, rowid ASC
-		 LIMIT 50000`)
+		 LIMIT ?`, limit)
 	if err != nil {
 		return 0, err
 	}
-	rowIDs := make([]int64, 0, 64)
-	target := overageBytes + overageBytes/4
-	var estimated int64
+	rowIDs := make([]int64, 0, limit)
 	for rows.Next() {
-		var rowID, contentBytes int64
-		if err := rows.Scan(&rowID, &contentBytes); err != nil {
+		var rowID int64
+		if err := rows.Scan(&rowID); err != nil {
 			_ = rows.Close()
 			return 0, err
 		}
 		rowIDs = append(rowIDs, rowID)
-		estimated += contentBytes + 256
-		if estimated >= target {
-			break
-		}
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -1881,22 +1873,29 @@ func (store *SQLiteDB) deleteOldestConversationMessagesLocked(
 
 func (store *SQLiteDB) trimOldestSessionContentLocked(
 	ctx context.Context,
-	overageBytes int64,
 ) (int64, error) {
-	if overageBytes <= 0 {
+	const eligible = `(json_valid(ai_content_json) AND (
+			COALESCE(json_extract(ai_content_json, '$.request_preview'), '')<>'' OR
+			COALESCE(json_extract(ai_content_json, '$.response_preview'), '')<>'' OR
+			json_type(ai_content_json, '$.request_structure') IS NOT NULL OR
+			json_type(ai_content_json, '$.response_structure') IS NOT NULL
+		)) OR (NOT json_valid(ai_content_json) AND length(ai_content_json)>512)`
+	var total int64
+	if err := store.db.QueryRowContext(
+		ctx, `SELECT COUNT(*) FROM sessions WHERE `+eligible,
+	).Scan(&total); err != nil {
+		return 0, fmt.Errorf("count session content to trim: %w", err)
+	}
+	limit := capacityCleanupBatch(total)
+	if limit == 0 {
 		return 0, nil
 	}
 	rows, err := store.db.QueryContext(ctx, `
 		SELECT id, length(ai_content_json)
 		FROM sessions
-		WHERE (json_valid(ai_content_json) AND (
-			COALESCE(json_extract(ai_content_json, '$.request_preview'), '')<>'' OR
-			COALESCE(json_extract(ai_content_json, '$.response_preview'), '')<>'' OR
-			json_type(ai_content_json, '$.request_structure') IS NOT NULL OR
-			json_type(ai_content_json, '$.response_structure') IS NOT NULL
-		)) OR (NOT json_valid(ai_content_json) AND length(ai_content_json)>512)
+		WHERE `+eligible+`
 		ORDER BY julianday(updated_at) ASC, id ASC
-		LIMIT 256`)
+		LIMIT ?`, limit)
 	if err != nil {
 		return 0, fmt.Errorf("select session content to trim: %w", err)
 	}
@@ -1904,9 +1903,7 @@ func (store *SQLiteDB) trimOldestSessionContentLocked(
 		id     string
 		length int64
 	}
-	candidates := make([]candidate, 0, 32)
-	var estimated int64
-	target := overageBytes + overageBytes/4
+	candidates := make([]candidate, 0, limit)
 	for rows.Next() {
 		var item candidate
 		if err := rows.Scan(&item.id, &item.length); err != nil {
@@ -1914,10 +1911,6 @@ func (store *SQLiteDB) trimOldestSessionContentLocked(
 			return 0, err
 		}
 		candidates = append(candidates, item)
-		estimated += item.length
-		if estimated >= target {
-			break
-		}
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -1970,6 +1963,14 @@ func (store *SQLiteDB) trimOldestSessionContentLocked(
 		return 0, err
 	}
 	return trimmed, nil
+}
+
+func capacityCleanupBatch(total int64) int64 {
+	if total <= 0 {
+		return 0
+	}
+	return max(int64(1), (total+storagepolicy.CleanupDivisor-1)/
+		storagepolicy.CleanupDivisor)
 }
 
 // compactLocked releases free pages without creating a second database copy
@@ -2151,6 +2152,19 @@ func (store *SQLiteDB) RunMaintenance(ctx context.Context, interval time.Duratio
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
+	run := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		result, err := store.Maintain(ctx)
+		if report != nil && (err != nil ||
+			result.BeforeBytes != result.AfterBytes ||
+			result.DeletedSessions > 0 ||
+			result.TrimmedSessions > 0) {
+			report(result, err)
+		}
+	}
+	run()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -2158,13 +2172,7 @@ func (store *SQLiteDB) RunMaintenance(ctx context.Context, interval time.Duratio
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			result, err := store.Maintain(ctx)
-			if report != nil && (err != nil ||
-				result.BeforeBytes != result.AfterBytes ||
-				result.DeletedSessions > 0 ||
-				result.TrimmedSessions > 0) {
-				report(result, err)
-			}
+			run()
 		}
 	}
 }

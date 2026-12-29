@@ -252,7 +252,7 @@ func TestNftablesFallbackCapturesAllUsersAndOriginalDestination(t *testing.T) {
 				target,
 			)
 			if err != nil {
-				t.Fatalf("generic process resolution without eBPF: %v", err)
+				t.Fatalf("generic process resolution: %v", err)
 			}
 			if process.PID <= 0 || !strings.HasSuffix(process.Executable, "/curl") {
 				t.Fatalf(

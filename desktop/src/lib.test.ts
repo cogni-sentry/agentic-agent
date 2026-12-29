@@ -213,8 +213,9 @@ describe("desktop view model", () => {
     expect(guardLabel(snapshot)).toEqual({ label: "独立模式 · 本地保护", tone: "good" });
   });
 
-  it("makes unsupported UDP, DNS, and QUIC coverage explicit", () => {
+  it("reports QUIC downgrade without claiming that QUIC or UDP is inspected", () => {
     const snapshot = {
+      guard: { quic_downgrade_enabled: true },
       network_intercept: { configured: true, enabled: true, ready: true, ipv6: true },
       sessions: [
         { state: "active", route: "gateway" },
@@ -225,9 +226,23 @@ describe("desktop view model", () => {
     } as unknown as Snapshot;
     expect(networkCoverage(snapshot)).toMatchObject({
       tcp: true,
-      unsupported: ["UDP", "DNS", "QUIC/HTTP3"],
+      quicDowngrade: true,
+      unsupported: ["UDP", "DNS"],
       activeGateway: 1,
       activeDirect: 2,
+    });
+  });
+
+  it("shows the original QUIC path when the downgrade switch is disabled", () => {
+    const snapshot = {
+      guard: { quic_downgrade_enabled: false },
+      network_intercept: { configured: true, enabled: true, ready: true },
+      sessions: [],
+    } as unknown as Snapshot;
+    expect(networkCoverage(snapshot)).toMatchObject({
+      tcp: true,
+      quicDowngrade: false,
+      unsupported: ["UDP", "DNS"],
     });
   });
 

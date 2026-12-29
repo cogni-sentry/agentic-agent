@@ -17,7 +17,7 @@ type processResolverChain struct {
 }
 
 // NewProcessResolverChain prefers metadata attached by a native network
-// backend (for example an allowed eBPF proxy origin record) and falls back to
+// backend (for example an allowed proxy origin record) and falls back to
 // the generic kernel process resolver when that metadata is unavailable.
 func NewProcessResolverChain(
 	primary any,

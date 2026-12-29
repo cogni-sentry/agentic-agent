@@ -28,10 +28,6 @@ type HookConfig struct {
 	Ports              []int
 	LogPath            string
 	RequireHostname443 bool
-	// BlockQUIC is retained as an explicit legacy compatibility switch. Native
-	// QUIC interception reflects UDP/443 into the shared frontdoor instead of
-	// relying on TCP fallback, so it is disabled by default.
-	BlockQUIC bool
 	// DeferChildCig defers the Chromium code-integrity (CIG) policy for the
 	// creation call, injects the hook, then re-applies the policy from inside the
 	// child. This is how ProxyLane reaches CIG-protected helpers.
@@ -60,7 +56,6 @@ func DefaultHookConfig(guardAddress string, ports []int, logPath string) HookCon
 		Ports:              ports,
 		LogPath:            logPath,
 		RequireHostname443: false,
-		BlockQUIC:          false,
 		InjectChildren:     true,
 		DeferChildCig:      true,
 		Enabled:            true,
@@ -86,10 +81,6 @@ func WriteHookConfig(config HookConfig) error {
 	enabled := uint32(0)
 	if config.Enabled {
 		enabled = 1
-	}
-	blockQUIC := uint32(0)
-	if config.BlockQUIC {
-		blockQUIC = 1
 	}
 	requireHostname := uint32(0)
 	if config.RequireHostname443 {
@@ -134,7 +125,6 @@ func WriteHookConfig(config HookConfig) error {
 	for name, value := range map[string]uint32{
 		"Enabled":            enabled,
 		"RequireHostname443": requireHostname,
-		"BlockQUIC":          blockQUIC,
 		"InjectChildren":     injectChildren,
 		"DeferChildCig":      deferChildCig,
 	} {
@@ -198,7 +188,7 @@ func ClearHookConfig() error {
 		return err
 	}
 	defer key.Close()
-	for _, name := range []string{"GuardAddress", "Ports", "LogPath", "Enabled", "RequireHostname443", "BlockQUIC", "InjectChildren", "DeferChildCig", "ClientToken", "LocalProxyPorts"} {
+	for _, name := range []string{"GuardAddress", "Ports", "LogPath", "Enabled", "RequireHostname443", "InjectChildren", "DeferChildCig", "ClientToken", "LocalProxyPorts"} {
 		_ = key.DeleteValue(name)
 	}
 	return nil

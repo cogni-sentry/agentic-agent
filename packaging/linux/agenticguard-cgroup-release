@@ -19,10 +19,7 @@ if [ -r "$collector_procs" ]; then
     done
 fi
 
-for source in \
-    /sys/fs/cgroup/agenticguard.slice/processes \
-    /sys/fs/cgroup/agenticguard.slice/adr
-do
+for source in /sys/fs/cgroup/agenticguard.slice/adr; do
     procs="$source/cgroup.procs"
     [ -r "$procs" ] || continue
     while IFS= read -r pid; do

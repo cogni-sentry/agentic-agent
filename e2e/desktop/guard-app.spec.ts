@@ -1133,8 +1133,9 @@ test("advanced overview and diagnostics retain current-machine analytics", async
   await expect(page.getByTestId("network-interception-diagnostics")).toContainText("127.0.0.1:18082");
   await expect(page.getByTestId("network-coverage")).toContainText("业务 TCP");
   await expect(page.getByTestId("network-coverage")).toContainText("本地 HTTP 代理");
-  await expect(page.getByTestId("network-coverage")).toContainText("保持直连");
-  await expect(page.getByTestId("network-coverage")).toContainText("QUIC / HTTP3");
+  await expect(page.getByTestId("network-coverage")).toContainText("域名查询");
+  await expect(page.getByTestId("network-coverage")).toContainText("QUIC / UDP 443");
+  await expect(page.getByTestId("network-coverage")).toContainText("已降级到 TLS");
 });
 
 test("AI assets, MCP detail, Skill preview, and proxy action", async ({ page }) => {

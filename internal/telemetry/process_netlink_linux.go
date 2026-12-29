@@ -70,7 +70,8 @@ type cachedSocketOwner struct {
 // performs at most one bounded /proc/<pid>/fd scan per ProcScanInterval. New
 // endpoints can never trigger an immediate scan storm. An optional native
 // network backend may supply PID metadata through the resolver chain, but this
-// resolver remains usable without eBPF or any process-execution dependency.
+// resolver remains usable without privileged network backends or any
+// process-execution dependency.
 type CachedNetlinkResolver struct {
 	TTL              time.Duration
 	RefreshInterval  time.Duration

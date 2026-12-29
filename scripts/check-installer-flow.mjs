@@ -247,6 +247,7 @@ requireText(
   "Windows installer must retain the low-impact 3% default asset-scan budget",
 );
 const desktopWatchdog = read("packaging/windows/desktop-watchdog.ps1");
+const networkSafety = read("packaging/windows/network-safety.ps1");
 const deployWindows = read("scripts/deploy-windows.ps1");
 const undeployWindows = read("scripts/undeploy-windows.ps1");
 requireText(
@@ -262,22 +263,43 @@ requireText(
   "Windows Desktop watchdog must recover Desktop after logon",
 );
 requireText(
+  "packaging/windows/network-safety.ps1",
+  networkSafety,
+  "http://127.0.0.1:18081/api/control-status",
+  "Windows network safety must use the allocation-light Guard status feed",
+);
+if (networkSafety.includes("/api/snapshot")) {
+  errors.push(
+    "packaging/windows/network-safety.ps1: watchdog must not serialize the full Guard snapshot",
+  );
+}
+requireText(
   "scripts/deploy-windows.ps1",
   deployWindows,
   "-RunLevel Limited",
   "Windows Desktop watchdog must restart Desktop with the normal user token",
 );
+if (deployWindows.includes("browser_quic_policies = $browserQuicPolicies")) {
+  errors.push(
+    "scripts/deploy-windows.ps1: deployment must not persist Chromium QUIC policy ownership",
+  );
+}
+if (/New-ItemProperty[\s\S]{0,120}QuicAllowed[\s\S]{0,120}-Value 0/.test(deployWindows)) {
+  errors.push(
+    "scripts/deploy-windows.ps1: deployment must not disable Chromium QUIC through machine policy",
+  );
+}
 requireText(
   "scripts/deploy-windows.ps1",
   deployWindows,
-  "browser_quic_policies = $browserQuicPolicies",
-  "Windows deployment must record original Chromium QUIC policy values",
+  "WinDivert and the Guard setting",
+  "Windows deployment must leave QUIC downgrade under runtime control",
 );
 requireText(
   "scripts/deploy-windows.ps1",
   deployWindows,
-  "-Name 'QuicAllowed'",
-  "Windows deployment must disable Chromium QUIC so HTTP/3 AI traffic stays on TCP capture",
+  "已恢复旧版",
+  "Windows upgrades must restore browser QUIC policies written by older preview builds",
 );
 if (undeployWindows.includes("ProcessName -match '^(chrome|msedge|msedgewebview2)$'")) {
   errors.push(
@@ -343,7 +365,7 @@ requireText(
   "scripts/undeploy-windows.ps1",
   undeployWindows,
   "$browserQuicPolicyState",
-  "Windows uninstall must restore managed Chromium QUIC policy state",
+  "Windows uninstall must restore Chromium QUIC policies written by older preview builds",
 );
 requireText(
   "scripts/undeploy-windows.ps1",

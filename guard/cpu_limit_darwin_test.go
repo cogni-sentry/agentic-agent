@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestLimitGuardRuntimeCPUDefaultsToTwoSchedulers(t *testing.T) {
+func TestLimitGuardRuntimeCPUDefaultsToOneScheduler(t *testing.T) {
 	previous := runtime.GOMAXPROCS(0)
 	defer runtime.GOMAXPROCS(previous)
 	t.Setenv("GOMAXPROCS", "")
@@ -15,8 +15,8 @@ func TestLimitGuardRuntimeCPUDefaultsToTwoSchedulers(t *testing.T) {
 	if err := limitGuardRuntimeCPU(); err != nil {
 		t.Fatal(err)
 	}
-	if got := runtime.GOMAXPROCS(0); got != 2 {
-		t.Fatalf("GOMAXPROCS = %d, want 2", got)
+	if got := runtime.GOMAXPROCS(0); got != 1 {
+		t.Fatalf("GOMAXPROCS = %d, want 1", got)
 	}
 }
 

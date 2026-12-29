@@ -28,7 +28,7 @@ Agentic Guard 使用操作系统原生网络接管后端，不依赖第三方网
    或接口异常时直接继续业务，保证业务可靠性。
 7. 平台可配置审计或防护模式：审计模式即使发现攻击也只记录、不阻断；防护模式命中
    指定告警时返回 `block`，由终端终止对应请求或响应。`non_ai` 始终由终端直接回源；
-   管理平台不可用时，确认的 AI 也由终端本地回源，PF/eBPF/WinDivert 和本地 MITM
+   管理平台不可用时，确认的 AI 也由终端本地回源，PF/nftables/WinDivert 和本地 MITM
    保持运行。
 8. 只有 Guard、MITM、透明桥或本地数据面内部故障才触发网络熔断并清理捕获规则。
 
@@ -52,7 +52,7 @@ Agentic Guard 使用操作系统原生网络接管后端，不依赖第三方网
 终端上报，不能据此推断管理平台连接过该目标。
 
 仓库中为兼容历史版本保留的 `openGatewayConnect` 等 gateway CONNECT 兼容入口不属于
-当前启用的本地数据路径；当前 PF/eBPF/WinDivert 流程必须先完成本地协议探测，并把
+当前启用的本地数据路径；当前 PF/nftables/WinDivert 流程必须先完成本地协议探测，并把
 AI、非 AI、opaque 和证书直通分别交给本地回源。`origin relay` 默认关闭，当前部署也
 明确关闭其域名转发；后续回归必须继续验证活跃路径不会选择管理平台作为源站代理。
 
@@ -102,13 +102,14 @@ Guard 不终止或回源 QUIC，而是采用内核级降级方案，让应用主
 - macOS PF 对出站 UDP/443 使用 `block return-icmp(port-unr)`，IPv6 使用
   `return-icmp6(port-unr)`。
 - Linux nftables 在独立 filter output chain 对 UDP/443 使用
-  `reject with icmpx type port-unreachable`。
+  `reject with icmpx type port-unreachable`。本机发包路径可能同步返回 `EPERM`
+  或 `ECONNREFUSED`，两种结果都表示 QUIC 降级已生效，客户端应回退 TCP/TLS。
 - Windows WinDivert 丢弃匹配的出站 UDP/443，并构造带原始报文引用的 IPv4 ICMP
   Destination Unreachable 或 IPv6 ICMPv6 Destination Unreachable 回送本机发送端。
 
 支持回退的客户端会立即把该 HTTPS 操作切换到 TCP/TLS，随后由现有 TLS MITM 检查。
 Guard 不打开 UDP 监听、不保存 QUIC 状态、不做 HTTP/3 终止或独立 QUIC 回源。QUIC
-降级默认开启，可在终端“保护设置”或管理平台的代理策略中关闭；关闭后 UDP/443 恢复
+降级默认开启，可在终端“高级 → 保护策略”或管理平台的代理策略中关闭；关闭后 UDP/443 恢复
 原始路径且不再返回 ICMP。管理平台下发新策略和终端修改都会持久化并热更新规则，无需
 重启 Guard。
 
@@ -120,7 +121,8 @@ QUIC 的服务会在降级开启时不可用；可通过开关关闭。UDP/443 �
 
 对明确只承载非 AI 流量的目标，管理平台代理策略和终端 `/api/non-ai-bypass` 可以
 配置白名单。规则必须同时指定应用身份（`app_id` 或 `process_path`）与精确
-`host:port`，不允许 Provider 通配符或自动域名旁路。Guard 完成有界的 TLS SNI
+`host:port`；若同时填写 `app_id` 和 `process_path`，两者都必须匹配。不允许
+Provider 通配符或自动域名旁路，单终端最多 500 条。Guard 完成有界的 TLS SNI
 探测后命中规则，保留原始 TLS 字节直连源站，不再执行本地 TLS 终止和内容分类；
 会话显示为 `mode=non_ai_whitelist`。
 
@@ -149,6 +151,9 @@ QUIC 的服务会在降级开启时不可用；可通过开关关闭。UDP/443 �
 - 对已识别的 VPN 进程，Guard 同时直通其在隧道地址上监听的 TCP 控制 RPC 和已经
   建立的 VPN 控制连接。不能等待客户端连接建立后才发现端点，否则建连阶段的短 RPC
   可能先被 PF 接管，形成 VPN 尚未连上因而无法获得豁免的循环。
+- macOS 通过 `net.Interfaces` 和接口地址 API 枚举 VPN 接口，不启动 `ifconfig`
+  子进程；只有进程身份与控制连接归属仍使用一次 `ps`/限定 VPN 进程族的 `lsof`
+  快照，避免扫描无关 TCP 连接。
 - 透明桥恢复原始目标后再执行资产策略。
 - 只有本地 MITM、系统信任链、显式代理和透明路径预检均通过后才安装 PF 规则；管理平台 ready 不是安装条件。
 - 安装时会确认 PF 主规则实际引用 `com.apple/*`，不能只凭子 anchor 中存在规则就报告 ready。
@@ -161,21 +166,19 @@ QUIC 的服务会在降级开启时不可用；可通过开关关闭。UDP/443 �
 
 ## Linux
 
-- eBPF 只属于可选的高级网络代理后端，负责 cgroup/connect 重定向、原始目标还原，
-  以及把被重定向 socket 的 PID 随同原始目标写入代理 map。它不承担资产、管理、
-  会话或其他 Guard 能力；这些能力不得依赖 eBPF。
-- 内核不支持 cgroup/connect eBPF 时使用 nftables `REDIRECT` 和
-  `SO_ORIGINAL_DST` 兼容路径，功能不依赖 eBPF。
-- 两种网络后端共用同一套通用进程识别：优先通过 Linux `inet_diag`
-  netlink 读取 TCP socket inode，并以限频缓存扫描 `/proc/<pid>/fd` 映射 PID；
-  `sock_diag` 不可用时退回所有 Linux 版本都提供的 `/proc/net/tcp*`。eBPF
-  代理 map 中的 PID 仅作为该连接的快速提示；缺失时自动回退通用解析器。
+- Linux 只使用 nftables。旧 eBPF 后端无法表达 UDP/443 的 ICMP Port Unreachable，
+  已从 Guard、安装器和 E2E 中删除；`auto` 与显式 `nftables` 选择同一实现，
+  显式 `--network-intercept-mode=ebpf` 会在参数校验阶段被拒绝。
+- nftables 使用 `REDIRECT` 和 `SO_ORIGINAL_DST` 还原 TCP 原始目标，并用独立
+  `quic_downgrade` output chain 对 UDP/443 执行
+  `reject with icmpx type port-unreachable`。开关热更新只重建这一精确表，不启动
+  UDP 监听或把 QUIC 报文送入 Guard。
+- TCP 进程识别通过 Linux `inet_diag` netlink 读取 socket inode，并以限频缓存
+  扫描 `/proc/<pid>/fd` 映射 PID；`sock_diag` 不可用时退回所有 Linux 版本都提供
+  的 `/proc/net/tcp*`。
 - 进程快照最多每 5 秒刷新一次，失败后 30 秒退避；cache miss 不会触发
   `lsof`、`ss` 或逐连接 `/proc` 扫描。本地代理监听进程识别也使用同一
   netlink/procfs 路径。
-- eBPF 程序挂在 `agenticguard.slice`，业务进程迁移到其 `processes`
-  叶子子组；这样运行时采集开启 controller 后也不会触发 cgroup v2
-  no-internal-processes 限制。
 - 运行时采集可使用独立 cgroup 子树。
 - SSH `22` 和 RDP `3389` 默认直通，保护远程管理。
 - 不使用 origin relay 承载或回注 AI 消息；终端保持本地回源，只在管理平台可用时
@@ -187,6 +190,9 @@ QUIC 的服务会在降级开启时不可用；可通过开关关闭。UDP/443 �
 - TCP owner-PID 用于关联 AI 应用和进程树。
 - 管理平台不可用时仍保留 WinDivert、本地 MITM 和确认 AI 的本地回源路径；
   `non_ai` 不依赖平台。
+- WinDivert 同时读取出站 UDP/443。降级开关开启时，它丢弃匹配的 QUIC 报文并注入
+  引用原报文的 ICMPv4/ICMPv6 Port Unreachable；关闭时把 UDP 报文原样回注。Guard
+  不保留 UDP socket 或 QUIC 会话状态。
 - 网络看门狗在出现多次快速失败后撤销接管。
 - SSH 和 RDP 默认直通。
 
@@ -235,7 +241,9 @@ curl --proxy http://127.0.0.1:18080 \
   同一透明路径金丝雀，不能只等待 anchor 存在。控制器或独立安全组件清空当前终端
   anchor 后，Guard 必须把它视为权威的 fail-open 信号，保持直连直到新进程显式重启；
   漂移检查不得自动恢复刚被安全组件撤下的规则。
-- 管理平台首次心跳失败只更新“平台不可用”状态，不撤销 PF/eBPF/WinDivert。
+- 管理平台首次心跳失败只更新“平台不可用”状态，不撤销 PF/nftables/WinDivert。
+- 独立看门狗只允许调用轻量 `/api/control-status` 判断 Guard 与捕获状态，不得在
+  周期循环中读取会采样资源、查询分析库并组装完整会话列表的 `/api/snapshot`。
 - 平台不可用期间，终端继续识别 AI/非 AI，确认 AI 流量自动本地回源，其他流量
   继续沿原终端网络/VPN/代理路径回源。
 - 平台不可用时的本地回源沿原终端的 VPN/系统路由工作。检测到本机 HTTP CONNECT

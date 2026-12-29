@@ -40,10 +40,10 @@ h3{font-size:17px;line-height:1.4;margin:20px 0 8px}ul{padding-left:20px}li{marg
 <h3>安全说明</h3>
 <p>macOS 产品只使用系统 PF 和 <code>guard run</code>，不安装系统扩展或第三方网络内核组件。PF 只有在本地 MITM、透明路径金丝雀和独立安全看门狗全部通过时才启用；管理平台不可达不会阻止本地自治。</p>
 <p>安装器写入不随系统自动启动的 Guard 配置。关闭 Desktop 主窗口后应用留在菜单栏后台运行；选择“退出并停止保护”时结束 Guard 并清空 PF 规则。独立网络安全守护会在 Guard 不健康时恢复直连。</p>
-<p>本安装不创建 PAC。PF 接管非 root 业务 TCP；UDP/QUIC、DNS 等协议按独立策略处理。</p>
+<p>本安装不创建 PAC。PF 接管非 root 业务 TCP；默认对 UDP/443 返回 ICMP 端口不可达，促使支持回退的客户端改用可检查的 TCP/TLS。该 QUIC 降级可在终端或管理策略中关闭；关闭后 UDP/443 保持原始路径。Guard 不检查 QUIC 明文，UDP/443 以外的 UDP 和 DNS 继续使用系统网络。</p>
 <p>只有终端解码并确认的 AI 请求在管理平台可用时上送审计；非 AI 流量不上送正文。平台只返回可选的 allow/block 决策，源站连接始终由终端本地完成。</p>
 <p>MITM CA 允许终端在本机检查 TLS 明文，请确认组织已授权相应网络检查和审计。</p>
-<p class="warn">证书固定、自带信任库、双向 TLS 或 HTTP/3/QUIC 可能导致检查失败或绕过。</p>
+<p class="warn">证书固定、自带信任库或双向 TLS 可能使连接无法进入明文检查并沿原路径回源；关闭 QUIC 降级或客户端不支持 TCP 回退时，QUIC/HTTP3 同样保持原始路径。</p>
 <h3>卸载</h3>
 <p>请运行随附的 AgenticGuard Uninstaller。卸载会移除服务、程序、配置、状态、日志、证书副本和按指纹匹配的产品 CA 信任记录。</p>
 </body></html>

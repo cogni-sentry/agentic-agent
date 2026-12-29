@@ -122,7 +122,6 @@ GUARD_ORIGIN_RELAY_ENABLED='false'
 GUARD_ORIGIN_RELAY_PROXY_AUTO='false'
 GUARD_NETWORK_INTERCEPT='true'
 GUARD_NETWORK_INTERCEPT_MODE='auto'
-GUARD_NETWORK_INTERCEPT_CGROUP='/sys/fs/cgroup'
 GUARD_ADR_ENABLED='false'
 GUARD_PASS_THROUGH_TCP_PORTS='22,3389'
 EOF
@@ -151,8 +150,6 @@ for _ in {1..40}; do
     sleep 0.05
 done
 grep -Fxq -- "--network-intercept=true" "$AGENTICGUARD_FAKE_ARGS"
-grep -Fxq -- "--network-intercept-cgroup" "$AGENTICGUARD_FAKE_ARGS"
-grep -Fxq -- "/sys/fs/cgroup" "$AGENTICGUARD_FAKE_ARGS"
 if grep -Fq "Gateway mTLS preflight failed" "$WORK/start.log"; then
     echo "management outage incorrectly disabled autonomous Linux interception" >&2
     exit 1

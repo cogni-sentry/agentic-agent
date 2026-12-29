@@ -17,7 +17,7 @@ param(
     [string]$InstallDir = 'C:\ProgramData\AgenticGuard',
     [ValidateRange(0.1, 10.0)]
     [double]$AssetCPUBudget = 3.0,
-    [long]$DBMaxBytes = 1073741824,
+    [long]$DBMaxBytes = 805306368,
     [string]$DBRetention = '168h',
     [int]$DBRetainSessions = 0,
     [string]$WinDivertDirectory = '',

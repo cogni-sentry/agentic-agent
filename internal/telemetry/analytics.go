@@ -13,12 +13,14 @@ import (
 	"sync"
 	"time"
 
+	"agentic-agent/internal/storagepolicy"
+
 	_ "modernc.org/sqlite"
 )
 
 const (
 	DefaultRetention              = 7 * 24 * time.Hour
-	DefaultDatabaseMaxBytes       = MaxTerminalDiskBytes
+	DefaultDatabaseMaxBytes       = storagepolicy.SQLiteBytes
 	DefaultDatabaseRetainSessions = 0
 	DefaultAnalyticsWindow        = 24 * time.Hour
 
@@ -1676,52 +1678,80 @@ func (store *AnalyticsDB) prune(ctx context.Context, now time.Time) (bool, error
 	return store.pruneLocked(ctx, now)
 }
 
-// trimCapacityLocked removes the oldest non-active analytics data in bounded
-// batches until this database fits within limit. The caller holds store.mu.
+// trimCapacityLocked removes the oldest fifth of each eligible analytics class
+// when the shared capacity is exceeded. The caller holds store.mu.
 func (store *AnalyticsDB) trimCapacityLocked(ctx context.Context, limit int64) (int64, bool, error) {
 	current, err := fileBytes([]string{store.path, store.path + "-wal"})
 	if err != nil {
 		return 0, false, err
 	}
-	changed := false
-	for current > limit {
-		removed := int64(0)
-		for _, statement := range []string{
-			`DELETE FROM traffic_hourly WHERE rowid IN (
-			   SELECT rowid FROM traffic_hourly WHERE active_sessions=0
-			   ORDER BY bucket_start ASC LIMIT 200
-			 )`,
-			`DELETE FROM session_facts WHERE session_id IN (
-			   SELECT session_id FROM session_facts WHERE active=0
-			   ORDER BY bucket_start ASC LIMIT 200
-			 )`,
-			`DELETE FROM resource_buckets WHERE rowid IN (
-			   SELECT rowid FROM resource_buckets ORDER BY bucket_start ASC LIMIT 200
-			 )`,
-		} {
-			deleted, deleteErr := store.db.ExecContext(context.WithoutCancel(ctx), statement)
-			if deleteErr != nil {
-				return current, changed, fmt.Errorf("enforce analytics capacity: %w", deleteErr)
-			}
-			count, _ := deleted.RowsAffected()
-			removed += count
-		}
-		if removed == 0 {
-			break
-		}
-		changed = true
-		if _, err := store.db.ExecContext(context.WithoutCancel(ctx), `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-			return current, changed, err
-		}
-		if _, err := store.db.ExecContext(context.WithoutCancel(ctx), `VACUUM`); err != nil {
-			return current, changed, fmt.Errorf("compact analytics after capacity cleanup: %w", err)
-		}
-		current, err = fileBytes([]string{store.path, store.path + "-wal"})
-		if err != nil {
-			return current, changed, err
-		}
+	if current <= limit {
+		return current, false, nil
 	}
-	return current, changed, nil
+	removed := int64(0)
+	for _, cleanup := range []struct {
+		countQuery string
+		deleteSQL  string
+	}{
+		{
+			countQuery: `SELECT COUNT(*) FROM traffic_hourly WHERE active_sessions=0`,
+			deleteSQL: `DELETE FROM traffic_hourly WHERE rowid IN (
+			   SELECT rowid FROM traffic_hourly WHERE active_sessions=0
+			   ORDER BY bucket_start ASC LIMIT ?
+			 )`,
+		},
+		{
+			countQuery: `SELECT COUNT(*) FROM session_facts WHERE active=0`,
+			deleteSQL: `DELETE FROM session_facts WHERE session_id IN (
+			   SELECT session_id FROM session_facts WHERE active=0
+			   ORDER BY bucket_start ASC LIMIT ?
+			 )`,
+		},
+		{
+			countQuery: `SELECT COUNT(*) FROM resource_buckets`,
+			deleteSQL: `DELETE FROM resource_buckets WHERE rowid IN (
+			   SELECT rowid FROM resource_buckets
+			   ORDER BY bucket_start ASC LIMIT ?
+			 )`,
+		},
+	} {
+		var total int64
+		if queryErr := store.db.QueryRowContext(
+			context.WithoutCancel(ctx), cleanup.countQuery,
+		).Scan(&total); queryErr != nil {
+			return current, false, fmt.Errorf("count analytics capacity data: %w", queryErr)
+		}
+		batch := capacityCleanupBatch(total)
+		if batch == 0 {
+			continue
+		}
+		deleted, deleteErr := store.db.ExecContext(
+			context.WithoutCancel(ctx), cleanup.deleteSQL, batch,
+		)
+		if deleteErr != nil {
+			return current, false, fmt.Errorf("enforce analytics capacity: %w", deleteErr)
+		}
+		count, _ := deleted.RowsAffected()
+		removed += count
+	}
+	if removed == 0 {
+		return current, false, nil
+	}
+	if _, err := store.db.ExecContext(
+		context.WithoutCancel(ctx), `PRAGMA wal_checkpoint(TRUNCATE)`,
+	); err != nil {
+		return current, true, err
+	}
+	if _, err := store.db.ExecContext(
+		context.WithoutCancel(ctx), `VACUUM`,
+	); err != nil {
+		return current, true, fmt.Errorf("compact analytics after capacity cleanup: %w", err)
+	}
+	current, err = fileBytes([]string{store.path, store.path + "-wal"})
+	if err != nil {
+		return current, true, err
+	}
+	return current, true, nil
 }
 
 func (store *AnalyticsDB) trimCapacity(ctx context.Context, limit int64) (int64, bool, error) {

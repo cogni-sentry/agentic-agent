@@ -37,13 +37,15 @@ Linux 构建阶段，`.dockerignore` 排除本机 `node_modules`、Rust `target`
 
 网络熔断是单服务内部的独立子进程，直接探测本地 `/healthz`，不依赖 Guard
 事件循环；连续失败后恢复并终止卡死的 Guard PID，随后删除精确的
-`inet agenticguard_guard` 表。eBPF 捕获由进程退出自动关闭 cgroup link，避免
-SIGSTOP/内部阻塞让流量长时间停在失效后端。
+`inet agenticguard_guard` 表并恢复直连，避免 SIGSTOP/内部阻塞让流量长时间停在
+失效后端。
 
-生产配置中的 eBPF 挂载在 cgroup v2 根节点 `/sys/fs/cgroup`，nftables 不按 UID
-过滤，因此会捕获整机所有进程主动发起且平台支持的 IPv4/IPv6 TCP。只有目标端口
-`22`、`3389`、管理平台地址、无法透明代理的特殊网络，以及经握手确认 MITM
-不兼容的连接保持直通；不能按已选应用、UID 或业务子 cgroup 缩小生产捕获范围。
+Linux 使用 nftables；`auto` 与显式 `nftables` 选择同一后端，已移除的 `ebpf`
+参数会被拒绝。nftables 不按 UID 过滤，会捕获整机所有进程主动发起且平台支持的
+IPv4/IPv6 TCP，并在独立 chain
+对 UDP/443 执行默认开启的 ICMP 降级。只有目标端口 `22`、`3389`、管理平台地址、
+无法透明代理的特殊网络，以及经握手确认 MITM 不兼容的连接保持直通；不能按已选
+应用、UID 或业务子 cgroup 缩小生产捕获范围。
 
 `.run` 是单文件可执行自解压安装器，内部携带压缩 payload。安装：
 
@@ -128,19 +130,21 @@ sudo "$PACKAGE" --uninstall --yes
 ```
 
 `install.env` 固定设置 `GUARD_NETWORK_INTERCEPT_MODE=auto`，Guard 生命周期
-控制器会优先使用 cgroup/connect eBPF，失败时回退 nftables。Desktop 启动项和
+控制器选择支持运行时 QUIC 降级的 nftables 后端。Desktop 启动项和
 当前 sudo 用户可用于 `agenticguard-control` 的窄权限规则在安装时写入；系统 CA
 只在导入凭据后写入。
 
 构建时可设置 `AGENTICGUARD_NETWORK_INTERCEPT=false` 使用安全直连模式。该模式
-保留心跳、资产发现和自动重连，但不启用 eBPF/nftables 流量接管。配置为
+保留心跳、资产发现和自动重连，但不启用 nftables 流量接管。配置为
 `true` 时，控制器先验证本地 MITM、显式代理、透明路径和独立看门狗；Gateway
 凭据或连通性不是网络捕获的启用条件。平台不可达时 Guard 继续本地自治，确认的
 AI 流量在终端回源；只有本地数据面启动失败才自动清理原生规则并以直连模式重试。
 
-Linux 包默认启用网络级 TCP 捕获。终端确认的 AI 请求始终由终端本机回源并将响应
-交付应用；平台可用时，终端另通过 mTLS 上送明文请求和响应用于审计及可选的
-`allow/block` 决策。Gateway 不代理或回注模型消息。原地升级会保留现有
+Linux 包默认启用网络级 TCP 捕获，并对 UDP/443 执行可关闭的 QUIC 降级。Guard
+不接收 UDP 或解析 QUIC 明文；只有客户端收到 ICMP Port Unreachable 后改用 TCP/TLS，
+才进入本地 MITM。终端确认的 AI 请求始终由终端本机回源并将响应交付应用；平台可用
+时，终端另通过 mTLS 上送明文请求和响应用于审计及可选的 `allow/block` 决策。
+Gateway 不代理或回注模型消息。原地升级会保留现有
 `install.env`，不会用通用包默认值覆盖终端的 Gateway、App ID、证书路径或代理策略。
 捕获和普通本地回源不依赖旧 origin relay；新安装保持它关闭：
 
@@ -153,7 +157,7 @@ GUARD_ORIGIN_RELAY_ALL_PORTS='false'
 只有显式设置 `GUARD_ORIGIN_RELAY_ENABLED=true` 才会注册遗留兼容入口；它不承载模型
 消息，也不能作为网络接管、平台审计或本地回源的前置条件。
 
-Guard 原生入口会在 eBPF/nftables 规则最前面放行 TCP/22、TCP/3389，保证
+Guard 原生入口会在 nftables 规则最前面放行 TCP/22、TCP/3389，保证
 SSH/RDP 不依赖 Guard 或 Gateway 状态。
 生命周期控制器配置管理上游使用：
 
@@ -167,7 +171,7 @@ Linux 兼容控制器仍接受 `--egress-proxy` 和 `--direct-egress`，它们�
 遗留 origin relay。普通本地回源始终按当前网络/代理路径执行。完整方案见
 [终端网络接管](../../docs/network-interception.md)。
 
-Linux 运行资源分为三个独立硬额度：Guard 使用 `1 CPU`，AgenticGuard Desktop
+Linux 运行资源分为三个独立硬额度：Guard 使用 `0.5 CPU`，AgenticGuard Desktop
 使用 `0.1 CPU`，管理平台下发并启用的外部运行时插件使用 `0.1 CPU`；用户受管
 AI Agent 和应用本身不纳入上述限速。资产和 Skill 扫描运行在独立子进程，并限制为
 `0.025 CPU`。
@@ -227,7 +231,7 @@ make test-linux-control
 bash e2e/linux/proxy-circuit.sh
 ```
 
-实机脚本在临时 systemd 单元和独立 eBPF cgroup 上验证：
+实机脚本在临时 systemd 单元和隔离 cgroup 上验证：
 
 - loopback VPN/系统代理作为 Guard 本地回源出口；AI 明文上报平台审计并取得可选
   放行/阻断，源站连接和响应交付始终由终端本地完成；
@@ -235,5 +239,5 @@ bash e2e/linux/proxy-circuit.sh
 - 同主机 non-AI、超预算仍未命中模型格式的流量归类为 non-AI 并走
   `local_direct` 本地回源；
 - 精确阻断 Gateway IP 后 AI 自动 `local_ai_fallback`，离线 marker 不进入 Gateway；
-- SIGSTOP Guard 后服务内独立 network-watch 子进程完成熔断，eBPF link 随进程退出释放，公网恢复；
+- SIGSTOP Guard 后服务内独立 network-watch 子进程完成熔断并清除 nftables 表，公网恢复；
 - 清理测试规则、临时 unit 和 cgroup，并恢复原安装服务。

@@ -5,7 +5,7 @@ set -Eeuo pipefail
 # without capturing the user's general traffic or loopback proxy endpoints.
 # PF is restricted to the resolved address of one unauthenticated AI endpoint;
 # no Authorization header is sent. Three-state routing is covered by the
-# terminal unit/regression tests and the installed Linux eBPF end-to-end test.
+# terminal unit/regression tests and the installed Linux nftables end-to-end test.
 [[ "$(id -u)" -eq 0 ]] || {
     echo "isolated network e2e requires root" >&2
     exit 77

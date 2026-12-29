@@ -30,7 +30,6 @@ type platformNetworkInterceptConfig struct {
 	LocalProxyListenAddress     string
 	InternalLoopbackEndpoints   []string
 	Mode                        string
-	CgroupPath                  string
 	Store                       *telemetry.Store
 	EnableIPv6                  bool
 	DestPorts                   string
@@ -495,7 +494,8 @@ func startPlatformNetworkIntercept(
 				)
 				managementAddresses = currentManagementAddresses
 			}
-			discoveredVPNInterfaces := darwinVPNInterfaceNames(serveContext)
+			vpnInterfaceInfo := discoverDarwinVPNInterfaceInfo(serveContext)
+			discoveredVPNInterfaces := darwinVPNInterfaceNamesFromInfo(vpnInterfaceInfo)
 			mergedVPNInterfaces := mergeDarwinStringSet(vpnInterfaces, discoveredVPNInterfaces)
 			if !sameStringSet(vpnInterfaces, mergedVPNInterfaces) {
 				log.Printf(
@@ -506,7 +506,10 @@ func startPlatformNetworkIntercept(
 				)
 			}
 			vpnInterfaces = mergedVPNInterfaces
-			discoveredVPNControlEndpoints := discoverDarwinVPNControlEndpoints(serveContext)
+			discoveredVPNControlEndpoints := discoverDarwinVPNControlEndpointsFromInfo(
+				serveContext,
+				vpnInterfaceInfo,
+			)
 			mergedVPNControlEndpoints := mergeDarwinStringSet(
 				vpnControlEndpoints,
 				discoveredVPNControlEndpoints,

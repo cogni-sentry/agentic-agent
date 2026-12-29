@@ -18,9 +18,6 @@ func TestLinuxDefaultsUseNativeNetworkInterception(t *testing.T) {
 	if options.NetworkInterceptMode != "auto" {
 		t.Fatalf("NetworkInterceptMode = %q, want auto", options.NetworkInterceptMode)
 	}
-	if options.NetworkInterceptCgroup != "/sys/fs/cgroup" {
-		t.Fatalf("NetworkInterceptCgroup = %q", options.NetworkInterceptCgroup)
-	}
 	if options.RuntimeCaptureCgroup != "/sys/fs/cgroup/agenticguard.slice/adr" {
 		t.Fatalf("RuntimeCaptureCgroup = %q", options.RuntimeCaptureCgroup)
 	}
@@ -35,7 +32,6 @@ func TestLinuxGuardRunArgumentsIncludeNativeInterceptionAndAssets(t *testing.T) 
 	for _, expected := range []string{
 		"--gateway\ngateway.example:8443",
 		"--network-intercept-mode\nauto",
-		"--network-intercept-cgroup\n/sys/fs/cgroup",
 		"--pass-through-tcp-ports\n22,3389",
 		"--runtime-capture=false",
 		"--asset-home\n/home/alice",
@@ -127,10 +123,10 @@ func TestRenderLinuxProductSliceCapsDesktopAtOneTenthCPU(t *testing.T) {
 	}
 }
 
-func TestRenderLinuxGuardSliceCapsGuardAtOneCore(t *testing.T) {
+func TestRenderLinuxGuardSliceCapsGuardAtHalfCore(t *testing.T) {
 	unit := renderLinuxGuardSliceUnit()
 	for _, expected := range []string{
-		"CPUQuota=100%",
+		"CPUQuota=50%",
 		"CPUQuotaPeriodSec=1s",
 	} {
 		if !strings.Contains(unit, expected) {
@@ -139,7 +135,7 @@ func TestRenderLinuxGuardSliceCapsGuardAtOneCore(t *testing.T) {
 	}
 }
 
-func TestLinuxNativeInterceptionDefaultsToWholeSystemCgroup(t *testing.T) {
+func TestLinuxRuntimeCaptureCgroupValidation(t *testing.T) {
 	directory := t.TempDir()
 	file := filepath.Join(directory, "input")
 	if err := os.WriteFile(file, []byte("test"), 0o600); err != nil {
@@ -151,22 +147,16 @@ func TestLinuxNativeInterceptionDefaultsToWholeSystemCgroup(t *testing.T) {
 	options.ClientCert = file
 	options.ClientKey = file
 
-	for _, cgroup := range []string{"", "/tmp/agenticguard.slice"} {
-		options.NetworkInterceptCgroup = cgroup
+	for _, cgroup := range []string{"/tmp/agenticguard.slice"} {
+		options.RuntimeCaptureCgroup = cgroup
 		if err := validateLinuxInstallOptions(&options); err == nil {
-			t.Fatalf("full-TCP capture accepted cgroup %q", cgroup)
+			t.Fatalf("runtime capture accepted cgroup outside cgroup v2: %q", cgroup)
 		}
 	}
-	options.NetworkInterceptCgroup = "/sys/fs/cgroup"
-	if err := validateLinuxInstallOptions(&options); err != nil {
-		t.Fatalf("whole-system Linux cgroup rejected: %v", err)
-	}
-	options.NetworkInterceptCgroup = "/sys/fs/cgroup/agenticguard.slice"
-	options.RuntimeCaptureCgroup = "/sys/fs/cgroup/other.slice/adr"
-	if err := validateLinuxInstallOptions(&options); err == nil {
-		t.Fatal("runtime capture accepted a cgroup outside the native interception subtree")
-	}
 	options.RuntimeCaptureCgroup = "/sys/fs/cgroup/agenticguard.slice/adr"
+	if err := validateLinuxInstallOptions(&options); err != nil {
+		t.Fatalf("cgroup v2 runtime capture path rejected: %v", err)
+	}
 	options.PassThroughTCPPorts = "443"
 	if err := validateLinuxInstallOptions(&options); err == nil {
 		t.Fatal("Linux install accepted protected TCP ports without SSH")
@@ -179,40 +169,59 @@ func TestLinuxNativeInterceptionDefaultsToWholeSystemCgroup(t *testing.T) {
 	}
 }
 
-func TestLinuxAutoNativeBackendPrefersEBPF(t *testing.T) {
+func TestLinuxInstallRejectsRemovedEBPFMode(t *testing.T) {
+	directory := t.TempDir()
+	file := filepath.Join(directory, "input")
+	if err := os.WriteFile(file, []byte("test"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	options := defaultLinuxInstallOptions()
+	options.Executable = file
+	options.GatewayCA = file
+	options.ClientCert = file
+	options.ClientKey = file
+	options.NetworkInterceptMode = "ebpf"
+	if err := validateLinuxInstallOptions(&options); err == nil {
+		t.Fatal("Linux install accepted the removed eBPF backend")
+	}
+}
+
+func TestLinuxAutoNativeBackendUsesNftables(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("native backend integration requires root")
-	}
-	cgroup := filepath.Join("/sys/fs/cgroup", "agenticguard-backend-select-"+strconv.Itoa(os.Getpid()))
-	if err := os.Mkdir(cgroup, 0o755); err != nil {
-		t.Skipf("native backend integration requires a writable cgroup hierarchy: %v", err)
 	}
 	if _, err := exec.LookPath("nft"); err != nil {
 		t.Skip("native backend integration requires nft")
 	}
-	t.Cleanup(func() { _ = os.Remove(cgroup) })
 	options := linuxNativeBackendOptions{
 		Mode:          "auto",
-		CgroupPath:    cgroup,
 		InterceptPort: 18082,
 		EnableIPv6:    true,
 	}
-	backend, mode, fallback, err := newLinuxNativeBackend(options)
+	backend, mode, err := newLinuxNativeBackend(options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer backend.Close()
-	if mode != "ebpf" || fallback != "" {
-		t.Fatalf("auto backend = mode %q fallback %q", mode, fallback)
+	if mode != "nftables" {
+		t.Fatalf("auto backend = mode %q", mode)
 	}
 	options.Mode = "nftables"
-	nft, nftMode, nftFallback, err := newLinuxNativeBackend(options)
+	nft, nftMode, err := newLinuxNativeBackend(options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer nft.Close()
-	if nftMode != "nftables" || nftFallback != "" {
-		t.Fatalf("nft backend = mode %q fallback %q", nftMode, nftFallback)
+	if nftMode != "nftables" {
+		t.Fatalf("nft backend = mode %q", nftMode)
+	}
+}
+
+func TestLinuxNativeBackendRejectsRemovedEBPFMode(t *testing.T) {
+	if _, _, err := newLinuxNativeBackend(linuxNativeBackendOptions{
+		Mode: "ebpf", InterceptPort: 18082,
+	}); err == nil {
+		t.Fatal("native backend still accepted the removed eBPF mode")
 	}
 }
 

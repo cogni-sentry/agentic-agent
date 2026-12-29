@@ -45,7 +45,6 @@ ExecStart=/usr/local/agenticguard/bin/agenticguard-service -- \
     --asset-cpu-budget ${GUARD_ASSET_CPU_BUDGET} \
     --network-intercept=${GUARD_NETWORK_INTERCEPT} \
     --network-intercept-mode ${GUARD_NETWORK_INTERCEPT_MODE} \
-    --network-intercept-cgroup ${GUARD_NETWORK_INTERCEPT_CGROUP} \
     --pass-through-tcp-ports ${GUARD_PASS_THROUGH_TCP_PORTS} \
     --origin-relay=${GUARD_ORIGIN_RELAY_ENABLED} \
     --origin-relay-all-ports=${GUARD_ORIGIN_RELAY_ALL_PORTS} \

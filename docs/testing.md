@@ -48,12 +48,20 @@ go test ./internal/runtimeplugin -count=1
 ```bash
 make desktop-build
 make desktop-test
+make desktop-native-test
 make desktop-e2e
-cd desktop && npm run tauri:build
+make desktop-live-e2e
+make desktop-package
 ```
 
-Desktop 回归必须覆盖真实 Tauri WebView 与真实本机 Guard 的连接，而不能只依赖
-mock 页面：
+`make desktop-e2e` 是浏览器级 UI 契约回归，使用 Vite 和 mock Guard，不能当作真实
+终端数据链路证明。`make desktop-live-e2e` 启动当前源码构建的真实 Guard，页面直接
+加载 Guard 嵌入的同一套 Web 资源，并通过真实控制 API 验证全局保护和 QUIC 开关
+往返；它仍不替代 Tauri 原生桥的编译测试。发布安装包前必须运行 `cargo test` 和
+Tauri 构建，并在目标系统启动安装后的 Tauri 应用，连接真实 Guard 做一次人工或平台
+原生自动化 smoke；不得用 mock Playwright 结果宣称已经验证真实 Tauri WebView。
+
+回归必须覆盖：
 
 - 未授予完全磁盘访问时，后台会话 watcher 不进入受保护的豆包容器目录；
 - watcher 在工作线程执行，同一时刻最多一个检查，不得阻塞窗口主线程；
@@ -85,6 +93,7 @@ AI 外链发现、离线规则和请求阻断的聚焦回归：
 ```bash
 go test ./internal/proxypolicy ./internal/telemetry -run 'TestExternalAccess'
 go test ./internal/explicit -run 'TestLocalExternalAccess|TestLocalMITMBlocksDisallowedExternalAPI|TestPublishPendingNetworkSessionsUploadsMetadataOnce'
+go test ./internal/pfuid ./internal/windivert -run 'QUIC|UDP'
 cd desktop && npm run test && npm run build
 ```
 
@@ -111,27 +120,49 @@ cd desktop && npm run test && npm run build
   E2E 必须显示“系统级保护未就绪”。
 - PF 透明路径金丝雀失败后立即回退直连；冷却期结束后后台守护仍不得自动重装，显式
   启动成功后才重新启用。
+- QUIC 降级规则必须分别验证默认开启、关闭后恢复原始路径、热更新无需重启 Guard，
+  以及 ICMP 拒绝不会被伪装成已解析的 AI 会话；Guard 不得新增 UDP 数据面监听。
+- Linux nftables E2E 必须从普通用户发起实际 UDP/443 探测：默认被内核拒绝
+  （本地 socket 可能表现为 `EPERM` 或 `ECONNREFUSED`），通过认证控制 API 关闭后应
+  投递到受控 UDP/443 监听器，再开启后重新被拒绝，且 Guard PID 不变化。
+- macOS 安装态可显式运行真实 PF 端口不可达与 TLS 回退用例：
 
-Linux 网络整改必须分别运行两种真实后端，不能只跑 `auto`：
+  ```bash
+  AGENTICGUARD_LIVE_PF_QUIC_TEST=1 \
+    go test ./internal/pfuid -run 'TestLivePFQUIC' -count=1
+  ```
+
+  该用例把 UDP/443 探测与后续 TLS 连接固定到同一个解析地址，并要求 TLS 响应的叶证书
+  由已安装的 AgenticGuard 本地 MITM CA 签发；如果只绕过 PF 直连源站则失败。
+
+  Linux nftables 与 Windows WinDivert 的规则测试和交叉编译通过，仍不能替代对应
+  系统上的实机网络验收。
+
+Linux 网络整改必须显式运行当前生产后端 nftables，不能只跑 `auto`：
 
 ```bash
-AGENTICGUARD_E2E_NETWORK_MODE=ebpf \
-  sudo -E bash e2e/linux/proxy-circuit.sh
-
 AGENTICGUARD_E2E_NETWORK_MODE=nftables \
   sudo -E bash e2e/linux/proxy-circuit.sh
 ```
 
-两套矩阵都验证在线双向消息（请求/响应）审计由终端上报、源站始终由终端本地回源、
-非 AI 本地处理、平台断网与恢复、
-临时 Guard 被 SIGSTOP 后的独立 watchdog 熔断、捕获规则清理和原服务恢复。eBPF
-客户端进入隔离 cgroup；nftables 客户端以 UID `1000-65534` 的普通用户运行，
-不能通过捕获 root 流量绕过真实策略。
+在隔离的特权 Linux 容器中可先运行聚焦的网络层用例，验证真实 nftables 规则和
+QUIC 开关往返：
 
-macOS 的 PF/系统代理、Linux 的 eBPF/nftables 和 Windows 的 WinDivert 熔断仍需在
+```bash
+sudo AGENTICGUARD_E2E_BIN=./bin/guard-linux \
+  bash e2e/linux/nftables-quic-smoke.sh
+```
+
+该矩阵验证在线双向消息（请求/响应）审计由终端上报、源站始终由终端本地回源、
+非 AI 本地处理、QUIC 降级开关往返、平台断网与恢复、临时 Guard 被 SIGSTOP 后的
+独立 watchdog 熔断、捕获规则清理和原服务恢复。客户端以 UID `1000-65534` 的普通
+用户运行，不能通过捕获 root 流量绕过真实策略。
+
+macOS 的 PF/系统代理、Linux 的 nftables 和 Windows 的 WinDivert 熔断仍需在
 各自系统执行真实生命周期脚本。当前验收范围要求 macOS 和 Linux 实机矩阵；Windows
 不要求原生 WinDivert E2E 作为阻塞项，但必须保持构建和测试二进制可交叉编译。
-交叉编译不能表述为实机网络验证。
+Windows 独立看门狗必须通过 `/api/control-status` 判断捕获状态，不得读取
+`/api/snapshot`。交叉编译不能表述为实机网络验证。
 
 macOS 控制器和隔离数据面回归至少执行：
 
@@ -147,7 +178,7 @@ macOS 控制器和隔离数据面回归至少执行：
 ## 发布门禁
 
 - Go 测试和交叉构建通过；
-- Desktop 前端、单测、Playwright 和 Tauri 构建通过；
+- Desktop 前端、单测、mock Playwright、真实 Guard Web UI E2E 和 Tauri 构建通过；
 - 外部运行时插件管理测试通过；
 - Linux 安装包 E2E 通过；
 - Guard 能通过 mTLS 连接管理服务并完成 HTTPS 请求。

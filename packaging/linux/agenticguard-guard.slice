@@ -2,5 +2,5 @@
 Description=AgenticGuard Guard runtime CPU budget
 
 [Slice]
-CPUQuota=100%
+CPUQuota=50%
 CPUQuotaPeriodSec=1s

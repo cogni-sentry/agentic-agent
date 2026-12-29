@@ -88,10 +88,18 @@ Guard 以 SYSTEM/Highest 运行，WinDivert 捕获非回环 TCP，特殊放行�
 上报明文审计并接收可选 `allow/block` 决策，Gateway 不代理或回注模型消息；
 `non_ai` 不上报正文。
 
+WinDivert 还读取出站 UDP/443。QUIC 降级默认开启时，Guard 丢弃匹配报文并注入
+ICMPv4/ICMPv6 Port Unreachable，使支持回退的客户端改用 TCP/TLS；关闭后 UDP/443
+原样回注。该开关由桌面保护策略和管理平台策略热更新，Guard 不建立 UDP 监听，也不
+解析 QUIC/HTTP3 明文。旧预览版写入浏览器的 `QuicAllowed=0` 机器策略会在升级时
+恢复一次，后续不再由安装器修改。
+
 构建时可指定 `-NetworkIntercept:$false`，Windows 将使用安全直连模式，仍保留
 心跳、资产发现和自动重连。默认启用 WinDivert 时，启用条件是本地 MITM、证书信任、
 驱动、网络看门狗和本机数据路径预检通过；Gateway 凭据或连通性不是条件。管理平台
 短暂不可用时 Guard 保持 WinDivert 和本地回源，恢复后自动继续明文审计上报。
+独立 `network-safety.ps1` 只读取轻量 `/api/control-status`，不会在健康检查循环中
+触发资源采样、分析库查询或完整快照序列化。
 
 安装后从开始菜单或公共桌面启动 **AgenticGuard**。生命周期和日志：
 

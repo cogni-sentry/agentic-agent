@@ -37,21 +37,16 @@ func TestPFActivationWaitsForLoopbackProxy(t *testing.T) {
 	}
 }
 
-func TestParseDarwinIfconfigVPNAddresses(t *testing.T) {
-	got := parseDarwinIfconfigAddresses(`
-utun10: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1200
-	inet 10.20.30.41 --> 10.20.30.41 netmask 0xffffe000
-	inet6 fe80::1234%utun10 prefixlen 64 scopeid 0x19
-	inet6 2001:db8:177::20 prefixlen 64
-`)
-	if _, ok := got["10.20.30.41"]; !ok {
-		t.Fatalf("VPN IPv4 address missing: %v", got)
+func TestDarwinVPNInterfaceNameFilter(t *testing.T) {
+	for _, name := range []string{"utun10", "ipsec0", "tun1", "ppp0", "tap0"} {
+		if !darwinVPNInterfaceNameCandidate(name) {
+			t.Fatalf("VPN interface %q was rejected", name)
+		}
 	}
-	if _, ok := got["2001:db8:177::20"]; !ok {
-		t.Fatalf("VPN global IPv6 address missing: %v", got)
-	}
-	if _, ok := got["fe80::1234"]; ok {
-		t.Fatalf("link-local address should not define a VPN data route: %v", got)
+	for _, name := range []string{"en0", "lo0", "myutun0"} {
+		if darwinVPNInterfaceNameCandidate(name) {
+			t.Fatalf("ordinary interface %q was accepted", name)
+		}
 	}
 }
 
@@ -203,5 +198,31 @@ destination: 203.0.113.16
   interface: en0
 `)) {
 		t.Fatal("ordinary interface was classified as VPN")
+	}
+}
+
+func TestDarwinVPNInterfacePartitionUsesOneDiscoverySnapshot(t *testing.T) {
+	snapshot := map[string]darwinVPNInterfaceInfo{
+		"utun4": {Addresses: map[string]struct{}{"10.20.30.41": {}}},
+		"utun8": {Addresses: map[string]struct{}{"198.18.0.1": {}}},
+	}
+	names := darwinVPNInterfaceNamesFromInfo(snapshot)
+	if len(names) != 1 || names[0] != "utun4" {
+		t.Fatalf("VPN interface names = %#v, want [utun4]", names)
+	}
+	if len(snapshot) != 2 {
+		t.Fatalf("interface discovery snapshot was mutated: %#v", snapshot)
+	}
+}
+
+func TestDarwinVPNLsofQueryIsScopedToVPNFamilyPIDs(t *testing.T) {
+	executables := map[int]string{
+		10: "/Applications/CorpVPN.app/Contents/MacOS/CorpVPN",
+		11: "/Applications/CorpVPN.app/Contents/Helpers/vpn-helper",
+		20: "/Applications/Browser.app/Contents/MacOS/Browser",
+	}
+	got := darwinVPNFamilyPIDs(executables, []string{"/Applications/CorpVPN.app"})
+	if len(got) != 2 || got[0] != 10 || got[1] != 11 {
+		t.Fatalf("VPN family PIDs = %v, want [10 11]", got)
 	}
 }

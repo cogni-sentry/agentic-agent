@@ -38,67 +38,64 @@ const (
 	linuxDefaultState     = "/var/lib/agenticguard"
 	linuxSystemCACertPath = "/usr/local/share/ca-certificates/agenticguard-mitm.crt"
 	linuxCgroupRoot       = "/sys/fs/cgroup"
-	linuxDefaultCgroup    = linuxCgroupRoot
 )
 
 type linuxInstallOptions struct {
-	Executable             string
-	InstallDir             string
-	ConfigDir              string
-	StateDir               string
-	ListenAddress          string
-	UIListenAddress        string
-	GatewayAddress         string
-	GatewayServerName      string
-	GatewayCA              string
-	ClientCert             string
-	ClientKey              string
-	AppID                  string
-	TeamID                 string
-	TerminalID             string
-	AssetHomes             directoryListFlag
-	RuntimeCaptureEnabled  bool
-	RuntimeCaptureCgroup   string
-	NetworkInterceptMode   string
-	NetworkInterceptCgroup string
-	PassThroughTCPPorts    string
-	OriginRelayEnabled     bool
-	OriginRelayDomains     string
-	OriginRelayPorts       string
-	OriginRelayCIDRs       string
-	OriginRelayEgress      string
-	OriginRelayAllPorts    bool
-	SkipCAInstall          bool
-	NoStart                bool
-	UnitPath               string
-	SystemCACertPath       string
+	Executable            string
+	InstallDir            string
+	ConfigDir             string
+	StateDir              string
+	ListenAddress         string
+	UIListenAddress       string
+	GatewayAddress        string
+	GatewayServerName     string
+	GatewayCA             string
+	ClientCert            string
+	ClientKey             string
+	AppID                 string
+	TeamID                string
+	TerminalID            string
+	AssetHomes            directoryListFlag
+	RuntimeCaptureEnabled bool
+	RuntimeCaptureCgroup  string
+	NetworkInterceptMode  string
+	PassThroughTCPPorts   string
+	OriginRelayEnabled    bool
+	OriginRelayDomains    string
+	OriginRelayPorts      string
+	OriginRelayCIDRs      string
+	OriginRelayEgress     string
+	OriginRelayAllPorts   bool
+	SkipCAInstall         bool
+	NoStart               bool
+	UnitPath              string
+	SystemCACertPath      string
 }
 
 func defaultLinuxInstallOptions() linuxInstallOptions {
 	executable, _ := os.Executable()
 	return linuxInstallOptions{
-		Executable:             executable,
-		InstallDir:             linuxDefaultInstall,
-		ConfigDir:              linuxDefaultConfig,
-		StateDir:               linuxDefaultState,
-		ListenAddress:          defaultListen,
-		UIListenAddress:        defaultUIListen,
-		GatewayAddress:         "gateway.example:8443",
-		GatewayServerName:      "gateway",
-		GatewayCA:              "./gateway-pki/transport-ca.crt",
-		ClientCert:             "./gateway-pki/guard-client.crt",
-		ClientKey:              "./gateway-pki/guard-client.key",
-		AppID:                  "com.agenticguard.linux",
-		RuntimeCaptureEnabled:  false,
-		RuntimeCaptureCgroup:   defaultRuntimeCaptureCgroupPath(),
-		NetworkInterceptMode:   "auto",
-		NetworkInterceptCgroup: linuxDefaultCgroup,
-		PassThroughTCPPorts:    "22,3389",
-		OriginRelayEnabled:     false,
-		OriginRelayDomains:     "*",
-		OriginRelayAllPorts:    false,
-		UnitPath:               linuxGuardUnitPath,
-		SystemCACertPath:       linuxSystemCACertPath,
+		Executable:            executable,
+		InstallDir:            linuxDefaultInstall,
+		ConfigDir:             linuxDefaultConfig,
+		StateDir:              linuxDefaultState,
+		ListenAddress:         defaultListen,
+		UIListenAddress:       defaultUIListen,
+		GatewayAddress:        "gateway.example:8443",
+		GatewayServerName:     "gateway",
+		GatewayCA:             "./gateway-pki/transport-ca.crt",
+		ClientCert:            "./gateway-pki/guard-client.crt",
+		ClientKey:             "./gateway-pki/guard-client.key",
+		AppID:                 "com.agenticguard.linux",
+		RuntimeCaptureEnabled: false,
+		RuntimeCaptureCgroup:  defaultRuntimeCaptureCgroupPath(),
+		NetworkInterceptMode:  "auto",
+		PassThroughTCPPorts:   "22,3389",
+		OriginRelayEnabled:    false,
+		OriginRelayDomains:    "*",
+		OriginRelayAllPorts:   false,
+		UnitPath:              linuxGuardUnitPath,
+		SystemCACertPath:      linuxSystemCACertPath,
 	}
 }
 
@@ -149,8 +146,7 @@ func runInstall(arguments []string) error {
 	flags.Var(&options.AssetHomes, "asset-home", "user home directory to inventory; repeatable")
 	flags.BoolVar(&options.RuntimeCaptureEnabled, "runtime-capture", options.RuntimeCaptureEnabled, "enable AI Agent runtime event collection (ADR)")
 	flags.StringVar(&options.RuntimeCaptureCgroup, "runtime-capture-cgroup", options.RuntimeCaptureCgroup, "absolute cgroup v2 directory used as the ADR capture scope")
-	flags.StringVar(&options.NetworkInterceptMode, "network-intercept-mode", options.NetworkInterceptMode, "native TCP interception backend: auto, ebpf, or nftables")
-	flags.StringVar(&options.NetworkInterceptCgroup, "network-intercept-cgroup", options.NetworkInterceptCgroup, "cgroup v2 scope for native eBPF interception; production uses the system root")
+	flags.StringVar(&options.NetworkInterceptMode, "network-intercept-mode", options.NetworkInterceptMode, "native TCP interception backend: auto or nftables")
 	flags.StringVar(&options.PassThroughTCPPorts, "pass-through-tcp-ports", options.PassThroughTCPPorts, "hard direct TCP ports; 22 and 3389 are always retained")
 	flags.BoolVar(&options.OriginRelayEnabled, "origin-relay", options.OriginRelayEnabled, "register terminal origin egress relay with the gateway")
 	flags.StringVar(&options.OriginRelayDomains, "origin-relay-domains", options.OriginRelayDomains, "comma-separated domains authorized for terminal relay")
@@ -396,23 +392,17 @@ func validateLinuxInstallOptions(options *linuxInstallOptions) error {
 		}
 	}
 	switch strings.ToLower(strings.TrimSpace(options.NetworkInterceptMode)) {
-	case "auto", "ebpf", "nftables":
+	case "auto", "nftables":
 	default:
 		return fmt.Errorf("unsupported --network-intercept-mode %q", options.NetworkInterceptMode)
-	}
-	nativeCgroup := filepath.Clean(strings.TrimSpace(options.NetworkInterceptCgroup))
-	if nativeCgroup == "." || !filepath.IsAbs(nativeCgroup) ||
-		(nativeCgroup != linuxCgroupRoot &&
-			!strings.HasPrefix(nativeCgroup, linuxCgroupRoot+"/")) {
-		return errors.New("--network-intercept-cgroup must be /sys/fs/cgroup for full-TCP capture or a test-only cgroup below it")
 	}
 	if options.RuntimeCaptureCgroup != "" {
 		cgroup := filepath.Clean(strings.TrimSpace(options.RuntimeCaptureCgroup))
 		if cgroup == "." || cgroup == "/" || !filepath.IsAbs(cgroup) {
 			return errors.New("runtime capture cgroup must be an absolute cgroup path")
 		}
-		if cgroup != nativeCgroup && !strings.HasPrefix(cgroup, nativeCgroup+"/") {
-			return errors.New("runtime capture cgroup must be inside the native interception cgroup subtree")
+		if cgroup != linuxCgroupRoot && !strings.HasPrefix(cgroup, linuxCgroupRoot+"/") {
+			return errors.New("runtime capture cgroup must be inside the cgroup v2 hierarchy")
 		}
 	}
 	for name, path := range map[string]string{
@@ -479,7 +469,6 @@ func linuxGuardRunArguments(options linuxInstallOptions, configCertDir string) [
 		"--state-file", filepath.Join(options.StateDir, "guard-state.json"),
 		"--bridge-socket", filepath.Join(options.StateDir, "guard.sock"),
 		"--network-intercept-mode", options.NetworkInterceptMode,
-		"--network-intercept-cgroup", options.NetworkInterceptCgroup,
 		"--pass-through-tcp-ports", options.PassThroughTCPPorts,
 	}
 	if options.TeamID != "" {
@@ -571,7 +560,7 @@ func renderLinuxGuardSliceUnit() string {
 Description=AgenticGuard Guard runtime CPU budget
 
 [Slice]
-CPUQuota=100%
+CPUQuota=50%
 CPUQuotaPeriodSec=1s
 `
 }

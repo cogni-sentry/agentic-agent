@@ -104,6 +104,19 @@ func TestNormalizeNonAIBypassWhitelistIsExactAndApplicationScoped(t *testing.T) 
 	}}); err == nil {
 		t.Fatal("wildcard provider domain was accepted for non-AI bypass")
 	}
+	strict, err := NormalizeNonAIBypassRules([]NonAIBypassRule{{
+		AppID: "com.example.agent", ProcessPath: "/Applications/Example.app",
+		Host: "telemetry.example.com", Enabled: true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if NonAIBypassDecision(
+		strict, "com.example.agent", "/Applications/Other.app/bin/helper",
+		"telemetry.example.com", 443,
+	) {
+		t.Fatal("matching only one of two populated application identity constraints bypassed MITM")
+	}
 }
 
 func TestNormalizeDecodesURLSerializedWildcard(t *testing.T) {

@@ -1,9 +1,9 @@
 #!/bin/bash
 set -Eeuo pipefail
 
-# Linux eBPF + local VPN upstream + Gateway bidirectional audit + platform
+# Linux nftables + local VPN upstream + Gateway bidirectional audit + platform
 # fail-open + SIGSTOP circuit-break verification. The installed Guard unit is
-# restored in the exit trap; the test Guard uses isolated ports/state/cgroup.
+# restored in the exit trap; the test Guard uses isolated ports and state.
 [[ "$(uname -s)" == "Linux" && "$(id -u)" -eq 0 ]] || {
     echo "Linux e2e must run as root" >&2
     exit 77
@@ -13,6 +13,9 @@ BIN="${AGENTICGUARD_E2E_BIN:-/usr/local/lib/agenticguard/guard}"
 WATCH="${AGENTICGUARD_E2E_WATCH:-/usr/local/agenticguard/bin/agenticguard-network-watch}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROXY_HELPER="${AGENTICGUARD_E2E_PROXY_HELPER:-$SCRIPT_DIR/http-proxy.py}"
+QUIC_PROBE_SOURCE="$SCRIPT_DIR/quic-probe.py"
+QUIC_PROBE_TEMP=""
+QUIC_PROBE=""
 CERT_DIR="${AGENTICGUARD_E2E_CERT_DIR:-/etc/agenticguard/certs}"
 CLIENT_CA="${CERT_DIR}/local-mitm/local-mitm-ca.crt"
 CLIENT_CA_TEMP=""
@@ -21,7 +24,7 @@ GATEWAY_ADDRESS="${GATEWAY%:*}"
 SERVER_NAME="${AGENTICGUARD_E2E_SERVER_NAME:-gateway}"
 TERMINAL_ID="${AGENTICGUARD_E2E_TERMINAL_ID:-$(hostname)}"
 APP_ID="${AGENTICGUARD_E2E_APP_ID:-com.agenticguard.linux}"
-NETWORK_MODE="${AGENTICGUARD_E2E_NETWORK_MODE:-ebpf}"
+NETWORK_MODE="${AGENTICGUARD_E2E_NETWORK_MODE:-nftables}"
 UNIT="agenticguard-e2e-proxy.service"
 INSTALLED_UNIT="agenticguard-guard.service"
 PROXY_PORT=27890
@@ -31,68 +34,22 @@ AI_HOST=httpbin.org
 RUN_ID="${AGENTICGUARD_E2E_AI_MARKER:-ag-linux-bidir-$$}"
 ONLINE_MARKER="${RUN_ID}-online"
 OFFLINE_MARKER="${RUN_ID}-offline"
-CGROUP_ROOT="/sys/fs/cgroup"
-TEST_SLICE="$CGROUP_ROOT/agenticguard-e2e.slice"
-CGROUP="$TEST_SLICE/processes/cgroup.procs"
 WORK="$(mktemp -d /tmp/agenticguard-linux-proxy-e2e.XXXXXX)"
-ORIGINAL_CGROUPS="$WORK/original-cgroups.tsv"
 PROXY_PID=""
 WATCH_PID=""
+UDP_SERVER_PID=""
 RULE_ACTIVE=false
 RULE_COMMENT="agenticguard-linux-e2e-$$"
 RULE=(OUTPUT -d "$GATEWAY_ADDRESS/32" -p tcp --dport 8443 -m comment --comment "$RULE_COMMENT" -j REJECT)
 HAD_GUARD=false
 
 case "$NETWORK_MODE" in
-    ebpf|nftables) ;;
+    nftables) ;;
     *)
-    echo "AGENTICGUARD_E2E_NETWORK_MODE must be ebpf or nftables" >&2
+    echo "AGENTICGUARD_E2E_NETWORK_MODE must be nftables" >&2
     exit 64
     ;;
 esac
-
-process_cgroup_v2() {
-    awk 'index($0, "0::") == 1 { print substr($0, 4); exit }' \
-        "/proc/$1/cgroup" 2>/dev/null || true
-}
-
-snapshot_original_cgroups() {
-    : >"$ORIGINAL_CGROUPS"
-    for proc in /proc/[0-9]*; do
-        pid="${proc##*/}"
-        cgroup="$(process_cgroup_v2 "$pid")"
-        [ -n "$cgroup" ] && printf '%s\t%s\n' "$pid" "$cgroup" >>"$ORIGINAL_CGROUPS"
-    done
-}
-
-restore_original_cgroups() {
-    [ -d "$TEST_SLICE" ] || return 0
-    while IFS=$'\t' read -r pid original; do
-        [ -d "/proc/$pid" ] || continue
-        current="$(process_cgroup_v2 "$pid")"
-        case "$current" in
-            /agenticguard-e2e.slice|/agenticguard-e2e.slice/*)
-                if [ "$original" = "/" ]; then
-                    target="$CGROUP_ROOT/cgroup.procs"
-                else
-                    target="$CGROUP_ROOT$original/cgroup.procs"
-                fi
-                [ -w "$target" ] && printf '%s\n' "$pid" >"$target" 2>/dev/null || true
-                ;;
-        esac
-    done <"$ORIGINAL_CGROUPS"
-
-    # Processes created while the test ran have no pre-test membership. Once
-    # the isolated unit and helpers are stopped, any process still in the test
-    # slice is unrelated and is returned to the root cgroup.
-    while IFS= read -r file; do
-        mapfile -t pids <"$file"
-        for pid in "${pids[@]}"; do
-            [ -d "/proc/$pid" ] || continue
-            printf '%s\n' "$pid" >"$CGROUP_ROOT/cgroup.procs" 2>/dev/null || true
-        done
-    done < <(find "$TEST_SLICE" -maxdepth 3 -type f -name cgroup.procs)
-}
 
 systemctl is-active --quiet "$INSTALLED_UNIT" && HAD_GUARD=true
 
@@ -106,16 +63,12 @@ cleanup() {
     systemctl stop "$UNIT" >/dev/null 2>&1
     [[ -n "$WATCH_PID" ]] && kill -KILL "$WATCH_PID" 2>/dev/null
     [[ -n "$PROXY_PID" ]] && kill -KILL "$PROXY_PID" 2>/dev/null
+    [[ -n "$UDP_SERVER_PID" ]] && kill -KILL "$UDP_SERVER_PID" 2>/dev/null
     [[ -n "$WATCH_PID" ]] && wait "$WATCH_PID" 2>/dev/null
     [[ -n "$PROXY_PID" ]] && wait "$PROXY_PID" 2>/dev/null
+    [[ -n "$UDP_SERVER_PID" ]] && wait "$UDP_SERVER_PID" 2>/dev/null
     [[ -n "$CLIENT_CA_TEMP" ]] && rm -f "$CLIENT_CA_TEMP"
-    restore_original_cgroups
-    for _ in $(seq 1 150); do
-        rmdir "/sys/fs/cgroup/agenticguard-e2e.slice/processes" 2>/dev/null || true
-        rmdir "/sys/fs/cgroup/agenticguard-e2e.slice" 2>/dev/null || true
-        [[ ! -e "/sys/fs/cgroup/agenticguard-e2e.slice" ]] && break
-        sleep 0.1
-    done
+    [[ -n "$QUIC_PROBE_TEMP" ]] && rm -f "$QUIC_PROBE_TEMP"
     if [[ "$HAD_GUARD" == true ]]; then
         systemctl start "$INSTALLED_UNIT" >/dev/null 2>&1
     fi
@@ -127,16 +80,15 @@ cleanup() {
     exit "$status"
 }
 trap cleanup EXIT HUP INT TERM
-snapshot_original_cgroups
-
-if [[ "$NETWORK_MODE" == "nftables" ]]; then
-    # The nftables canary runs as an ordinary UID and cannot traverse the
-    # root-only credential directory. Copy only the public local leaf CA into
-    # a temporary world-readable file; private keys stay protected.
-    CLIENT_CA_TEMP="$(mktemp "/tmp/agenticguard-e2e-local-ca.$$.XXXXXX")"
-    install -m 0644 "$CLIENT_CA" "$CLIENT_CA_TEMP"
-    CLIENT_CA="$CLIENT_CA_TEMP"
-fi
+# The canary runs as an ordinary UID and cannot traverse the root-only
+# credential directory. Copy only the public local leaf CA into a temporary
+# world-readable file; private keys stay protected.
+CLIENT_CA_TEMP="$(mktemp "/tmp/agenticguard-e2e-local-ca.$$.XXXXXX")"
+install -m 0644 "$CLIENT_CA" "$CLIENT_CA_TEMP"
+CLIENT_CA="$CLIENT_CA_TEMP"
+QUIC_PROBE_TEMP="$(mktemp "/tmp/agenticguard-e2e-quic-probe.$$.XXXXXX")"
+install -m 0644 "$QUIC_PROBE_SOURCE" "$QUIC_PROBE_TEMP"
+QUIC_PROBE="$QUIC_PROBE_TEMP"
 
 systemctl stop "$INSTALLED_UNIT" >/dev/null 2>&1 || true
 systemctl stop "$UNIT" >/dev/null 2>&1 || true
@@ -166,7 +118,6 @@ systemd-run --unit="$UNIT" --property=KillMode=process --property=Restart=no -- 
     --bridge-socket "$WORK/guard.sock" \
     --network-intercept=true --network-intercept-capture=true \
     --network-intercept-mode "$NETWORK_MODE" \
-    --network-intercept-cgroup /sys/fs/cgroup/agenticguard-e2e.slice \
     --pass-through-tcp-ports 22,3389 --asset-discovery=false --runtime-capture=false \
     --origin-relay-egress-proxy "http://127.0.0.1:$PROXY_PORT" \
     --heartbeat-interval 1s --heartbeat-timeout 1s --heartbeat-failures 1 \
@@ -197,27 +148,136 @@ done
     exit 1
 }
 
-if [[ "$NETWORK_MODE" == "ebpf" ]]; then
-    for _ in {1..50}; do
-        [[ -w "$CGROUP" ]] && break
-        sleep 0.1
+ui_token() {
+    curl --noproxy '*' -fsS "http://127.0.0.1:$UI_PORT/" |
+        python3 -c '
+import re
+import sys
+
+match = re.search(
+    r"<meta[^>]+name=\"guard-ui-token\"[^>]+content=\"([^\"]+)\"",
+    sys.stdin.read(),
+)
+if not match:
+    raise SystemExit("Guard UI token was not found")
+print(match.group(1))
+'
+}
+
+set_quic_downgrade() {
+    local enabled="$1"
+    curl --noproxy '*' -fsS -X PUT \
+        -H "X-AgenticGuard-UI-Token: $(ui_token)" \
+        -H 'Content-Type: application/json' \
+        -d "{\"enabled\":$enabled}" \
+        "http://127.0.0.1:$UI_PORT/api/quic-downgrade" >/dev/null
+}
+
+wait_for_quic_downgrade() {
+    local expected="$1"
+    for _ in {1..40}; do
+        if curl --noproxy '*' -fsS "http://127.0.0.1:$UI_PORT/api/control-status" |
+            python3 -c '
+import json
+import sys
+
+raise SystemExit(0 if json.load(sys.stdin).get("quic_downgrade_enabled") is True else 1)
+' 2>/dev/null
+        then
+            [[ "$expected" == "true" ]] && return 0
+        fi
+        if curl --noproxy '*' -fsS "http://127.0.0.1:$UI_PORT/api/control-status" |
+            python3 -c '
+import json
+import sys
+
+raise SystemExit(0 if json.load(sys.stdin).get("quic_downgrade_enabled") is False else 1)
+' 2>/dev/null
+        then
+            [[ "$expected" == "false" ]] && return 0
+        fi
+        sleep 0.25
     done
-    [[ -w "$CGROUP" ]]
-fi
+    echo "QUIC downgrade status did not become $expected" >&2
+    return 1
+}
+
+send_quic_probe() {
+    local mode="$1"
+    runuser -u nobody -- python3 "$QUIC_PROBE" "$LOCAL_IP" "$mode"
+}
+
+LOCAL_IP="$(ip -4 route get "$GATEWAY_ADDRESS" | awk '{
+    for (index = 1; index <= NF; index++) {
+        if ($index == "src") {
+            print $(index + 1)
+            exit
+        }
+    }
+}')"
+[[ "$LOCAL_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+UDP_COUNT="$WORK/udp-received.txt"
+UDP_READY="$WORK/udp-ready.txt"
+python3 - "$UDP_COUNT" "$UDP_READY" >"$WORK/udp-server.log" 2>&1 <<'PY' &
+import socket
+import sys
+import time
+from pathlib import Path
+
+count_path = Path(sys.argv[1])
+ready_path = Path(sys.argv[2])
+connection = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+connection.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+connection.bind(("0.0.0.0", 443))
+connection.settimeout(0.5)
+ready_path.write_text("ready", encoding="utf-8")
+count = 0
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline:
+    try:
+        connection.recvfrom(2048)
+    except TimeoutError:
+        continue
+    count += 1
+    count_path.write_text(str(count), encoding="utf-8")
+connection.close()
+PY
+UDP_SERVER_PID=$!
+for _ in {1..40}; do
+    [[ -r "$UDP_READY" ]] && break
+    sleep 0.05
+done
+[[ -r "$UDP_READY" ]]
+
+# QUIC downgrade is enabled by default. The nftables output rule must reject
+# the probe before the local UDP/443 listener can receive it.
+wait_for_quic_downgrade true
+send_quic_probe refused
+[[ ! -e "$UDP_COUNT" ]]
+
+# Disable from the authenticated terminal control API. The 5-second Guard
+# reconciliation loop must remove the rule without restarting Guard.
+set_quic_downgrade false
+wait_for_quic_downgrade false
+sleep 6
+send_quic_probe delivered
+for _ in {1..20}; do
+    [[ -r "$UDP_COUNT" ]] && break
+    sleep 0.1
+done
+[[ "$(cat "$UDP_COUNT" 2>/dev/null || true)" == "1" ]]
+
+# Re-enable and verify the rule returns dynamically.
+set_quic_downgrade true
+wait_for_quic_downgrade true
+sleep 6
+send_quic_probe refused
 
 run_captured() {
-    if [[ "$NETWORK_MODE" == "ebpf" ]]; then
-        /bin/sh -c '
-            printf "%s\n" "$$" >"$1"
-            shift
-            exec "$@"
-        ' sh "$CGROUP" "$@"
-    else
-        # The nftables backend intentionally excludes root traffic and captures
-        # ordinary interactive UIDs. Execute the canary as nobody (UID 65534),
-        # which is inside the backend's 1000-65534 policy range.
-        runuser -u nobody -- "$@"
-    fi
+    # The nftables backend intentionally excludes root traffic and captures
+    # ordinary interactive UIDs. Execute the canary as nobody (UID 65534),
+    # which is inside the backend's 1000-65534 policy range.
+    runuser -u nobody -- "$@"
 }
 
 online_payload="$(
@@ -331,7 +391,7 @@ done
 
 # Freeze Guard without killing it. The independent watchdog must observe the
 # failed health probes, resume it with TERM+CONT, remove the active native
-# capture (eBPF links or nftables table), and preserve general connectivity.
+# capture table, and preserve general connectivity.
 guard_pid="$(systemctl show "$UNIT" -p MainPID --value)"
 [[ "$guard_pid" =~ ^[1-9][0-9]*$ ]]
 kill -STOP "$guard_pid"
@@ -363,11 +423,9 @@ grep -Fq "circuit-breaking pid=$guard_pid" "$WORK/watch.log"
 run_captured curl --noproxy '*' -fsS --max-time 10 -o /dev/null https://www.apple.com/
 systemctl is-active --quiet "$UNIT" && exit 1
 
-if [[ "$NETWORK_MODE" == "nftables" ]]; then
-    if nft list table inet agenticguard_guard >/dev/null 2>&1; then
-        echo "nftables capture table remained after watchdog circuit break" >&2
-        exit 1
-    fi
+if nft list table inet agenticguard_guard >/dev/null 2>&1; then
+    echo "nftables capture table remained after watchdog circuit break" >&2
+    exit 1
 fi
 
 echo "LINUX_PROXY_CIRCUIT_E2E_OK mode=$NETWORK_MODE"

@@ -905,7 +905,7 @@ start_guard() {
         --terminal-id "$GUARD_TERMINAL_ID"
         --state-file "$GUARD_STATE_FILE"
         --state-db "$GUARD_STATE_DB"
-        --db-max-bytes "${GUARD_DB_MAX_BYTES:-1073741824}"
+        --db-max-bytes "${GUARD_DB_MAX_BYTES:-805306368}"
         --db-retention "${GUARD_DB_RETENTION:-168h}"
         --db-retain-sessions "${GUARD_DB_RETAIN_SESSIONS:-0}"
         --bridge-socket "$GUARD_BRIDGE_SOCKET"

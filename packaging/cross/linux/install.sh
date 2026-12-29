@@ -81,7 +81,6 @@ if [ -n "$CA_SOURCE" ] || [ -n "$MTLS_SOURCE" ]; then
         --app-id com.agenticguard.linux \
         --terminal-id "$TERMINAL_ID" \
         --network-intercept-mode auto \
-        --network-intercept-cgroup /sys/fs/cgroup \
         --pass-through-tcp-ports 22,3389
 
     echo "AgenticGuard terminal installed."
@@ -135,7 +134,6 @@ server_name="$(sed -n 's/.*"gateway_server_name": "\([^"]*\)".*/\1/p' "$UNPACKED
     --app-id com.agenticguard.linux \
     --terminal-id "${terminal_id:-com.agenticguard.linux}" \
     --network-intercept-mode auto \
-    --network-intercept-cgroup /sys/fs/cgroup \
     --pass-through-tcp-ports 22,3389
 
 echo "AgenticGuard terminal installed."

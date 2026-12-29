@@ -1,4 +1,5 @@
 BIN_DIR ?= bin
+GOARCH ?= amd64
 AGENTICGUARD_APP_ID ?= com.openai.codex
 AGENTICGUARD_VERSION ?= $(shell cat packaging/macos/VERSION)
 DOCKER_BUILD_ARGS ?=
@@ -10,9 +11,9 @@ else
 PACKAGE_BASH := bash
 endif
 
-.PHONY: build build-linux-bpf build-guard-linux build-windows \
+.PHONY: build build-guard-linux build-windows \
 	test test-linux test-windows test-race test-desktop desktop-install desktop-build \
-	desktop-test desktop-e2e desktop-package package package-linux package-windows \
+	desktop-test desktop-native-test desktop-e2e desktop-live-e2e desktop-package package package-linux package-windows \
 	package-macos package-cross-linux package-linux-e2e test-linux-control desktop-web \
 	test-macos-uninstaller docker-build docker-build-clean docs-check clean distclean
 
@@ -20,16 +21,9 @@ build:
 	mkdir -p $(BIN_DIR)
 	go build -trimpath -o $(BIN_DIR)/guard ./guard
 
-build-linux-bpf:
-	clang -O2 -g -target bpf -D__TARGET_ARCH_x86 \
-		-I/usr/include/x86_64-linux-gnu -I/usr/include \
-		-c internal/linuxnet/bpf/agenticguard.bpf.c \
-		-o internal/linuxnet/agenticguard_bpfel.o
-	llvm-strip -g internal/linuxnet/agenticguard_bpfel.o
-
-build-guard-linux: build-linux-bpf
+build-guard-linux:
 	mkdir -p $(BIN_DIR)
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -trimpath \
 		-o $(BIN_DIR)/guard-linux ./guard
 
 build-windows:
@@ -78,8 +72,14 @@ docs-check:
 desktop-test:
 	npm --prefix desktop test
 
+desktop-native-test:
+	cd desktop/src-tauri && PATH="$$HOME/.cargo/bin:$$PATH" cargo test
+
 desktop-e2e:
 	npm --prefix e2e run test:desktop
+
+desktop-live-e2e: desktop-web build
+	npm --prefix e2e run test:desktop-live
 
 desktop-package:
 	cd desktop && PATH="$$HOME/.cargo/bin:$$PATH" npm run tauri:app

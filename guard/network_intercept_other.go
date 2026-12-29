@@ -17,7 +17,6 @@ type platformNetworkInterceptConfig struct {
 	LocalProxyListenAddress     string
 	InternalLoopbackEndpoints   []string
 	Mode                        string
-	CgroupPath                  string
 	Store                       *telemetry.Store
 	EnableIPv6                  bool
 	DestPorts                   string

@@ -1,7 +1,7 @@
 # Agentic Agent
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-D22128?logo=apache&logoColor=white)](LICENSE)
-[![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Go 1.26.11+](https://img.shields.io/badge/Go-1.26.11%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Desktop: Tauri](https://img.shields.io/badge/Desktop-Tauri-24C8DB?logo=tauri&logoColor=white)](desktop/README.md)
 ![macOS](https://img.shields.io/badge/macOS-supported-000000?logo=apple&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-supported-FCC624?logo=linux&logoColor=black)
@@ -39,10 +39,15 @@ Installation requires administrator or root privileges and configures system
 network interception, local certificate trust, services, and lifecycle controls.
 Read the [cross-platform installation flow and authorization boundaries](docs/installer-flow.md)
 before installing. The current system-level network scope covers compatible
-HTTP/TLS AI traffic and excludes UDP, DNS, and QUIC. Non-AI or unrecognized
-connections and capture failures follow the documented pass-through or fail-open
-behavior. AgenticGuard does not replace OS isolation, least-privilege access,
-scoped short-lived credentials, or approval gates for consequential actions.
+HTTP/TLS AI traffic. Guard does not inspect QUIC/HTTP3, DNS, or UDP other than
+port 443. By default, the platform network layer answers outbound UDP/443 with
+ICMP Port Unreachable so clients that support fallback reconnect over
+inspectable TCP/TLS; this QUIC downgrade can be disabled from the terminal or
+management policy, after which UDP/443 follows its original path. Non-AI or
+unrecognized connections and capture failures follow the documented
+pass-through or fail-open behavior. AgenticGuard does not replace OS isolation,
+least-privilege access, scoped short-lived credentials, or approval gates for
+consequential actions.
 
 ## Why AgenticGuard
 
@@ -109,8 +114,12 @@ Guard starts in standalone mode; AI/non-AI routing, local assets and sessions, r
 trends, and SQLite statistics continue to work.
 
 Statistics use a separate `guard.db.analytics` database. The default retention period
-is seven days, and the main database, WAL, and analytics database share a 1 GiB hard
-limit. Origin connections are always made by the terminal.
+is seven days. The primary database, WAL, and analytics database share a 768 MiB
+allocation; AI captures, staged data, and pending audit outbox files share the remaining
+256 MiB allocation, keeping the product data directory within 1 GiB. When either
+allocation is exceeded, each maintenance pass removes approximately the oldest 20% of
+eligible data while preserving active sessions, configuration, and current connections.
+Origin connections are always made by the terminal.
 
 System-wide capture, management-service reachability, and capture-backend failures are
 distinct states. A service outage does not remove local capture. A failed capture
@@ -167,7 +176,7 @@ make desktop-web
 
 `npm --prefix desktop run build` also synchronizes the embedded web assets.
 
-Build Linux Guard and eBPF artifacts:
+Build the Linux Guard target:
 
 ```bash
 make build-guard-linux

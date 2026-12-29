@@ -154,9 +154,6 @@ grep -q "GUARD_NETWORK_INTERCEPT_MODE='auto'" \
 grep -q "GUARD_NETWORK_INTERCEPT='true'" \
     /usr/local/agenticguard/config/install.env ||
     fail "install.env does not expose the network interception safety switch"
-grep -q "GUARD_NETWORK_INTERCEPT_CGROUP='/sys/fs/cgroup'" \
-    /usr/local/agenticguard/config/install.env ||
-    fail "install.env does not configure the whole-system native eBPF cgroup"
 grep -q "GUARD_PASS_THROUGH_TCP_PORTS='22,3389'" \
     /usr/local/agenticguard/config/install.env ||
     fail "install.env does not protect SSH and RDP"
@@ -263,7 +260,7 @@ with open(sys.argv[1], encoding="utf-8") as source:
 intercept = snapshot.get("network_intercept", {})
 assert intercept.get("configured") is True, intercept
 assert intercept.get("enabled") is True, intercept
-assert intercept.get("mode") in ("ebpf", "nftables"), intercept
+assert intercept.get("mode") == "nftables", intercept
 PY
     fail "Guard snapshot does not expose native network interception"
 
@@ -294,8 +291,6 @@ systemctl is-active --quiet agenticguard-guard.service ||
 echo "[e2e] Verify an in-place upgrade preserves deployment configuration"
 printf "\nGUARD_E2E_UPGRADE_SENTINEL='preserve'\n" \
     >>/usr/local/agenticguard/config/install.env
-printf "GUARD_NETWORK_INTERCEPT_CGROUP='/sys/fs/cgroup/agenticguard.slice'\n" \
-    >>/usr/local/agenticguard/config/install.env
 printf '%s\n' "$USER_PASSWORD" |
     su - "$TARGET_USER" -c \
         "sudo -S -p '' '$INSTALLER' --yes --with-desktop" ||
@@ -303,13 +298,6 @@ printf '%s\n' "$USER_PASSWORD" |
 grep -q "^GUARD_E2E_UPGRADE_SENTINEL='preserve'$" \
     /usr/local/agenticguard/config/install.env ||
     fail "in-place upgrade replaced deployment-specific install.env"
-grep -q "^GUARD_NETWORK_INTERCEPT_CGROUP='/sys/fs/cgroup'$" \
-    /usr/local/agenticguard/config/install.env ||
-    fail "in-place upgrade did not restore the full-system capture scope"
-if grep -q "^GUARD_NETWORK_INTERCEPT_CGROUP='/sys/fs/cgroup/agenticguard.slice'$" \
-    /usr/local/agenticguard/config/install.env; then
-    fail "in-place upgrade retained the legacy restricted capture scope"
-fi
 
 echo "[e2e] Verify lifecycle stop/start through the installed controller"
 run_as_user "sudo -n /usr/local/agenticguard/bin/agenticguard-control stop" ||

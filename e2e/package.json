@@ -6,7 +6,8 @@
   "scripts": {
     "readme:gif": "node desktop/readme-demo-gif.mjs",
     "readme:screenshots": "node desktop/update-readme-screenshots.mjs",
-    "test:desktop": "playwright test --config desktop/playwright.config.ts"
+    "test:desktop": "playwright test --config desktop/playwright.config.ts",
+    "test:desktop-live": "node desktop/live-guard.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.56.1",

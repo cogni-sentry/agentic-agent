@@ -17,37 +17,6 @@ type darwinVPNInterfaceInfo struct {
 	Addresses map[string]struct{}
 }
 
-func parseDarwinIfconfigAddresses(output string) map[string]struct{} {
-	if !strings.Contains(output, "UP,") || !strings.Contains(output, "RUNNING") {
-		return nil
-	}
-	addresses := make(map[string]struct{})
-	for _, line := range strings.Split(output, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		switch fields[0] {
-		case "inet":
-			address := net.ParseIP(fields[1])
-			if address != nil && address.To4() != nil {
-				addresses[address.To4().String()] = struct{}{}
-			}
-		case "inet6":
-			host := strings.Split(fields[1], "%")[0]
-			address := net.ParseIP(host)
-			if address == nil || address.IsLinkLocalUnicast() {
-				continue
-			}
-			addresses[address.String()] = struct{}{}
-		}
-	}
-	if len(addresses) == 0 {
-		return nil
-	}
-	return addresses
-}
-
 func parseDarwinPIDText(output string) map[int]string {
 	result := make(map[int]string)
 	for _, line := range strings.Split(output, "\n") {
@@ -143,6 +112,20 @@ func darwinProcessInVPNFamily(executable string, roots []string) bool {
 	return false
 }
 
+func darwinVPNFamilyPIDs(
+	executables map[int]string,
+	familyRoots []string,
+) []int {
+	pids := make([]int, 0)
+	for pid, executable := range executables {
+		if darwinProcessInVPNFamily(executable, familyRoots) {
+			pids = append(pids, pid)
+		}
+	}
+	sort.Ints(pids)
+	return pids
+}
+
 func parseDarwinVPNControlEndpoints(
 	lsofOutput string,
 	vpnAddresses map[string]struct{},
@@ -204,42 +187,60 @@ func parseDarwinVPNControlEndpoints(
 }
 
 func discoverDarwinVPNInterfaceInfo(
-	ctx context.Context,
+	_ context.Context,
 ) map[string]darwinVPNInterfaceInfo {
-	commandContext, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	listOutput, err := exec.CommandContext(commandContext, "/sbin/ifconfig", "-l").Output()
+	interfaces, err := net.Interfaces()
 	if err != nil {
 		return nil
 	}
 	result := make(map[string]darwinVPNInterfaceInfo)
-	for _, name := range strings.Fields(string(listOutput)) {
-		if !strings.HasPrefix(name, "utun") &&
-			!strings.HasPrefix(name, "ipsec") &&
-			!strings.HasPrefix(name, "tun") &&
-			!strings.HasPrefix(name, "ppp") &&
-			!strings.HasPrefix(name, "tap") {
+	for _, networkInterface := range interfaces {
+		if networkInterface.Flags&net.FlagUp == 0 ||
+			networkInterface.Flags&net.FlagRunning == 0 ||
+			!darwinVPNInterfaceNameCandidate(networkInterface.Name) {
 			continue
 		}
-		interfaceContext, cancelInterface := context.WithTimeout(ctx, time.Second)
-		output, interfaceErr := exec.CommandContext(
-			interfaceContext,
-			"/sbin/ifconfig",
-			name,
-		).Output()
-		cancelInterface()
-		if interfaceErr != nil {
+		interfaceAddresses, addressErr := networkInterface.Addrs()
+		if addressErr != nil {
 			continue
 		}
-		if addresses := parseDarwinIfconfigAddresses(string(output)); len(addresses) > 0 {
-			result[name] = darwinVPNInterfaceInfo{Addresses: addresses}
+		addresses := make(map[string]struct{})
+		for _, networkAddress := range interfaceAddresses {
+			ip, _, parseErr := net.ParseCIDR(networkAddress.String())
+			if parseErr != nil || ip == nil {
+				continue
+			}
+			if ip.IsLinkLocalUnicast() {
+				continue
+			}
+			if ipv4 := ip.To4(); ipv4 != nil {
+				addresses[ipv4.String()] = struct{}{}
+				continue
+			}
+			addresses[ip.String()] = struct{}{}
+		}
+		if len(addresses) > 0 {
+			result[networkInterface.Name] = darwinVPNInterfaceInfo{Addresses: addresses}
 		}
 	}
 	return result
 }
 
+func darwinVPNInterfaceNameCandidate(name string) bool {
+	return strings.HasPrefix(name, "utun") ||
+		strings.HasPrefix(name, "ipsec") ||
+		strings.HasPrefix(name, "tun") ||
+		strings.HasPrefix(name, "ppp") ||
+		strings.HasPrefix(name, "tap")
+}
+
 func darwinVPNInterfaceNames(ctx context.Context) []string {
-	interfaces := discoverDarwinVPNInterfaceInfo(ctx)
+	return darwinVPNInterfaceNamesFromInfo(discoverDarwinVPNInterfaceInfo(ctx))
+}
+
+func darwinVPNInterfaceNamesFromInfo(
+	interfaces map[string]darwinVPNInterfaceInfo,
+) []string {
 	names := make([]string, 0, len(interfaces))
 	for name, info := range interfaces {
 		proxyTunnel := false
@@ -260,7 +261,16 @@ func darwinVPNInterfaceNames(ctx context.Context) []string {
 }
 
 func discoverDarwinVPNControlEndpoints(ctx context.Context) []string {
-	interfaces := discoverDarwinVPNInterfaceInfo(ctx)
+	return discoverDarwinVPNControlEndpointsFromInfo(
+		ctx,
+		discoverDarwinVPNInterfaceInfo(ctx),
+	)
+}
+
+func discoverDarwinVPNControlEndpointsFromInfo(
+	ctx context.Context,
+	interfaces map[string]darwinVPNInterfaceInfo,
+) []string {
 	if len(interfaces) == 0 {
 		return nil
 	}
@@ -285,11 +295,22 @@ func discoverDarwinVPNControlEndpoints(ctx context.Context) []string {
 	if len(familyRoots) == 0 {
 		return nil
 	}
+	familyPIDs := darwinVPNFamilyPIDs(executables, familyRoots)
+	if len(familyPIDs) == 0 {
+		return nil
+	}
+	pidValues := make([]string, len(familyPIDs))
+	for index, pid := range familyPIDs {
+		pidValues[index] = strconv.Itoa(pid)
+	}
 	lsofOutput, err := exec.CommandContext(
 		commandContext,
 		"/usr/sbin/lsof",
 		"-nP",
 		"-iTCP",
+		"-a",
+		"-p",
+		strings.Join(pidValues, ","),
 		"-Fpcn",
 	).Output()
 	if err != nil {

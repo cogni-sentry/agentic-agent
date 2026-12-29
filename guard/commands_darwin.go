@@ -119,7 +119,7 @@ func runInstall(arguments []string) (returnErr error) {
 	terminalID := flags.String("terminal-id", "", "stable terminal identity used by gateway management")
 	stateFile := flags.String("state-file", "", "circuit-breaker lease file")
 	stateDB := flags.String("state-db", "", "SQLite database for sessions and process policy")
-	dbMaxBytes := flags.Int64("db-max-bytes", telemetry.DefaultDatabaseMaxBytes, "maximum combined bytes retained by terminal SQLite databases (hard limit 1 GiB)")
+	dbMaxBytes := flags.Int64("db-max-bytes", telemetry.DefaultDatabaseMaxBytes, "maximum combined bytes retained by terminal SQLite databases (hard limit 768 MiB)")
 	dbRetention := flags.Duration("db-retention", telemetry.DefaultRetention, "maximum age of terminal SQLite telemetry and analytics (default 168 hours)")
 	dbRetainSessions := flags.Int("db-retain-sessions", telemetry.DefaultDatabaseRetainSessions, "optional hard cap on closed sessions; 0 uses time and size limits only")
 	bridgeSocket := flags.String("bridge-socket", "", "trusted local bridge Unix socket (defaults next to state file)")

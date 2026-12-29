@@ -26,7 +26,7 @@ macOS、Linux 和 Windows 完整安装包使用同一套逻辑阶段，但操作
 | 平台 | 安装权限 | 安装后访问授权 | 再次启动是否重新提权 |
 | --- | --- | --- | --- |
 | macOS | 原生 `.pkg` 的管理员授权；安装器随后配置受限生命周期控制器 | 由 AgenticGuard Desktop 单独引导一次“隐私与安全性 → 完全磁盘访问” | 否；企业可通过 MDM/PPPC 预授权 |
-| Linux | `.run --check` 不提权；真正安装时通过 `sudo`/root 授权一次 | 无对应目录隐私授权；eBPF/nftables 所需权限由已安装的 root 服务持有 | 否；Desktop 只调用窄范围 sudoers 白名单控制器 |
+| Linux | `.run --check` 不提权；真正安装时通过 `sudo`/root 授权一次 | 无对应目录隐私授权；nftables 所需权限由已安装的 root 服务持有 | 否；Desktop 只调用窄范围 sudoers 白名单控制器 |
 | Windows | NSIS 启动时通过 Windows UAC 授权一次管理员权限 | 无 macOS 式完全磁盘访问或逐目录授权 | 否；服务和计划任务以系统权限运行，Desktop 以当前用户运行 |
 
 macOS 的完全磁盘访问不能由安装脚本、管理员密码或 root 身份静默授予。Linux 的
@@ -53,7 +53,7 @@ Windows UAC 只授予本次安装及其创建的系统服务/计划任务；控�
 和 `import-credentials` 的 sudoers 规则。它不是通用 root shell。
 
 Linux 没有“完全磁盘访问”这一系统授权，因此安装后不会复制 macOS 的弹窗。若发行版
-策略或内核配置阻止 eBPF/nftables，安装后的控制器按既有安全策略降级直连，而不是
+策略或内核配置阻止 nftables，安装后的控制器按既有安全策略降级直连，而不是
 让管理员用密码绕过安全控制。
 
 ## Windows

@@ -349,6 +349,21 @@ func reconcileLinuxProductCPU(
 	return moved, nil
 }
 
+func nativeProcessInCgroup(pid int, scope string) bool {
+	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		value, ok := strings.CutPrefix(line, "0::")
+		if !ok {
+			continue
+		}
+		return value == scope || strings.HasPrefix(value, strings.TrimSuffix(scope, "/")+"/")
+	}
+	return false
+}
+
 func writeProductProcessToCgroup(cgroupPath string, pid int) error {
 	file, err := os.OpenFile(filepath.Join(cgroupPath, "cgroup.procs"), os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {

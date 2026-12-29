@@ -242,9 +242,12 @@ func TestTerminalDatabaseQuotaCannotExceedOneGiB(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer database.Close()
-	if DefaultDatabaseMaxBytes != 1<<30 ||
-		database.analytics.maxBytes != 1<<30 {
-		t.Fatalf("database quota default=%d analytics=%d, want hard 1 GiB", DefaultDatabaseMaxBytes, database.analytics.maxBytes)
+	if DefaultDatabaseMaxBytes != 768<<20 ||
+		database.analytics.maxBytes != 768<<20 {
+		t.Fatalf(
+			"database quota default=%d analytics=%d, want SQLite's 768 MiB allocation",
+			DefaultDatabaseMaxBytes, database.analytics.maxBytes,
+		)
 	}
 }
 

@@ -140,11 +140,14 @@ MITM 不兼容证据。显式对象或域名 `block` 仍会在 CONNECT 阶段、
 执行，但如果没有这种阻断，精确 URL 规则无法作用于不可见明文。需要确保完全无法外发
 时，应对不可检查应用显式设置域名阻断，或由平台禁用相应应用。
 
-当前 PF、Windows Windivert 与 Linux 网络接管的阻断范围是 TCP。UDP/QUIC 与
-HTTP/3 暂不纳入终端外联阻断；浏览器在 TCP 域名被阻断后仍可能通过已有 QUIC
-通道访问。验收时应走 TCP、禁用浏览器 QUIC/HTTP3，或选择可确认使用 TCP 的测试
-地址。该限制不影响显式对象/域名阻断：桥接层会在 certificate-bypass 直连之前
-执行阻断，客户端拒绝本地 MITM 证书不能绕过已配置规则。
+显式对象、域名和精确 API 阻断作用于 Guard 能看到的 TCP/TLS 请求；Guard 不会把
+QUIC/HTTP3 载荷伪装成可检查的明文。QUIC 降级默认开启时，三个平台都会在 UDP/443
+返回 ICMP Port Unreachable，支持回退的客户端改走 TCP/TLS，因此域名阻断仍会在后续
+CONNECT/TLS 路径执行；只支持 QUIC 的服务会不可用，而不是被判定为已审计。管理员
+关闭降级后，UDP/443 恢复原始路径，TCP 域名阻断无法约束该 QUIC 会话。验收策略阻断时
+应确认降级开关已开启并实际观察到客户端回退，或选择可确认使用 TCP 的测试地址。
+该限制不影响 certificate-bypass 之前的显式 TCP 阻断：客户端拒绝本地 MITM 证书
+不能绕过已配置规则。
 
 TLS 证书不兼容证据按规范应用身份 + 目标域名或 IP 记录，并在本地 MITM CA
 指纹不变时持续有效；同一应用访问同一目标的其他端口也直接回源。HTTP scheme、

@@ -9,8 +9,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -33,68 +31,6 @@ func TestLinuxLocalProxyProcessHelper(t *testing.T) {
 			return
 		}
 		_ = connection.Close()
-	}
-}
-
-func TestLinuxNativeCgroupMovesUserProcess(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("native cgroup integration requires root")
-	}
-	cgroup := filepath.Join("/sys/fs/cgroup", fmt.Sprintf("agenticguard-cgroup-test-%d", os.Getpid()))
-	if err := os.Mkdir(cgroup, 0o755); err != nil {
-		t.Skipf("native cgroup integration requires a writable cgroup hierarchy: %v", err)
-	}
-	t.Cleanup(func() {
-		// LIFO cleanup terminates and reaps the migrated process before this
-		// callback, so the leaf can be removed before its test parent.
-		_ = os.Remove(filepath.Join(cgroup, linuxNativeProcessesCgroup))
-		_ = os.Remove(cgroup)
-	})
-	process := exec.Command("sleep", "30")
-	if err := process.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if process.Process != nil {
-			_ = process.Process.Kill()
-		}
-		_ = process.Wait()
-	})
-	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
-	store.ReplaceRunningProcesses([]telemetry.ProcessInfo{{
-		PID: process.Process.Pid, Name: "sleep", UID: 1000, Executable: "/usr/bin/sleep",
-	}}, time.Now())
-	moved, err := moveNativeProcessesToCgroup(cgroup, store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if moved != 1 {
-		t.Fatalf("moved processes = %d", moved)
-	}
-	data, err := os.ReadFile(filepath.Join("/proc", fmt.Sprint(process.Process.Pid), "cgroup"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope := strings.TrimPrefix(cgroup, "/sys/fs/cgroup")
-	want := filepath.Join(scope, linuxNativeProcessesCgroup)
-	if !strings.Contains(string(data), "0::"+want) {
-		t.Fatalf("process cgroup = %s, want %s", data, want)
-	}
-}
-
-func TestLinuxNativeProcessCgroupIsLeafBelowInterceptRoot(t *testing.T) {
-	root := "/sys/fs/cgroup/agenticguard.slice"
-	if got := nativeProcessCgroupPath(root); got != filepath.Join(root, "processes") {
-		t.Fatalf("native process cgroup = %q", got)
-	}
-}
-
-func TestLinuxFullTCPCaptureUsesWholeSystemCgroup(t *testing.T) {
-	if !linuxSystemWideInterceptCgroup("/sys/fs/cgroup") {
-		t.Fatal("cgroup v2 root was not recognized as whole-system capture")
-	}
-	if linuxSystemWideInterceptCgroup("/sys/fs/cgroup/agenticguard.slice") {
-		t.Fatal("dedicated process cgroup was accepted as whole-system capture")
 	}
 }
 

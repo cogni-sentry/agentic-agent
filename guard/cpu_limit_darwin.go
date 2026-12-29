@@ -10,11 +10,11 @@ import (
 // The macOS network-wide MITM proxy is dominated by local socket and TLS
 // work. Letting Go schedule that work across every performance core creates
 // expensive thread wakeups and cross-core contention without improving
-// throughput. Two scheduler threads match the measured saturation point and
-// keep the background Guard process from monopolizing the desktop.
+// throughput. One scheduler thread keeps Guard within one CPU core while
+// preserving responsive behavior on ordinary desktop workloads.
 func limitGuardRuntimeCPU() error {
-	if os.Getenv("GOMAXPROCS") == "" && runtime.GOMAXPROCS(0) > 2 {
-		runtime.GOMAXPROCS(2)
+	if os.Getenv("GOMAXPROCS") == "" && runtime.GOMAXPROCS(0) > 1 {
+		runtime.GOMAXPROCS(1)
 	}
 	return nil
 }

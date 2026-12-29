@@ -355,9 +355,8 @@ export function guardLabel(snapshot: Snapshot | null): { label: string; tone: "g
 
 export function networkCoverage(snapshot: Snapshot | null): {
   tcp: boolean;
-  udp: boolean;
   dns: boolean;
-  quic: boolean;
+  quicDowngrade: boolean;
   unsupported: string[];
   activeGateway: number;
   activeDirect: number;
@@ -366,20 +365,18 @@ export function networkCoverage(snapshot: Snapshot | null): {
 } {
   const network = snapshot?.network_intercept;
   const tcp = network?.configured ? network.ready : false;
-  const udp = false;
   const dns = false;
-  const quic = false;
+  // Missing values from older Guard snapshots inherit the product default.
+  const quicDowngrade = snapshot?.guard?.quic_downgrade_enabled !== false;
   const unsupported = [
-    udp ? "" : "UDP",
+    "UDP",
     dns ? "" : "DNS",
-    quic ? "" : "QUIC/HTTP3",
   ].filter(Boolean);
   const active = snapshot?.sessions.filter(session => session.state === "active") || [];
   return {
     tcp,
-    udp,
     dns,
-    quic,
+    quicDowngrade,
     unsupported,
     activeGateway: active.filter(session => session.route === "gateway").length,
     activeDirect: active.filter(session => session.route === "direct").length,

@@ -125,10 +125,95 @@ func TestStoreWriteNeverPrunesTheJustPublishedCapture(t *testing.T) {
 	if err := captureFile.Close(); err != nil {
 		t.Fatalf("close just-published complete capture: %v", err)
 	}
-	for _, path := range paths {
+	if _, err := os.Stat(paths[0]); !os.IsNotExist(err) {
+		t.Fatalf("oldest capture was not removed by the 20%% pressure policy: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(directory, ".ai-audit-pending-a.json")); !os.IsNotExist(err) {
+		t.Fatalf("pending outbox for the removed oldest capture was retained: %v", err)
+	}
+	for index, path := range paths[1:] {
 		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("referenced capture %s was pruned: %v", path, err)
+			t.Fatalf("newer capture %s was pruned: %v", path, err)
 		}
+		pending := filepath.Join(
+			directory, ".ai-audit-pending-"+string(rune('b'+index))+".json",
+		)
+		if _, err := os.Stat(pending); err != nil {
+			t.Fatalf("pending outbox for newer capture %s was pruned: %v", pending, err)
+		}
+	}
+}
+
+func TestStorePruneNowRemovesOneOldestFifthImmediately(t *testing.T) {
+	directory := t.TempDir()
+	store, err := New(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	base := now.Add(-30 * time.Minute)
+	paths := make([]string, 0, 5)
+	for index := 0; index < 5; index++ {
+		path := filepath.Join(directory, "capture-"+string(rune('a'+index))+".bin")
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Truncate(100 << 20); err != nil {
+			_ = file.Close()
+			t.Fatal(err)
+		}
+		_ = file.Close()
+		modTime := base.Add(time.Duration(index) * time.Minute)
+		if err := os.Chtimes(path, modTime, modTime); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+	}
+	// New() just ran a maintenance pass, so PruneNow must deliberately bypass
+	// the normal 30-second write-triggered throttle.
+	result := store.PruneNow()
+	if result.RemovedCapture != 1 ||
+		result.BeforeBytes != 500<<20 ||
+		result.AfterBytes != 400<<20 {
+		t.Fatalf("prune result = %#v, want exactly the oldest 100 MiB removed", result)
+	}
+	if _, err := os.Stat(paths[0]); !os.IsNotExist(err) {
+		t.Fatalf("oldest capture was retained: %v", err)
+	}
+	for _, path := range paths[1:] {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("newer capture %s was removed: %v", path, err)
+		}
+	}
+}
+
+func TestStorePressurePruneProtectsRecentCaptureGracePeriod(t *testing.T) {
+	directory := t.TempDir()
+	store, err := New(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for index := 0; index < 4; index++ {
+		path := filepath.Join(directory, "recent-"+string(rune('a'+index))+".bin")
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Truncate(100 << 20); err != nil {
+			_ = file.Close()
+			t.Fatal(err)
+		}
+		_ = file.Close()
+		modTime := now.Add(-time.Duration(index+1) * 10 * time.Second)
+		if err := os.Chtimes(path, modTime, modTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result := store.PruneNow()
+	if result.RemovedCapture != 0 || result.AfterBytes != 400<<20 {
+		t.Fatalf("prune result = %#v, want recent captures protected", result)
 	}
 }
 
