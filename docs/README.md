@@ -28,6 +28,7 @@ Web 控制台或后台任务，只记录可选管理连接所需的终端客户�
 
 - [AI 请求增量处理](ai-request-incremental.md)
 - [AI 资产发现](agent-assets.md)
+- [本地会话数据库动态监听预选方案](local-conversation-watch.md)
 - [Skill 安全扫描引擎](skill-scan-engines.md)
 
 ## 兼容性
