@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { formatBytes } from "../lib";
 import {
   buildTrafficSankey,
@@ -8,6 +9,7 @@ import {
   type TrafficFlowInput,
   type TrafficMetric,
   type TrafficScope,
+  type TrafficSankey,
 } from "../trafficSankey";
 import { layoutTrafficSankey } from "../trafficSankeyLayout";
 
@@ -24,8 +26,28 @@ function ScopeControl({
 }) {
   return (
     <div className="segmented sankey-scope" role="group" aria-label="会话范围">
-      <button type="button" className={scope === "ai" ? "active" : ""} onClick={() => onChange("ai")}>AI 网络会话</button>
-      <button type="button" className={scope === "all" ? "active" : ""} onClick={() => onChange("all")}>全部网络会话</button>
+      <button type="button" aria-pressed={scope === "ai"} className={scope === "ai" ? "active" : ""} onClick={() => onChange("ai")}>AI 网络会话</button>
+      <button type="button" aria-pressed={scope === "all"} className={scope === "all" ? "active" : ""} onClick={() => onChange("all")}>全部网络会话</button>
+    </div>
+  );
+}
+
+function AttributionGapNotice({ model }: { model: TrafficSankey }) {
+  if (!model.gaps.total) return null;
+  const displayValue = (value: number) => model.metric === "bytes" ? formatBytes(value) : `${value} 条`;
+  const fields = [
+    model.gaps.app ? `来源 ${displayValue(model.gaps.app)}` : "",
+    model.gaps.route ? `路由 ${displayValue(model.gaps.route)}` : "",
+    model.gaps.target ? `目标 ${displayValue(model.gaps.target)}` : "",
+  ].filter(Boolean);
+  return (
+    <div className="sankey-attribution-gap" role="status">
+      <span aria-hidden="true">!</span>
+      <div>
+        <strong>{displayValue(model.gaps.total)} 缺少完整归属</strong>
+        <p>这些记录仍计入总流量，但不参与链路图比较，避免残缺路径造成误导。</p>
+      </div>
+      <small>{fields.join(" · ")}</small>
     </div>
   );
 }
@@ -33,8 +55,17 @@ function ScopeControl({
 export function TrafficSankeyChart({ flows = [] }: { flows?: TrafficFlowInput[] }) {
   const [scope, setScope] = useState<TrafficScope>("ai");
   const [requestedMetric, setRequestedMetric] = useState<TrafficMetric>("bytes");
-  const [focus, setFocus] = useState<{ type: "node" | "edge"; id: string } | null>(null);
+  const [selectedFocus, setSelectedFocus] = useState<{ type: "node" | "edge"; id: string } | null>(null);
+  const [hoverFocus, setHoverFocus] = useState<{ type: "node" | "edge"; id: string } | null>(null);
+  const focus = hoverFocus || selectedFocus;
   const model = useMemo(() => buildTrafficSankey(flows, requestedMetric, scope), [flows, requestedMetric, scope]);
+  useEffect(() => {
+    if (!selectedFocus) return;
+    const exists = selectedFocus.type === "node"
+      ? model.nodes.some(node => node.id === selectedFocus.id)
+      : model.edges.some(edge => edge.id === selectedFocus.id);
+    if (!exists) setSelectedFocus(null);
+  }, [model, selectedFocus]);
   const highlight = useMemo(() => {
     if (!focus) return null;
     const journeys = model.journeys.filter(journey => {
@@ -51,7 +82,7 @@ export function TrafficSankeyChart({ flows = [] }: { flows?: TrafficFlowInput[] 
       edges.add(`edge:${journey.app}:${journey.route}`);
       edges.add(`edge:${journey.route}:${journey.target}`);
     }
-    return { nodes, edges };
+    return journeys.length ? { nodes, edges } : null;
   }, [focus, model]);
 
   const layout = useMemo(() => layoutTrafficSankey(model), [model]);
@@ -60,6 +91,24 @@ export function TrafficSankeyChart({ flows = [] }: { flows?: TrafficFlowInput[] 
   const selectedEdge = focus?.type === "edge" ? layout.edges.find(item => item.edge.id === focus.id) : undefined;
   const metricLabel = model.metric === "bytes" ? "总流量" : "总会话";
   const displayValue = (value: number) => model.metric === "bytes" ? formatBytes(value) : `${value} 条`;
+  const clearFocus = () => {
+    setSelectedFocus(null);
+    setHoverFocus(null);
+  };
+  const toggleFocus = (next: { type: "node" | "edge"; id: string }) => {
+    setSelectedFocus(current => (
+      current?.type === next.type && current.id === next.id ? null : next
+    ));
+  };
+  const focusKeyDown = (next: { type: "node" | "edge"; id: string }) => (event: ReactKeyboardEvent) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      toggleFocus(next);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      clearFocus();
+    }
+  };
   const kindCounts = useMemo(() => {
     const result: Record<string, number> = {};
     for (const node of model.nodes.filter(item => item.column === "target")) result[node.kind || "other"] = (result[node.kind || "other"] || 0) + node.value;
@@ -72,7 +121,7 @@ export function TrafficSankeyChart({ flows = [] }: { flows?: TrafficFlowInput[] 
         <div className="sankey-toolbar">
           <div><strong>{scope === "ai" ? "AI 网络会话链路" : "全部网络会话链路"}</strong><span>本地应用 → 实际路由 → 网络目标</span></div>
           <div className="sankey-controls">
-            <ScopeControl scope={scope} onChange={value => { setScope(value); setFocus(null); }} />
+            <ScopeControl scope={scope} onChange={value => { setScope(value); clearFocus(); }} />
           </div>
         </div>
         <div className="sankey-empty">{scope === "ai" ? "当前没有已确认的 AI 网络会话，可切换到全部网络会话查看全部流量。" : "Guard 记录网络流量后，将在这里显示完整流量图。"}</div>
@@ -85,31 +134,37 @@ export function TrafficSankeyChart({ flows = [] }: { flows?: TrafficFlowInput[] 
       <div className="sankey-toolbar">
         <div>
           <strong>{scope === "ai" ? "AI 网络会话链路" : "全部网络会话链路"}</strong>
-          <span>{scope === "ai" ? "已确认 AI" : "全部保留"} · {metricLabel} {model.metric === "bytes" ? formatBytes(model.total) : `${model.total} 条连接`} · 点击节点高亮完整链路</span>
+          <span>{scope === "ai" ? "已确认 AI" : "24 小时全部"} · {metricLabel} {displayValue(model.total)}{model.gaps.total ? ` · 可绘制 ${displayValue(model.chartedTotal)}` : ""}{requestedMetric === "bytes" && model.metric === "sessions" ? " · 暂缺字节记录，已按连接数展示" : ""} · 点击节点锁定完整链路</span>
         </div>
         <div className="sankey-controls">
-          <ScopeControl scope={scope} onChange={value => { setScope(value); setFocus(null); }} />
+          <ScopeControl scope={scope} onChange={value => { setScope(value); clearFocus(); }} />
           <div className="segmented sankey-metric" role="group" aria-label="桑基图权重">
-            <button type="button" className={requestedMetric === "bytes" ? "active" : ""} onClick={() => { setRequestedMetric("bytes"); setFocus(null); }}>按流量</button>
-            <button type="button" className={requestedMetric === "sessions" ? "active" : ""} onClick={() => { setRequestedMetric("sessions"); setFocus(null); }}>按连接</button>
+            <button type="button" aria-pressed={model.metric === "bytes"} className={model.metric === "bytes" ? "active" : ""} onClick={() => { setRequestedMetric("bytes"); clearFocus(); }}>按流量</button>
+            <button type="button" aria-pressed={model.metric === "sessions"} className={model.metric === "sessions" ? "active" : ""} onClick={() => { setRequestedMetric("sessions"); clearFocus(); }}>按连接</button>
           </div>
         </div>
       </div>
+      <AttributionGapNotice model={model} />
+      {!model.chartedTotal ? (
+        <div className="sankey-empty">已采集到流量，但当前记录缺少可绘制的应用、路由或目标归属。</div>
+      ) : <>
       <div className={`sankey-focus-strip ${selectedNode || selectedEdge ? "active" : ""}`} aria-live="polite">
         {selectedNode ? (
           <><strong>{selectedNode.node.label}</strong><span>{selectedNode.node.detail} · {displayValue(selectedNode.node.value)}</span></>
         ) : selectedEdge ? (
           <><strong>{layout.nodes.get(selectedEdge.edge.source)?.node.label} → {layout.nodes.get(selectedEdge.edge.target)?.node.label}</strong><span>{displayValue(selectedEdge.edge.value)}</span></>
         ) : (
-          <><strong>全部保留流量</strong><span>{model.nodes.filter(node => node.column === "app").length} 个应用 · {model.nodes.filter(node => node.column === "route").length} 条路由 · {model.nodes.filter(node => node.column === "target").length} 类目标</span></>
+          <><strong>可绘制链路</strong><span>{model.nodes.filter(node => node.column === "app").length} 个应用 · {model.nodes.filter(node => node.column === "route").length} 条路由 · {model.nodes.filter(node => node.column === "target").length} 类目标</span></>
         )}
       </div>
       <div className="sankey-headings" aria-hidden="true"><span>本地 APP</span><span>路由</span><span>站点 / 智能体 / MCP / RAG</span></div>
       <div className="sankey-canvas">
-        <svg className={focus ? "has-focus" : ""} viewBox={`0 0 ${layout.width} ${layout.height}`} role="img" aria-label="本地应用经实际路由到达站点和 AI 资产类别的流量桑基图" onMouseLeave={() => setFocus(null)}>
+        <svg className={highlight ? "has-focus" : ""} viewBox={`0 0 ${layout.width} ${layout.height}`} role="group" aria-label="可交互的本地应用、实际路由与网络目标流量桑基图" onMouseLeave={() => setHoverFocus(null)}>
           <g className="sankey-edges">
             {layout.edges.map(item => {
               const active = !highlight || highlight.edges.has(item.edge.id);
+              const next = { type: "edge" as const, id: item.edge.id };
+              const selected = selectedFocus?.type === "edge" && selectedFocus.id === item.edge.id;
               return (
                 <path
                   key={item.edge.id}
@@ -117,10 +172,13 @@ export function TrafficSankeyChart({ flows = [] }: { flows?: TrafficFlowInput[] 
                   className={`sankey-flow ${active ? "active" : "dimmed"}`}
                   style={{ stroke: routeColors[item.edge.route] || "var(--muted)", strokeWidth: item.width }}
                   tabIndex={0}
-                  onMouseEnter={() => setFocus({ type: "edge", id: item.edge.id })}
-                  onFocus={() => setFocus({ type: "edge", id: item.edge.id })}
-                  onBlur={() => setFocus(null)}
-                  onClick={() => setFocus({ type: "edge", id: item.edge.id })}
+                  role="button"
+                  aria-pressed={selected}
+                  onMouseEnter={() => setHoverFocus(next)}
+                  onFocus={() => setHoverFocus(next)}
+                  onBlur={() => setHoverFocus(null)}
+                  onClick={() => toggleFocus(next)}
+                  onKeyDown={focusKeyDown(next)}
                 >
                   <title>{layout.nodes.get(item.edge.source)?.node.label} → {layout.nodes.get(item.edge.target)?.node.label} · {displayValue(item.edge.value)}</title>
                 </path>
@@ -130,6 +188,8 @@ export function TrafficSankeyChart({ flows = [] }: { flows?: TrafficFlowInput[] 
           <g className="sankey-nodes">
             {[...layout.nodes.values()].map(item => {
               const related = !highlight || highlight.nodes.has(item.node.id);
+              const next = { type: "node" as const, id: item.node.id };
+              const selected = selectedFocus?.type === "node" && selectedFocus.id === item.node.id;
               const color = item.node.column === "target"
                 ? kindColors[item.node.kind || "other"]
                 : item.node.column === "route"
@@ -144,11 +204,14 @@ export function TrafficSankeyChart({ flows = [] }: { flows?: TrafficFlowInput[] 
                   key={item.node.id}
                   className={`sankey-node ${related ? "active" : "dimmed"}`}
                   tabIndex={0}
+                  role="button"
+                  aria-pressed={selected}
                   aria-label={`${item.node.label} ${displayValue(item.node.value)}`}
-                  onMouseEnter={() => setFocus({ type: "node", id: item.node.id })}
-                  onFocus={() => setFocus({ type: "node", id: item.node.id })}
-                  onBlur={() => setFocus(null)}
-                  onClick={() => setFocus({ type: "node", id: item.node.id })}
+                  onMouseEnter={() => setHoverFocus(next)}
+                  onFocus={() => setHoverFocus(next)}
+                  onBlur={() => setHoverFocus(null)}
+                  onClick={() => toggleFocus(next)}
+                  onKeyDown={focusKeyDown(next)}
                 >
                   <rect
                     className="sankey-node-hit"
@@ -183,6 +246,7 @@ export function TrafficSankeyChart({ flows = [] }: { flows?: TrafficFlowInput[] 
           <span key={kind}><i style={{ background: kindColors[kind] }} />{label}<strong>{model.metric === "bytes" ? formatBytes(kindCounts[kind]) : `${kindCounts[kind]} 条`}</strong></span>
         ))}
       </div>
+      </>}
     </div>
   );
 }

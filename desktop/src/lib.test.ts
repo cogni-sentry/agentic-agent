@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { aggregateActivity, assetKind, assetKindCounts, assetScanModeLabel, assetScanNextLabel, formatBytes, formatClock, formatDuration, formatTime, guardLabel, inventoryAssetCount, localMITMTrustReady, networkCoverage, paginateItems, policySimulation, processLabel, proxyReadiness, relativeTime, sessionActorLabel, sessionClassLabel, sessionModeLabel, sessionRequest, sessionRouteLabel, sessionTarget, sortBy } from "./lib";
+import { aggregateActivity, assetKind, assetKindCounts, assetScanModeLabel, assetScanNextLabel, formatBytes, formatClock, formatDuration, formatTime, guardLabel, hostFromDestination, inventoryAssetCount, isUnknownTrafficTarget, localMITMTrustReady, networkCoverage, normalizeTrafficTarget, paginateItems, policySimulation, processLabel, proxyReadiness, relativeTime, sessionActorLabel, sessionClassLabel, sessionModeLabel, sessionRequest, sessionRouteLabel, sessionTarget, sortBy } from "./lib";
 import type { Asset, Session, Snapshot } from "./types";
 
 const asset = (category: string, assetClass: string): Asset => ({
@@ -19,6 +19,17 @@ const asset = (category: string, assetClass: string): Asset => ({
 });
 
 describe("desktop view model", () => {
+  it("normalizes domain ports without truncating IPv6 targets", () => {
+    expect(hostFromDestination("[2001:db8::10]:443")).toBe("2001:db8::10");
+    expect(hostFromDestination("2001:db8::10")).toBe("2001:db8::10");
+    expect(hostFromDestination("API.DeepSeek.COM.:443")).toBe("api.deepseek.com");
+    expect(normalizeTrafficTarget("www.apple.com:443")).toBe("www.apple.com");
+    expect(normalizeTrafficTarget("www.apple.com:8443")).toBe("www.apple.com:8443");
+    expect(normalizeTrafficTarget("[2001:db8::10]:443")).toBe("[2001:db8::10]:443");
+    expect(normalizeTrafficTarget("203.0.113.39:993")).toBe("203.0.113.39:993");
+    expect(isUnknownTrafficTarget("目标待识别")).toBe(true);
+  });
+
   it("classifies MCP, Skill, and Agent assets", () => {
     expect(assetKind(asset("mcp_server", "mcp_server"))).toBe("mcp");
     expect(assetKind(asset("skill", "skill"))).toBe("skill");
@@ -249,6 +260,8 @@ describe("desktop view model", () => {
         { state: "active", route: "gateway" },
         { state: "active", route: "direct" },
         { state: "active", route: "direct" },
+        { state: "active", route: "local_ai_fallback" },
+        { state: "active", route: "local_direct" },
         { state: "closed", route: "gateway" },
       ],
     } as unknown as Snapshot;
@@ -257,7 +270,8 @@ describe("desktop view model", () => {
       quicDowngrade: true,
       unsupported: ["UDP", "DNS"],
       activeGateway: 1,
-      activeDirect: 2,
+      activeDirect: 3,
+      activeFallback: 1,
     });
   });
 

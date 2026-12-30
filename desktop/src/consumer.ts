@@ -1,7 +1,10 @@
 import {
   applicationsShareFamily,
   assetKind,
+  hostFromDestination,
+  isUnknownTrafficTarget,
   localMITMTrustReady,
+  normalizeTrafficTarget,
   proxyReadiness,
   selectedAssetDomains,
 } from "./lib";
@@ -259,7 +262,7 @@ const KNOWN_AI_SERVICE_DOMAINS: Array<{ suffix: string; name: string }> = [
 ];
 
 function cleanHost(host: string): string {
-  return normalized(host).replace(/^\[|\]$/g, "").replace(/:\d+$/, "");
+  return hostFromDestination(host);
 }
 
 function knownServiceName(host: string): string | undefined {
@@ -449,7 +452,7 @@ export function aiDomainsForAsset(
   }
   return Array.from(new Set(
     matchingSessions(snapshot, asset)
-      .map(session => session.host || session.destination.split(":")[0])
+      .map(session => hostFromDestination(session.host || session.destination))
       .filter(Boolean),
   )).sort();
 }
@@ -872,7 +875,7 @@ export function consumerApps(snapshot: Snapshot): ConsumerApp[] {
         .map(session => [session.id, session]),
     ).values());
     const confirmedHosts = sessions
-      .map(session => session.host || session.destination.split(":")[0])
+      .map(session => hostFromDestination(session.host || session.destination))
       .filter(Boolean);
     const hosts = new Set(isBrowser
       ? browserHosts
@@ -1115,7 +1118,11 @@ export function aiTrafficSummary(snapshot: Snapshot): AITrafficSummary {
     windowHours: snapshot.analytics?.window_hours || 24,
     sessions: traffic?.ai_sessions ?? events.length,
     retainedSessions: traffic?.retained_ai_sessions ?? events.length,
-    activeSessions: events.filter(event => event.outcome === "active").length,
+    activeSessions: traffic?.flows
+      ? traffic.flows
+        .filter(flow => flow.traffic_class === "ai" && flow.route !== "local_history")
+        .reduce((total, flow) => total + (flow.active_sessions || 0), 0)
+      : events.filter(event => event.outcome === "active").length,
     bytes: traffic?.ai_bytes ?? snapshot.sessions.filter(isAISession).reduce(
       (total, session) => total + (session.request_bytes || 0) + (session.response_bytes || 0),
       0,
@@ -1137,9 +1144,10 @@ export type AITrafficTarget = {
 export function aiTrafficTargets(snapshot: Snapshot, limit = 4): AITrafficTarget[] {
   const traffic = snapshot.analytics?.traffic;
   const targets = new Map<string, AITrafficTarget>();
-  const add = (target: string, requests: number, bytes: number) => {
-    const normalized = target.replace(/:\d+$/, "");
-    if (!normalized) return;
+  const add = (rawTarget: string, requests: number, bytes: number) => {
+    if (isUnknownTrafficTarget(rawTarget)) return;
+    const normalized = normalizeTrafficTarget(rawTarget);
+    if (isUnknownTrafficTarget(normalized)) return;
     const current = targets.get(normalized) || { target: normalized, requests: 0, bytes: 0 };
     current.requests += requests;
     current.bytes += bytes;
@@ -1168,7 +1176,7 @@ export function aiTrafficTargets(snapshot: Snapshot, limit = 4): AITrafficTarget
 export function aiNetworkEvents(snapshot: Snapshot): AINetworkEvent[] {
   return snapshot.sessions.filter(isAISession).map(session => {
     const app = session.process.name || session.process.executable?.split(/[\\/]/).filter(Boolean).pop() || "未归属于具体应用";
-    const target = (session.host || session.destination).replace(/:\d+$/, "");
+    const target = normalizeTrafficTarget(session.host || session.destination);
     const timestamp = session.updated_at || session.started_at;
     const route = session.route || session.local_route;
     if (route === "blocked") {

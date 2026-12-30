@@ -42,6 +42,50 @@ export function formatDuration(ms = 0): string {
   return `${hours} 时 ${Math.floor((seconds % 3600) / 60)} 分`;
 }
 
+// Returns a host suitable for domain matching. Bracketed IPv6 keeps the
+// complete address while its port is removed; bare IPv6 is never split at a
+// colon as if that colon introduced a port.
+export function hostFromDestination(value?: string): string {
+  const input = (value || "").trim().toLowerCase();
+  if (!input) return "";
+  if (input.startsWith("[")) {
+    const closing = input.indexOf("]");
+    if (closing > 1) return input.slice(1, closing);
+  }
+  const lastColon = input.lastIndexOf(":");
+  const port = lastColon > 0 ? input.slice(lastColon + 1) : "";
+  const beforePort = input.slice(0, lastColon);
+  if (lastColon > 0 && /^\d{1,5}$/.test(port) && !beforePort.includes(":")) {
+    return beforePort.replace(/\.$/, "");
+  }
+  if ((input.match(/:/g)?.length || 0) >= 2) return input;
+  return input.replace(/\.$/, "");
+}
+
+// Normalizes representation differences that should not split one target in
+// rankings or the Sankey diagram. Domain names drop HTTP(S) default ports;
+// direct IP targets retain their port because it can identify a distinct
+// service. IPv6 literals remain complete.
+export function normalizeTrafficTarget(value?: string): string {
+  const input = (value || "").trim().toLowerCase();
+  const host = hostFromDestination(input);
+  if (!host) return "";
+  if (host.includes(":")) {
+    const bracketed = input.match(/^\[([^\]]+)\](?::(\d{1,5}))?$/i);
+    if (bracketed) return bracketed[2] ? `[${host}]:${bracketed[2]}` : host;
+    return host;
+  }
+  const portMatch = input.match(/^(.*):(\d{1,5})$/);
+  const port = portMatch?.[2] || "";
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(host)) return port ? `${host}:${port}` : host;
+  return port && port !== "80" && port !== "443" ? `${host}:${port}` : host;
+}
+
+export function isUnknownTrafficTarget(value?: string): boolean {
+  const normalized = (value || "").trim().toLowerCase();
+  return !normalized || ["unknown", "未知目标", "目标待识别"].includes(normalized);
+}
+
 export function assetScanModeLabel(mode?: string): string {
   if (!mode) return "未记录";
   return mode.startsWith("process") ? "快速检查" : "完整检查";
@@ -389,15 +433,18 @@ export function networkCoverage(snapshot: Snapshot | null): {
     dns ? "" : "DNS",
   ].filter(Boolean);
   const active = snapshot?.sessions.filter(session => session.state === "active") || [];
+  const activeRoute = (routes: string[]) => active.filter(session => (
+    routes.includes(session.route || "")
+  )).length;
   return {
     tcp,
     dns,
     quicDowngrade,
     unsupported,
-    activeGateway: active.filter(session => session.route === "gateway").length,
-    activeDirect: active.filter(session => session.route === "direct").length,
-    activeFallback: active.filter(session => session.route === "fallback").length,
-    activeBlocked: active.filter(session => session.route === "blocked").length,
+    activeGateway: activeRoute(["gateway", "local_ai_gateway"]),
+    activeDirect: activeRoute(["direct", "local_direct", "learned_direct"]),
+    activeFallback: activeRoute(["fallback", "local_ai_fallback", "learned_fallback_gateway"]),
+    activeBlocked: activeRoute(["blocked"]),
   };
 }
 

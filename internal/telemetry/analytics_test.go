@@ -311,10 +311,17 @@ func TestTrafficFlowMetadataBackfillRepairsLegacyFacts(t *testing.T) {
 	if err := database.SaveSession(&Session{
 		ID: "legacy-flow", TrafficClass: "ai", State: "closed",
 		StartedAt: now.Add(-time.Hour), UpdatedAt: now,
-		Protocol: "mcp", Host: "tools.example", LocalRoute: "local_ai_gateway",
+		Protocol: "mcp", Host: "tools.example", Route: "local_ai_gateway", LocalRoute: "local_ai_gateway",
 		Process:      ProcessInfo{AppID: "codex", Name: "Codex"},
 		RequestBytes: 100, ResponseBytes: 200,
 	}); err != nil {
+		t.Fatal(err)
+	}
+	// Older classification payloads did not always duplicate local_route.
+	// The top-level sessions.route column is still authoritative in that case.
+	if _, err := database.db.Exec(`
+		UPDATE sessions SET classification_json='{"traffic_class":"ai"}'
+		WHERE id='legacy-flow'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.Close(); err != nil {
@@ -330,7 +337,12 @@ func TestTrafficFlowMetadataBackfillRepairsLegacyFacts(t *testing.T) {
 		WHERE session_id='legacy-flow'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := analytics.db.Exec(`DELETE FROM migration_state WHERE key='traffic_metadata_v2'`); err != nil {
+	if _, err := analytics.db.Exec(`
+		INSERT OR REPLACE INTO migration_state(key, value)
+		VALUES('traffic_metadata_v3', 'complete'), ('traffic_metadata_v4', 'complete')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := analytics.db.Exec(`DELETE FROM migration_state WHERE key='traffic_metadata_v5'`); err != nil {
 		t.Fatal(err)
 	}
 	_ = analytics.Close()
@@ -350,6 +362,112 @@ func TestTrafficFlowMetadataBackfillRepairsLegacyFacts(t *testing.T) {
 	if flow.App != "Codex" || flow.Route != "local_ai_gateway" ||
 		flow.Target != "tools.example" || flow.Kind != "mcp" || flow.Bytes != 300 {
 		t.Fatalf("backfilled flow = %#v", flow)
+	}
+}
+
+func TestTrafficMetadataUsesExplicitAttributionGaps(t *testing.T) {
+	meta := flowMetadataForSession(&Session{
+		TrafficClass: "ai",
+		LocalRoute:   "local_ai_fallback",
+	})
+	if meta.appKey != "unknown" || meta.appLabel != "来源待识别" ||
+		meta.targetKey != "unknown" || meta.targetLabel != "目标待识别" ||
+		meta.targetKind != "unknown" {
+		t.Fatalf("missing attribution metadata = %#v", meta)
+	}
+	if kind := trafficTargetKind(&Session{
+		TrafficClass: "ai", Host: "目标待识别",
+		AIContent: &AIContent{Model: "example-model"},
+	}); kind != "unknown" {
+		t.Fatalf("placeholder target kind = %q, want unknown", kind)
+	}
+	main := flowMetadataForSession(&Session{
+		TrafficClass: "non_ai",
+		Process: ProcessInfo{
+			AppID: "com.tencent.WeWorkMac", Name: "企业微信",
+			Executable: "/Applications/企业微信.app/Contents/MacOS/企业微信",
+		},
+	})
+	helper := flowMetadataForSession(&Session{
+		TrafficClass: "non_ai",
+		Process: ProcessInfo{
+			AppID: "com.tencent.WeWorkMac", Name: "node",
+			Executable: "/Applications/企业微信.app/Contents/Resources/WeDrive/bin/node",
+		},
+	})
+	if main.appKey == "" || main.appKey != helper.appKey ||
+		main.appLabel != "企业微信" || helper.appLabel != "企业微信" {
+		t.Fatalf("bundle attribution split: main=%#v helper=%#v", main, helper)
+	}
+	normalized := flowMetadataForSession(&Session{
+		TrafficClass: "ai", Protocol: "https",
+		Host: "API.DeepSeek.COM.:443",
+	})
+	if normalized.targetKey != "api.deepseek.com" ||
+		normalized.targetLabel != "api.deepseek.com" ||
+		normalized.targetKind != "ai_service" {
+		t.Fatalf("normalized target metadata = %#v", normalized)
+	}
+}
+
+func TestTrafficTargetKindRequiresProtocolBoundaries(t *testing.T) {
+	site := &Session{
+		TrafficClass: "non_ai", Protocol: "https",
+		Host: "cdn.example.test", Path: "/pr/v1.0.4/smcp.min.js",
+		ClassificationReason: "ordinary browser request",
+	}
+	if kind := trafficTargetKind(site); kind != "site" {
+		t.Fatalf("smcp asset kind = %q, want site", kind)
+	}
+	storage := &Session{
+		TrafficClass: "non_ai", Protocol: "https",
+		Host: "storage.example.test", Path: "/storage/fragment",
+	}
+	if kind := trafficTargetKind(storage); kind != "site" {
+		t.Fatalf("ordinary storage/fragment kind = %q, want site", kind)
+	}
+	for _, session := range []*Session{
+		{TrafficClass: "ai", Protocol: "mcp", Host: "tools.example"},
+		{TrafficClass: "ai", Protocol: "https", Host: "tools.example", Path: "/mcp"},
+		{
+			TrafficClass: "ai", Protocol: "https", Host: "tools.example",
+			ClassificationReason:   "JSON-RPC MCP method",
+			ClassificationEvidence: []string{"method=tools/call"},
+		},
+	} {
+		if kind := trafficTargetKind(session); kind != "mcp" {
+			t.Fatalf("explicit MCP session kind = %q", kind)
+		}
+	}
+}
+
+func TestNormalizedTrafficTargetsPreserveIPv6(t *testing.T) {
+	for input, want := range map[string]string{
+		"www.apple.com:443":  "www.apple.com",
+		"WWW.APPLE.COM.:80":  "www.apple.com",
+		"203.0.113.39:993":   "203.0.113.39:993",
+		"[2001:db8::10]:443": "[2001:db8::10]:443",
+		"2001:db8::10":       "2001:db8::10",
+	} {
+		if got := normalizeFlowTarget(input); got != want {
+			t.Fatalf("normalizeFlowTarget(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestAnalyticsAssetKindsMatchTerminalProductSemantics(t *testing.T) {
+	for _, asset := range []AssetSummary{
+		{AssetType: "extension", Category: "browser_extension"},
+		{AssetType: "extension", Category: "ide_extension"},
+	} {
+		if kind := classifyAnalyticsAsset(asset); kind != "other" {
+			t.Fatalf("extension %q kind = %q, want other", asset.Category, kind)
+		}
+	}
+	if kind := classifyAnalyticsAsset(AssetSummary{
+		AssetType: "network_service", Category: "ai_service",
+	}); kind != "service" {
+		t.Fatalf("AI service kind = %q, want service", kind)
 	}
 }
 

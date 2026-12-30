@@ -75,4 +75,16 @@ func TestSessionAnalyticsReconciliationRepairsMissingAndOrphanedFacts(t *testing
 	if facts != 1 {
 		t.Fatalf("analytics facts = %d, want 1", facts)
 	}
+	snapshot, err := database.analytics.Snapshot(24*time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Traffic.Flows) != 1 {
+		t.Fatalf("traffic flows = %#v", snapshot.Traffic.Flows)
+	}
+	flow := snapshot.Traffic.Flows[0]
+	if flow.App != "Codex" || flow.Route != "local_ai_gateway" ||
+		flow.Target != "api.deepseek.com" || flow.Kind != "model" {
+		t.Fatalf("reconciliation degraded traffic attribution: %#v", flow)
+	}
 }

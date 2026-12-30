@@ -41,6 +41,10 @@ describe("desktop localization", () => {
     expect(translateText("调用 2", "en-US")).toBe("2 calls");
     expect(translateText("另有 3 个协议事件。", "en-US")).toBe("Plus 3 protocol events.");
     expect(translateText("发现 3 个智能体", "en-US")).toBe("3 agents discovered");
+    expect(translateText(
+      "2026-12-31 02:00:00 · AI 网络会话 6 条 · 240.6 KiB",
+      "en-US",
+    )).toBe("2026-12-31 02:00:00 · 6 AI network sessions · 240.6 KiB");
     expect(translateText("13 个域名 · 22 个网络", "en-US")).toBe("13 domains · 22 networks");
     expect(translateText("5 个网络待决策", "en-US")).toBe("5 networks awaiting a decision");
     expect(translateText("在 Google Chrome 中确认使用了 DeepSeek", "en-US"))

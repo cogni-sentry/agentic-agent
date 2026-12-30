@@ -41,7 +41,7 @@ export type TrafficSankeyLayout = {
  * the viewport must expand with the actual laid-out height.
  */
 export function layoutTrafficSankey(model: TrafficSankey): TrafficSankeyLayout {
-  if (!model.total) {
+  if (!model.chartedTotal) {
     return {
       width: TRAFFIC_SANKEY_WIDTH,
       height: 360,
@@ -60,11 +60,23 @@ export function layoutTrafficSankey(model: TrafficSankey): TrafficSankeyLayout {
   );
   const scale = (
     baseHeight - TOP - BOTTOM - GAP * Math.max(0, maxNodes - 1)
-  ) / model.total;
+  ) / model.chartedTotal;
+  const edgeWidth = (value: number) => Math.max(1, value * scale);
+  const incomingWidth = new Map<string, number>();
+  const outgoingWidth = new Map<string, number>();
+  for (const edge of model.edges) {
+    const width = edgeWidth(edge.value);
+    outgoingWidth.set(edge.source, (outgoingWidth.get(edge.source) || 0) + width);
+    incomingWidth.set(edge.target, (incomingWidth.get(edge.target) || 0) + width);
+  }
+  const nodeHeight = (node: SankeyNode) => Math.max(
+    TRAFFIC_SANKEY_MIN_NODE_HEIGHT,
+    node.value * scale,
+    incomingWidth.get(node.id) || 0,
+    outgoingWidth.get(node.id) || 0,
+  );
   const laidOutHeight = (nodes: SankeyNode[]) => (
-    nodes.reduce((sum, node) => (
-      sum + Math.max(TRAFFIC_SANKEY_MIN_NODE_HEIGHT, node.value * scale)
-    ), 0) +
+    nodes.reduce((sum, node) => sum + nodeHeight(node), 0) +
     GAP * Math.max(0, nodes.length - 1) +
     TOP + BOTTOM
   );
@@ -75,22 +87,19 @@ export function layoutTrafficSankey(model: TrafficSankey): TrafficSankeyLayout {
   const laidOut = new Map<string, LaidOutSankeyNode>();
   for (const { column, nodes } of columnNodes) {
     const totalHeight = nodes.reduce((sum, node) => (
-      sum + Math.max(TRAFFIC_SANKEY_MIN_NODE_HEIGHT, node.value * scale)
+      sum + nodeHeight(node)
     ), 0) + GAP * Math.max(0, nodes.length - 1);
     let y = TOP + Math.max(0, (height - TOP - BOTTOM - totalHeight) / 2);
     for (const node of nodes) {
-      const nodeHeight = Math.max(
-        TRAFFIC_SANKEY_MIN_NODE_HEIGHT,
-        node.value * scale,
-      );
+      const height = nodeHeight(node);
       laidOut.set(node.id, {
         node,
         x: columns[column].x,
         y,
         width: columns[column].width,
-        height: nodeHeight,
+        height,
       });
-      y += nodeHeight + GAP;
+      y += height + GAP;
     }
   }
   const sourceCursor = new Map<string, number>();
@@ -107,7 +116,7 @@ export function layoutTrafficSankey(model: TrafficSankey): TrafficSankeyLayout {
         nodeY(left.source) - nodeY(right.source)
       ));
     for (const edge of edges) {
-      const width = Math.max(1, edge.value * scale);
+      const width = edgeWidth(edge.value);
       const sourceY = sourceCursor.get(edge.source) ?? nodeY(edge.source);
       const targetY = targetCursor.get(edge.target) ?? nodeY(edge.target);
       sourceCursor.set(edge.source, sourceY + width);

@@ -292,7 +292,7 @@ export function RuntimePage({
 
       {view === "sessions" ? (
         <div className="overview-grid runtime-analytics-grid" data-testid="runtime-session-analytics">
-          <Section title="AI 连接概览" description="按已确认的模型请求统计；同一对话可包含多次请求，流量为 HTTP 请求体与响应体之和。" className="span-4" testId="runtime-traffic-mix">
+          <Section title="AI 连接概览" description="按已确认的 AI 网络会话统计；同一对话可包含多次连接，流量为 HTTP 请求体与响应体之和。" className="span-4" testId="runtime-traffic-mix">
             <TrafficMixDonut ai={trafficSummary.sessions} nonAI={0} bytes={traffic?.ai_bytes || 0} aiBytes={traffic?.ai_bytes || 0} aiOnly />
             <div className="runtime-mix-facts">
               <div><span>当前活动</span><strong>{trafficSummary.activeSessions}</strong><small>实时 AI 连接</small></div>
@@ -310,7 +310,7 @@ export function RuntimePage({
               )) : <div className="target-rank-empty">等待会话数据</div>}
             </div>
           </Section>
-          <Section title="AI 流量与连接趋势" description="按小时聚合 AI 数据量和 AI 连接次数。" className="span-8">
+          <Section title="AI 流量与连接趋势" description="按连接开始时间归集 AI 数据量和 AI 网络会话次数。" className="span-8">
             <TrafficVolumeChart values={traffic?.series || []} aiOnly />
             <TrafficTrendChart values={traffic?.series || []} aiOnly />
           </Section>
@@ -331,7 +331,7 @@ export function RuntimePage({
             <CoverageMeters
               title="进程治理覆盖"
               items={[
-                { label: "运行覆盖率", value: runningProcesses, total: scopedProcesses.length, detail: "当前活跃 AI 进程", tone: "good" },
+                { label: "当前运行占比", value: runningProcesses, total: scopedProcesses.length, detail: "当前活跃 AI 进程", tone: "good" },
                 { label: "策略覆盖率", value: protectedProcesses, total: scopedProcesses.length, detail: "允许进入安全检查", tone: "info" },
                 { label: "异常进程", value: errorProcesses, total: scopedProcesses.length, detail: "错误或最近失败", tone: errorProcesses ? "warn" : "good" },
               ]}

@@ -161,7 +161,7 @@ export function AssetsPage({
         <div><span>运行资产</span><strong>{countedAssets.filter(asset => asset.running).length}</strong><small>动态清点</small></div>
         <div><span>正在保护</span><strong>{governance.protectedPolicies}</strong><small>个策略 · 覆盖 {governance.protectedAssets} 项</small></div>
         <div><span>已确认 AI 域名</span><strong>{governance.domains}</strong><small>{governance.networked} 个资产有内容确认证据</small></div>
-        <div className={governance.risky || snapshot.asset_scan.review_queue?.length ? "warn" : ""}><span>风险 / 复核</span><strong>{Math.max(governance.risky, snapshot.asset_scan.review_queue?.length || 0)}</strong><small>{snapshot.asset_scan.review_queue?.length || 0} 项待复核</small></div>
+        <div className={governance.risky || snapshot.asset_scan.review_queue?.length ? "warn" : ""}><span>风险资产</span><strong>{governance.risky}</strong><small>{snapshot.asset_scan.review_queue?.length || 0} 项扫描线索待复核</small></div>
         <div className={governance.cpu > governance.budget ? "warn" : "good"}>
           <span>{governance.userScan ? "本次清点 CPU" : "进程刷新 CPU"}</span>
           <strong>{governance.cpu.toFixed(1)}%</strong>
@@ -191,7 +191,7 @@ export function AssetsPage({
               { label: "运行中的资产", value: countedAssets.filter(asset => asset.running).length, total: assetTotal, detail: "当前可观测", tone: "good" },
               { label: "受策略覆盖资产", value: governance.protectedAssets, total: assetTotal, detail: `${governance.protectedPolicies} 个程序策略已开启`, tone: "good" },
               { label: "网络证据覆盖", value: governance.networked, total: assetTotal, detail: "关联到已确认 AI 域名", tone: "info" },
-              { label: "风险 / 待复核", value: Math.max(governance.risky, snapshot.asset_scan.review_queue?.length || 0), total: assetTotal, detail: "需要进一步确认", tone: governance.risky ? "warn" : "good" },
+              { label: "风险资产", value: governance.risky, total: assetTotal, detail: `另有 ${snapshot.asset_scan.review_queue?.length || 0} 项扫描线索待复核`, tone: governance.risky ? "warn" : "good" },
               { label: "Skill 扫描完成", value: snapshot.skill_scan.scanned, total: snapshot.skill_scan.total, detail: "含部分完成项", tone: snapshot.skill_scan.errors ? "warn" : "info" },
             ]}
           />

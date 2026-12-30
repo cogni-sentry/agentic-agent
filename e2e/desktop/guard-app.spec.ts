@@ -1091,9 +1091,9 @@ test("advanced overview and diagnostics retain current-machine analytics", async
   await expect(page.getByTestId("traffic-sankey").getByRole("button", { name: "AI 网络会话" })).toHaveClass("active");
   await expect(page.getByTestId("traffic-sankey")).not.toContainText("www.apple.com");
   await page.getByTestId("traffic-sankey").getByRole("button", { name: "按连接" }).click();
-  await expect(page.getByTestId("traffic-sankey")).toContainText("6 条连接");
+  await expect(page.getByTestId("traffic-sankey")).toContainText("总会话 6 条");
   await page.getByTestId("traffic-sankey").getByRole("button", { name: "全部网络会话" }).click();
-  await expect(page.getByTestId("traffic-sankey")).toContainText("18 条连接");
+  await expect(page.getByTestId("traffic-sankey")).toContainText("总会话 18 条");
   await expect(page.getByTestId("traffic-sankey")).toContainText("www.apple.com");
   await expect(page.getByTestId("traffic-sankey")).toContainText("203.0.113.39:993");
   await expect(page.getByTestId("traffic-sankey")).toContainText("IP 直连");
@@ -1155,7 +1155,8 @@ test("AI assets, MCP detail, Skill preview, and proxy action", async ({ page }) 
   await expect(page.getByTestId("asset-coverage-panel").locator(".coverage-meter-item")).toHaveCount(5);
   await expect(page.locator(".asset-governance-strip")).toContainText("清点 CPU");
   await expect(page.locator(".asset-governance-strip")).toContainText("4.2%");
-  await expect(page.locator(".asset-governance-strip")).toContainText("风险 / 复核1");
+  await expect(page.locator(".asset-governance-strip")).toContainText("风险资产0");
+  await expect(page.locator(".asset-governance-strip")).toContainText("1 项扫描线索待复核");
   await page.getByTestId("sort-name").click();
   await expect(page.locator("th[aria-sort='ascending']")).toContainText("资产");
   await expect(page.locator(".asset-table tbody tr").first()).toContainText("Claude Desktop");
@@ -1335,7 +1336,7 @@ test("runtime process controls and network sessions work", async ({ page }) => {
   await page.getByTestId("segment-sessions").click();
   await expect.poll(() => interruptedSessionRequests).toBe(2);
   await expect(page.getByTestId("runtime-session-analytics")).toBeVisible();
-  await expect(page.getByTestId("runtime-traffic-mix")).toContainText("AI 模型请求");
+  await expect(page.getByTestId("runtime-traffic-mix")).toContainText("AI 网络会话");
   await expect(page.getByTestId("runtime-traffic-mix")).not.toContainText("非 AI");
   await expect(page.getByTestId("runtime-target-ranking").locator(".target-rank-row")).toHaveCount(4);
   await expect(page.getByTestId("runtime-target-ranking")).toContainText("24 小时累计");

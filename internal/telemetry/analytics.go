@@ -60,8 +60,8 @@ type TrafficAnalytics struct {
 }
 
 // TrafficFlow is an incremental analytics row used by the terminal traffic
-// Sankey. Every retained session contributes to exactly one edge so grouping
-// in the UI can fold tails without losing traffic volume.
+// Sankey. Every session in the reported window contributes to exactly one
+// route so grouping in the UI can fold tails without losing traffic volume.
 type TrafficFlow struct {
 	App          string `json:"app"`
 	AppKey       string `json:"app_key"`
@@ -598,48 +598,77 @@ type sessionFlowMetadata struct {
 func flowMetadataForSession(session *Session) sessionFlowMetadata {
 	if session == nil {
 		return sessionFlowMetadata{
-			appKey: "unknown", appLabel: "未知应用",
-			route: "unknown", targetKey: "unknown", targetLabel: "未知目标",
-			targetKind: "site",
+			appKey: "unknown", appLabel: "来源待识别",
+			route: "unknown", targetKey: "unknown", targetLabel: "目标待识别",
+			targetKind: "unknown",
 		}
 	}
-	appKey := strings.TrimSpace(session.Process.AppID)
-	if appKey == "" {
-		appKey = strings.TrimSpace(session.Process.Executable)
-	}
-	if appKey == "" {
-		appKey = strings.TrimSpace(session.Process.Name)
-	}
+	appKey, appLabel := flowApplicationIdentity(session.Process)
 	if appKey == "" {
 		appKey = "unknown"
+		appLabel = "来源待识别"
 	}
-	appLabel := strings.TrimSpace(session.Process.Name)
-	if appLabel == "" {
-		appLabel = flowExecutableLabel(session.Process.Executable)
-	}
-	if appLabel == "" {
-		appLabel = appKey
+	if appKey == "unknown" || appLabel == "" || appLabel == "unknown" ||
+		appLabel == "未知应用" || appLabel == "来源待识别" {
+		appKey, appLabel = "unknown", "来源待识别"
 	}
 	route := strings.TrimSpace(session.LocalRoute)
 	if route == "" {
 		route = strings.TrimSpace(session.Route)
 	}
 	if route == "" {
-		route = "direct"
+		route = "unknown"
 	}
-	target := strings.TrimSpace(session.Host)
+	target := normalizeFlowTarget(session.Host)
 	if target == "" {
-		target = strings.TrimSpace(session.Destination)
+		target = normalizeFlowTarget(session.Destination)
 	}
 	if target == "" {
-		target = "未知目标"
+		target = "目标待识别"
+		return sessionFlowMetadata{
+			appKey: appKey, appLabel: appLabel, route: route,
+			targetKey: "unknown", targetLabel: target, targetKind: "unknown",
+		}
 	}
-	targetKey := strings.ToLower(target)
+	if strings.EqualFold(target, "unknown") || target == "未知目标" || target == "目标待识别" {
+		target = "目标待识别"
+		return sessionFlowMetadata{
+			appKey: appKey, appLabel: appLabel, route: route,
+			targetKey: "unknown", targetLabel: target, targetKind: "unknown",
+		}
+	}
 	kind := trafficTargetKind(session)
 	return sessionFlowMetadata{
-		appKey: strings.ToLower(appKey), appLabel: appLabel, route: route,
-		targetKey: targetKey, targetLabel: target, targetKind: kind,
+		appKey: appKey, appLabel: appLabel, route: route,
+		targetKey: target, targetLabel: target, targetKind: kind,
 	}
+}
+
+// flowApplicationIdentity uses the same application boundary as process
+// policy: helpers and scripts inside an .app bundle roll up to the bundle,
+// while standalone programs use their executable path. It deliberately does
+// not prefer a process name because names vary between observation paths and
+// split one application into several traffic nodes.
+func flowApplicationIdentity(process ProcessInfo) (string, string) {
+	executable := strings.TrimSpace(process.Executable)
+	if programPath := strings.TrimSpace(processProgramPath(executable)); programPath != "" {
+		label := strings.TrimSpace(processProgramName(process))
+		if label == "" {
+			label = flowExecutableLabel(executable)
+		}
+		return "program:" + strings.ToLower(programPath), label
+	}
+	if appID := strings.ToLower(strings.TrimSpace(process.AppID)); appID != "" && appID != "unknown" {
+		label := strings.TrimSpace(process.Name)
+		if label == "" {
+			label = appID
+		}
+		return "appid:" + appID, label
+	}
+	if name := strings.TrimSpace(process.Name); name != "" {
+		return "name:" + strings.ToLower(name), name
+	}
+	return "", ""
 }
 
 func flowExecutableLabel(value string) string {
@@ -653,32 +682,127 @@ func flowExecutableLabel(value string) string {
 	return value
 }
 
+// normalizeFlowTarget removes representation-only differences. Hostnames are
+// lower-cased and lose a trailing dot plus the common HTTP(S) default ports.
+// IP literals retain a non-HTTP port because that port can identify a distinct
+// direct service, while a bare IPv6 literal is never truncated at a colon.
+func normalizeFlowTarget(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	lower := strings.ToLower(value)
+	if host, port, err := net.SplitHostPort(lower); err == nil {
+		if net.ParseIP(host) != nil {
+			return lower
+		}
+		host = strings.TrimSuffix(host, ".")
+		if port == "" || port == "80" || port == "443" {
+			return host
+		}
+		return host + ":" + port
+	}
+	if ip := strings.Trim(lower, "[]"); net.ParseIP(ip) != nil {
+		return ip
+	}
+	return strings.TrimSuffix(lower, ".")
+}
+
+func hasFlowProtocolToken(value string, tokens ...string) bool {
+	fields := strings.FieldsFunc(strings.ToLower(value), func(current rune) bool {
+		switch current {
+		case '/', '\\', '.', '-', ':', '_', '?', '&', '=', ' ', '\t', '\r', '\n':
+			return true
+		default:
+			return false
+		}
+	})
+	for _, field := range fields {
+		for _, token := range tokens {
+			if field == token {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasFlowProtocolPhrase(value, phrase string) bool {
+	value, phrase = strings.ToLower(value), strings.ToLower(phrase)
+	for offset := 0; offset < len(value); {
+		index := strings.Index(value[offset:], phrase)
+		if index < 0 {
+			return false
+		}
+		index += offset
+		beforeOK := index == 0 || !isProtocolWordByte(value[index-1])
+		after := index + len(phrase)
+		afterOK := after == len(value) || !isProtocolWordByte(value[after])
+		if beforeOK && afterOK {
+			return true
+		}
+		offset = index + len(phrase)
+	}
+	return false
+}
+
+func isProtocolWordByte(value byte) bool {
+	return value >= 'a' && value <= 'z' || value >= '0' && value <= '9'
+}
+
+func sessionHasFlowProtocolEvidence(
+	session *Session,
+	tokens []string,
+	phrases []string,
+) bool {
+	values := []string{
+		session.Protocol, session.Path, session.ClassificationReason,
+		session.Host, session.Destination,
+	}
+	values = append(values, session.ClassificationEvidence...)
+	for _, value := range values {
+		if hasFlowProtocolToken(value, tokens...) {
+			return true
+		}
+		for _, phrase := range phrases {
+			if hasFlowProtocolPhrase(value, phrase) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func trafficTargetKind(session *Session) string {
 	if session == nil {
-		return "site"
+		return "unknown"
 	}
-	evidence := strings.ToLower(strings.Join([]string{
-		session.Protocol, session.Path, session.ClassificationReason,
-		strings.Join(session.ClassificationEvidence, " "),
-	}, " "))
-	switch {
-	case strings.Contains(evidence, "mcp"):
-		return "mcp"
-	case strings.Contains(evidence, "a2a"),
-		strings.Contains(evidence, "agent-card"),
-		strings.Contains(evidence, "agent_card"):
-		return "agent"
-	case strings.Contains(evidence, "rag"),
-		strings.Contains(evidence, "retrieval"),
-		strings.Contains(evidence, "retrieve"),
-		strings.Contains(evidence, "knowledge base"),
-		strings.Contains(evidence, "vectordb"),
-		strings.Contains(evidence, "vector store"):
-		return "rag"
-	}
-	target := strings.TrimSpace(session.Host)
+	target := normalizeFlowTarget(session.Host)
 	if target == "" {
-		target = strings.TrimSpace(session.Destination)
+		target = normalizeFlowTarget(session.Destination)
+	}
+	if target == "" || target == "unknown" || target == "未知目标" || target == "目标待识别" {
+		return "unknown"
+	}
+	switch {
+	case sessionHasFlowProtocolEvidence(
+		session,
+		[]string{"mcp", "modelcontextprotocol"},
+		[]string{"model context protocol"},
+	):
+		return "mcp"
+	case sessionHasFlowProtocolEvidence(
+		session,
+		[]string{"a2a", "agentcard"},
+		[]string{"agent-card", "agent card"},
+	):
+		return "agent"
+	case sessionHasFlowProtocolEvidence(
+		session,
+		[]string{"rag", "retrieval", "retrieve", "vectordb", "vectorstore"},
+		[]string{"knowledge base", "vector store"},
+	):
+		return "rag"
 	}
 	if isIPFlowTarget(target) {
 		return "ip"
@@ -1055,7 +1179,8 @@ func (store *AnalyticsDB) reconcileSessions(
 	}
 	cutoff := now.UTC().Add(-store.retention).Format(time.RFC3339Nano)
 	rows, err := primary.QueryContext(ctx, `
-		SELECT id, state, request_bytes, response_bytes, classification_json, started_at
+		SELECT id, state, protocol, route, destination, process_json, host, path,
+		       request_bytes, response_bytes, classification_json, ai_content_json, started_at
 		FROM sessions
 		WHERE state='active' OR julianday(started_at)>=julianday(?)
 	`, cutoff)
@@ -1067,29 +1192,61 @@ func (store *AnalyticsDB) reconcileSessions(
 	primaryIDs := make(map[string]struct{})
 	for rows.Next() {
 		session := &Session{}
-		var classificationJSON, startedAt string
+		var processJSON, classificationJSON, aiContentJSON, startedAt string
 		if err := rows.Scan(
 			&session.ID,
 			&session.State,
+			&session.Protocol,
+			&session.Route,
+			&session.Destination,
+			&processJSON,
+			&session.Host,
+			&session.Path,
 			&session.RequestBytes,
 			&session.ResponseBytes,
 			&classificationJSON,
+			&aiContentJSON,
 			&startedAt,
 		); err != nil {
 			return 0, fmt.Errorf("scan session analytics backfill: %w", err)
 		}
+		if strings.TrimSpace(processJSON) != "" {
+			if err := json.Unmarshal([]byte(processJSON), &session.Process); err != nil {
+				return 0, fmt.Errorf("decode backfill process for %s: %w", session.ID, err)
+			}
+		}
 		if strings.TrimSpace(classificationJSON) != "" {
 			var classification struct {
-				TrafficClass string `json:"traffic_class"`
-				Route        string `json:"route"`
-				LocalRoute   string `json:"local_route"`
+				TrafficClass        string   `json:"traffic_class"`
+				Confidence          string   `json:"confidence"`
+				Reason              string   `json:"reason"`
+				Evidence            []string `json:"evidence"`
+				Route               string   `json:"route"`
+				LocalRoute          string   `json:"local_route"`
+				ClassificationRoute string   `json:"classification_route"`
 			}
 			if err := json.Unmarshal([]byte(classificationJSON), &classification); err != nil {
 				return 0, fmt.Errorf("decode backfill classification for %s: %w", session.ID, err)
 			}
 			session.TrafficClass = classification.TrafficClass
-			session.Route = classification.Route
+			session.ClassificationConfidence = classification.Confidence
+			session.ClassificationReason = classification.Reason
+			session.ClassificationEvidence = classification.Evidence
+			if classification.Route != "" {
+				session.Route = classification.Route
+			} else if classification.ClassificationRoute != "" {
+				session.Route = classification.ClassificationRoute
+			}
 			session.LocalRoute = classification.LocalRoute
+		}
+		if strings.TrimSpace(aiContentJSON) != "" && aiContentJSON != "{}" {
+			var content AIContent
+			if err := json.Unmarshal([]byte(aiContentJSON), &content); err != nil {
+				return 0, fmt.Errorf("decode backfill AI content for %s: %w", session.ID, err)
+			}
+			if strings.TrimSpace(content.Model) != "" {
+				session.AIContent = &content
+			}
 		}
 		session.StartedAt, err = time.Parse(time.RFC3339Nano, startedAt)
 		if err != nil {
@@ -1165,9 +1322,9 @@ func (store *AnalyticsDB) reconcileSessions(
 }
 
 // backfillTrafficMetadata populates the app/route/destination dimensions used
-// by the traffic Sankey for session facts created before those columns existed.
-// It runs once and never changes traffic counters, so it is safe alongside the
-// existing hourly backfill.
+// by the traffic Sankey. Version 5 also repairs facts written while the
+// session was still being enriched: the source row is authoritative when it
+// remains in the primary retention window. It never changes traffic counters.
 func (store *AnalyticsDB) backfillTrafficMetadata(
 	ctx context.Context,
 	primary *sql.DB,
@@ -1181,7 +1338,7 @@ func (store *AnalyticsDB) backfillTrafficMetadata(
 	var migrated string
 	err := store.db.QueryRowContext(
 		ctx,
-		`SELECT value FROM migration_state WHERE key='traffic_metadata_v2'`,
+		`SELECT value FROM migration_state WHERE key='traffic_metadata_v5'`,
 	).Scan(&migrated)
 	if err == nil && migrated == "complete" {
 		return 0, nil
@@ -1191,7 +1348,7 @@ func (store *AnalyticsDB) backfillTrafficMetadata(
 	}
 	cutoff := now.Add(-store.retention).UTC().Format(time.RFC3339Nano)
 	rows, err := primary.QueryContext(ctx, `
-		SELECT id, protocol, destination, process_json, host, path,
+		SELECT id, protocol, route, destination, process_json, host, path,
 		       classification_json, ai_content_json
 		FROM sessions
 		WHERE state='active' OR julianday(started_at)>=julianday(?)
@@ -1210,7 +1367,7 @@ func (store *AnalyticsDB) backfillTrafficMetadata(
 		session := &Session{}
 		var processJSON, classificationJSON, aiContentJSON string
 		if err := rows.Scan(
-			&session.ID, &session.Protocol, &session.Destination, &processJSON,
+			&session.ID, &session.Protocol, &session.Route, &session.Destination, &processJSON,
 			&session.Host, &session.Path, &classificationJSON, &aiContentJSON,
 		); err != nil {
 			return 0, fmt.Errorf("scan traffic metadata session: %w", err)
@@ -1263,7 +1420,7 @@ func (store *AnalyticsDB) backfillTrafficMetadata(
 		return 0, err
 	}
 	if _, err := transaction.ExecContext(ctx, `
-		INSERT INTO migration_state(key, value) VALUES('traffic_metadata_v2', 'complete')
+		INSERT INTO migration_state(key, value) VALUES('traffic_metadata_v5', 'complete')
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value
 	`); err != nil {
 		return 0, fmt.Errorf("save traffic metadata migration state: %w", err)
@@ -1383,23 +1540,26 @@ func (store *AnalyticsDB) recordResourcesLocked(
 
 func classifyAnalyticsAsset(asset AssetSummary) string {
 	value := strings.ToLower(strings.Join([]string{
-		asset.AssetType, asset.Category, asset.AssetClass, asset.DiscoverySource,
+		asset.AssetType, asset.Category, asset.AssetClass,
 	}, " "))
 	switch {
 	case strings.Contains(value, "mcp"):
 		return "mcp"
 	case strings.Contains(value, "skill"):
 		return "skill"
+	case strings.Contains(value, "service"),
+		strings.Contains(value, "network_session"):
+		return "service"
+	case strings.Contains(value, "ide_extension"),
+		strings.Contains(value, "editor_extension"),
+		strings.Contains(value, "browser_extension"):
+		return "other"
 	case strings.Contains(value, "agent"),
 		strings.Contains(value, "application"),
 		strings.Contains(value, "extension"),
 		strings.Contains(value, "runtime"),
 		strings.Contains(value, "model"):
 		return "agent"
-	case strings.Contains(value, "network_service"),
-		strings.Contains(value, "ai_service"),
-		strings.Contains(value, "network_session"):
-		return "service"
 	default:
 		return "other"
 	}
@@ -1559,11 +1719,11 @@ func (store *AnalyticsDB) Snapshot(window time.Duration, now time.Time) (Analyti
 	rows, err = db.Query(
 		`SELECT
 			COALESCE(NULLIF(app_key, ''), 'unknown') AS app_key,
-			COALESCE(NULLIF(app_label, ''), '未知应用') AS app_label,
-			COALESCE(NULLIF(route, ''), 'direct') AS route,
+			COALESCE(NULLIF(app_label, ''), '来源待识别') AS app_label,
+			COALESCE(NULLIF(route, ''), 'unknown') AS route,
 			COALESCE(NULLIF(target_key, ''), 'unknown') AS target_key,
-			COALESCE(NULLIF(target_label, ''), '未知目标') AS target_label,
-			COALESCE(NULLIF(target_kind, ''), 'site') AS target_kind,
+			COALESCE(NULLIF(target_label, ''), '目标待识别') AS target_label,
+			COALESCE(NULLIF(target_kind, ''), 'unknown') AS target_kind,
 			traffic_class, COUNT(*) AS sessions,
 			COALESCE(SUM(active), 0) AS active_sessions,
 			COALESCE(SUM(bytes), 0) AS bytes

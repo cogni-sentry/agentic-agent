@@ -192,9 +192,9 @@ export function OverviewPage({
         <Section title="终端资源消耗" className="span-5" testId="resource-analytics">
           <ResourceGaugeStrip
             values={[
-              { label: "CPU", value: cpuQuotaPercent, display: `${(snapshot.resources.cpu_percent / 100).toFixed(3)} 核`, detail: "", tone: "cpu" },
-              { label: "内存", value: memoryPercent, display: formatBytes(snapshot.resources.resident_bytes), detail: "", tone: "memory" },
-              { label: "终端数据", value: diskPercent, display: formatBytes(snapshot.resources.disk_used_bytes), detail: "", tone: "disk" },
+              { label: "CPU", value: cpuQuotaPercent, display: `${(snapshot.resources.cpu_percent / 100).toFixed(3)} 核`, detail: "产品预算 0.2 核", tone: "cpu" },
+              { label: "内存", value: memoryPercent, display: formatBytes(snapshot.resources.resident_bytes), detail: `产品预算 ${formatBytes(memoryLimit)}`, tone: "memory" },
+              { label: "终端数据", value: diskPercent, display: formatBytes(snapshot.resources.disk_used_bytes), detail: `产品预算 ${formatBytes(diskLimit)}`, tone: "disk" },
             ]}
           />
           <ResourceTrendChart values={resourceSeries} memoryLimitBytes={memoryLimit} />
@@ -246,7 +246,7 @@ export function OverviewPage({
 
         <Section
           title="网络会话与流量分析"
-          description="同时观察网络会话构成、24 小时流量体量和 AI/非 AI 增量趋势。"
+          description="同时观察网络会话构成、按连接开始时间归集的 24 小时流量体量和 AI/非 AI 增量趋势。"
           className="span-7"
           actions={<button className="text-button" type="button" onClick={onOpenSessions}>查看全部会话</button>}
         >
@@ -271,7 +271,7 @@ export function OverviewPage({
 
       <Section
         title="全流量桑基图"
-        description="所有保留流量按“本地应用 → 实际路由 → 站点 / 智能体 / MCP / RAG / 模型服务”汇聚展示，宽度代表真实字节量，可切换为会话数。"
+        description="近 24 小时全部网络会话按“本地应用 → 实际路由 → 站点 / 智能体 / MCP / RAG / 模型服务”汇聚展示，宽度代表连接开始以来的字节量，可切换为会话数。"
         actions={<div className="section-badges"><Badge tone={standalone || snapshot.heartbeat.healthy ? "good" : "warn"}>{standalone ? "独立模式 · 本地识别" : snapshot.heartbeat.healthy ? "安全检查正常" : "平台不可用 · 本地自治"}</Badge><Badge tone="neutral">代理持续运行</Badge></div>}
         testId="overview-traffic-sankey"
       >

@@ -696,6 +696,24 @@ const exactTranslations: Record<string, string> = {
 };
 
 const templateTranslations: Array<[RegExp, string]> = [
+  [/^24 小时共 (\d+) 条 AI 网络会话$/, "$1 AI network sessions in 24 hours"],
+  [/^产品预算 (.+)$/, "Product budget $1"],
+  [/^(.+) 缺少完整归属$/, "$1 missing complete attribution"],
+  [/^另有 (\d+) 项扫描线索待复核$/, "$1 scan findings also need review"],
+  [/^(\d+) 项扫描线索待复核$/, "$1 scan findings need review"],
+  [/^过去 24 小时 AI 网络会话趋势$/, "24-hour AI network session trend"],
+  [/^按连接开始时间归集 · 峰值 (.+)$/, "Grouped by connection start time · Peak $1"],
+  [/^按连接开始时间归集的过去 24 小时 AI 网络会话趋势$/,
+    "24-hour AI network session trend grouped by connection start time"],
+  [/^按连接开始时间归集的过去 24 小时 AI 与非 AI 网络会话趋势$/,
+    "24-hour AI and non-AI network session trend grouped by connection start time"],
+  [/^按连接开始时间归集的过去 24 小时 AI 流量$/,
+    "AI traffic in 24 hours grouped by connection start time"],
+  [/^按连接开始时间归集的过去 24 小时总流量与 AI 流量$/,
+    "Total and AI traffic in 24 hours grouped by connection start time"],
+  [/^最近 24 小时 CPU、内存与终端数据占各自产品预算的比例，纵轴上限 (\d+)%$/,
+    "CPU, memory, and terminal data as a share of their product budgets over the last 24 hours; axis maximum $1%"],
+  [/^(.+)，(\d+)% 产品预算$/, "$1, $2% of product budget"],
   [/^更新于 (.+)$/, "Updated $1"],
   [/^最近更新 (.+)$/, "Updated $1"],
   [/^最近活动 (.+)$/, "Active $1"],
@@ -715,6 +733,12 @@ const templateTranslations: Array<[RegExp, string]> = [
   [/^(\d+) 天前$/, "$1 days ago"],
   [/^(.+) · AI (\d+) 次 · (.+)$/, "$1 · AI $2 connections · $3"],
   [/^(.+) · AI (\d+) · 非 AI (\d+) · (.+)$/, "$1 · AI $2 · non-AI $3 · $4"],
+  [/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) · AI 网络会话 (\d+) 条 · (.+)$/,
+    "$1 · $2 AI network sessions · $3"],
+  [/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) · AI (\d+) · 非 AI (\d+) · (.+)$/,
+    "$1 · AI $2 · non-AI $3 · $4"],
+  [/^最近 24 小时 CPU、内存与终端数据占各自产品预算的比例，纵轴上限 (\d+)%$/,
+    "CPU, memory, and terminal data as a share of their product budgets over the last 24 hours; axis maximum $1%"],
   [/^AI 资产共 (\d+) 项$/, "$1 AI assets"],
   [/^CPU (.+) 核$/, "CPU $1 cores"],
   [/^内存 (.+)$/, "Memory $1"],
@@ -2132,6 +2156,31 @@ const supplementalTranslations: Record<string, string> = {
   "正在同步会话": "Syncing sessions",
   "正在同步会话历史": "Syncing session history",
   "URL 决策": "URL decision",
+  "各自产品预算占比": "Share of each product budget",
+  "按连接开始时间归集": "Grouped by connection start time",
+  "按连接开始时间归集 · 峰值": "Grouped by connection start time · Peak",
+  "100% 产品预算": "100% product budget",
+  "点击节点锁定完整链路": "Click a node to pin the full path",
+  "· 点击节点锁定完整链路": "· Click a node to pin the full path",
+  "风险资产": "Assets at risk",
+  "项扫描线索待复核": "scan findings need review",
+  "当前运行占比": "Currently running",
+  "可交互的本地应用、实际路由与网络目标流量桑基图": "Interactive traffic Sankey diagram for local apps, routes, and network targets",
+  "24 小时全部": "All traffic in 24 hours",
+  "暂缺字节记录，已按连接数展示": "Byte records unavailable; showing connection counts",
+  "已采集到流量，但当前记录缺少可绘制的应用、路由或目标归属。":
+    "Traffic was collected, but these records lack a complete app, route, or target attribution to draw.",
+  "这些记录仍计入总流量，但不参与链路图比较，避免残缺路径造成误导。":
+    "These records remain in the traffic total but are excluded from the path comparison so incomplete routes cannot mislead.",
+  "可绘制链路": "Paths with complete attribution",
+  "同时观察网络会话构成、按连接开始时间归集的 24 小时流量体量和 AI/非 AI 增量趋势。":
+    "Review session composition, 24-hour traffic grouped by connection start time, and AI/non-AI trends.",
+  "近 24 小时全部网络会话按“本地应用 → 实际路由 → 站点 / 智能体 / MCP / RAG / 模型服务”汇聚展示，宽度代表连接开始以来的字节量，可切换为会话数。":
+    "Network sessions from the last 24 hours are grouped by local app → actual route → site / agent / MCP / RAG / model service. Width represents bytes accumulated since connection start or session count.",
+  "按连接开始时间归集 AI 数据量和 AI 网络会话次数。":
+    "AI data volume and network session counts grouped by connection start time.",
+  "按已确认的 AI 网络会话统计；同一对话可包含多次连接，流量为 HTTP 请求体与响应体之和。":
+    "Counts confirmed AI network sessions. One conversation may contain multiple connections; traffic is the HTTP request and response body total.",
 };
 
 export function translateText(value: string, locale: AppLocale): string {

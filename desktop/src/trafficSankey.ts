@@ -1,5 +1,9 @@
 import type { Snapshot } from "./types";
-import { sessionRouteLabel } from "./lib";
+import {
+  isUnknownTrafficTarget,
+  normalizeTrafficTarget,
+  sessionRouteLabel,
+} from "./lib";
 
 export type TrafficFlowInput = NonNullable<NonNullable<Snapshot["analytics"]>["traffic"]["flows"]>[number];
 export type TrafficMetric = "bytes" | "sessions";
@@ -32,11 +36,22 @@ export type SankeyJourney = {
   value: number;
 };
 
+export type TrafficAttributionGap = {
+  total: number;
+  app: number;
+  route: number;
+  target: number;
+};
+
 export type TrafficSankey = {
   nodes: SankeyNode[];
   edges: SankeyEdge[];
   journeys: SankeyJourney[];
+  /** Scoped traffic, including records that cannot be drawn as a complete path. */
   total: number;
+  /** Traffic represented by nodes and edges in the diagram. */
+  chartedTotal: number;
+  gaps: TrafficAttributionGap;
   metric: TrafficMetric;
   scope: TrafficScope;
 };
@@ -49,6 +64,7 @@ export const trafficKindLabels: Record<string, string> = {
   ai_service: "AI 服务",
   ip: "IP 直连",
   site: "站点",
+  unknown: "归属待识别",
   other: "其他",
 };
 
@@ -73,6 +89,7 @@ export const kindColors: Record<string, string> = {
   ai_service: "var(--sky)",
   ip: "var(--sky)",
   site: "var(--faint)",
+  unknown: "var(--muted)",
   other: "var(--muted)",
 };
 
@@ -103,6 +120,11 @@ function topKeys<T extends { key: string; value: number }>(items: T[], limit: nu
   return new Set([...items].sort((left, right) => right.value - left.value).slice(0, limit).map(item => item.key));
 }
 
+function missingLabel(value: string | undefined, placeholders: string[]): boolean {
+  const normalized = (value || "").trim().toLowerCase();
+  return normalized === "" || placeholders.includes(normalized);
+}
+
 export function buildTrafficSankey(
   input: TrafficFlowInput[] = [],
   requestedMetric: TrafficMetric = "bytes",
@@ -112,25 +134,48 @@ export function buildTrafficSankey(
   const bytes = scoped.reduce((sum, flow) => sum + Math.max(0, flow.bytes || 0), 0);
   const sessions = scoped.reduce((sum, flow) => sum + Math.max(0, flow.sessions || 0), 0);
   const metric: TrafficMetric = requestedMetric === "bytes" && bytes === 0 && sessions > 0 ? "sessions" : requestedMetric;
-  const flows = scoped.map(flow => ({ ...flow, weight: weightOf(flow, metric) })).filter(flow => flow.weight > 0);
-  const total = flows.reduce((sum, flow) => sum + flow.weight, 0);
-  if (!total) return { nodes: [], edges: [], journeys: [], total: 0, metric, scope };
+  const weighted = scoped.map(flow => ({ ...flow, weight: weightOf(flow, metric) })).filter(flow => flow.weight > 0);
+  const total = weighted.reduce((sum, flow) => sum + flow.weight, 0);
+  const gaps: TrafficAttributionGap = { total: 0, app: 0, route: 0, target: 0 };
+  const flows = weighted.filter(flow => {
+    const app = missingLabel(flow.app_key, ["unknown"]) ||
+      missingLabel(flow.app, ["unknown", "未知应用", "来源待识别"]);
+    const route = missingLabel(flow.route, ["unknown"]);
+    const target = isUnknownTrafficTarget(flow.target_key) ||
+      isUnknownTrafficTarget(flow.target);
+    if (!app && !route && !target) return true;
+    gaps.total += flow.weight;
+    if (app) gaps.app += flow.weight;
+    if (route) gaps.route += flow.weight;
+    if (target) gaps.target += flow.weight;
+    return false;
+  });
+  const chartedTotal = flows.reduce((sum, flow) => sum + flow.weight, 0);
+  if (!total) {
+    return { nodes: [], edges: [], journeys: [], total: 0, chartedTotal: 0, gaps, metric, scope };
+  }
 
   const appTotals = new Map<string, { label: string; detail?: string; kind?: string; value: number }>();
   const routeTotals = new Map<string, { label: string; detail?: string; kind?: string; value: number }>();
   const targetTotals = new Map<string, { label: string; detail?: string; kind?: string; value: number }>();
   for (const flow of flows) {
-    const effectiveKind = isIPAddressTarget(flow.target) ? "ip" : flow.kind;
+    const target = normalizeTrafficTarget(flow.target);
+    const effectiveKind = isIPAddressTarget(target) ? "ip" : flow.kind;
     addWeight(appTotals, flow.app_key || flow.app, flow.weight, flow.app || "未知应用");
     addWeight(routeTotals, flow.route || "direct", flow.weight, sessionRouteLabel(flow.route));
-    addWeight(targetTotals, `${flow.target_key || flow.target}\u0000${effectiveKind}`, flow.weight, flow.target || "未知目标", undefined, effectiveKind);
+    addWeight(targetTotals, `${target || flow.target_key}\u0000${effectiveKind}`, flow.weight, target || "未知目标", undefined, effectiveKind);
   }
   const topApps = topKeys([...appTotals].map(([key, item]) => ({ key, value: item.value })), 7);
   const allRoutes = [...routeTotals].map(([key, item]) => ({ key, value: item.value }));
   const topRoutes = topKeys(allRoutes, 7);
-  const topTargets = topKeys([...targetTotals].map(([key, item]) => ({ key, value: item.value })), 12);
-  for (const [key, item] of targetTotals) {
-    if (item.kind === "ip") topTargets.add(key);
+  const rankedTargets = [...targetTotals]
+    .map(([key, item]) => ({ key, value: item.value, kind: item.kind }))
+    .sort((left, right) => right.value - left.value);
+  const topTargets = new Set(rankedTargets.slice(0, 12).map(item => item.key));
+  // Keep direct-IP connections visible outside a long site tail, without
+  // allowing an ephemeral-IP burst to grow the diagram without bound.
+  for (const item of rankedTargets.filter(item => item.kind === "ip" && !topTargets.has(item.key)).slice(0, 4)) {
+    topTargets.add(item.key);
   }
 
   const apps = new Map<string, { label: string; detail?: string; kind?: string; value: number }>();
@@ -138,7 +183,8 @@ export function buildTrafficSankey(
   const targets = new Map<string, { label: string; detail?: string; kind?: string; value: number }>();
   const edgeWeights = new Map<string, { app: string; route: string; target: string; routeCode: string; value: number }>();
   for (const flow of flows) {
-    const effectiveKind = isIPAddressTarget(flow.target) ? "ip" : flow.kind;
+    const target = normalizeTrafficTarget(flow.target);
+    const effectiveKind = isIPAddressTarget(target) ? "ip" : flow.kind;
     const appKey = flow.app_key || flow.app;
     const appBucket = topApps.has(appKey) ? appKey : "__other_apps__";
     const appLabel = topApps.has(appKey) ? appTotals.get(appKey)!.label : "其他应用";
@@ -147,7 +193,7 @@ export function buildTrafficSankey(
     const routeBucket = topRoutes.has(routeKey) ? routeKey : "__other_routes__";
     const routeLabel = topRoutes.has(routeKey) ? sessionRouteLabel(routeKey) : "其他路由";
 
-    const targetKey = `${flow.target_key || flow.target}\u0000${effectiveKind}`;
+    const targetKey = `${target || flow.target_key}\u0000${effectiveKind}`;
     const targetBucket = topTargets.has(targetKey) ? targetKey : `__other_targets__:${effectiveKind || "other"}`;
     const targetLabel = topTargets.has(targetKey)
       ? targetTotals.get(targetKey)!.label
@@ -163,7 +209,7 @@ export function buildTrafficSankey(
   }
 
   const routeOrder = new Map(["local_ai_gateway", "local_ai_fallback", "local_history", "gateway", "fallback", "learned_direct", "local_direct", "direct", "certificate_bypass", "blocked", "__other_routes__"].map((key, index) => [key, index]));
-  const kindOrder = new Map(["agent", "mcp", "rag", "model", "ai_service", "ip", "site", "other"].map((key, index) => [key, index]));
+  const kindOrder = new Map(["agent", "mcp", "rag", "model", "ai_service", "ip", "site", "unknown", "other"].map((key, index) => [key, index]));
   const nodes: SankeyNode[] = [
     ...[...apps].sort(([, left], [, right]) => right.value - left.value).map(([key, item]) => ({
       id: `app:${key}`, key, label: item.label, detail: "本地应用", column: "app" as const, value: item.value,
@@ -215,5 +261,5 @@ export function buildTrafficSankey(
       value: edge.value,
     });
   }
-  return { nodes, edges, journeys, total, metric, scope };
+  return { nodes, edges, journeys, total, chartedTotal, gaps, metric, scope };
 }

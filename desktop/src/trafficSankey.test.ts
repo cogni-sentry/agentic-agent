@@ -27,7 +27,33 @@ describe("traffic Sankey model", () => {
     const chart = buildTrafficSankey(flows, "sessions");
     expect(chart.metric).toBe("sessions");
     expect(chart.total).toBe(7);
+    expect(chart.chartedTotal).toBe(7);
+    expect(chart.gaps.total).toBe(0);
     expect(chart.nodes.find(node => node.column === "app" && node.label === "Chrome")?.value).toBe(3);
+  });
+
+  it("separates incomplete attribution without losing its traffic total", () => {
+    const chart = buildTrafficSankey([
+      flows[0],
+      {
+        app: "unknown", app_key: "unknown", route: "local_ai_fallback",
+        target: "未知目标", target_key: "未知目标", kind: "ai_service",
+        traffic_class: "ai", sessions: 528, active_sessions: 0, bytes: 686,
+      },
+      {
+        app: "Codex", app_key: "com.openai.codex.cli", route: "local_ai_fallback",
+        target: "目标待识别", target_key: "unknown", kind: "unknown",
+        traffic_class: "ai", sessions: 1, active_sessions: 0, bytes: 14,
+      },
+    ], "bytes", "ai");
+    expect(chart.total).toBe(1200);
+    expect(chart.chartedTotal).toBe(500);
+    expect(chart.gaps).toEqual({ total: 700, app: 686, route: 0, target: 700 });
+    expect(chart.nodes.some(node => node.label === "unknown" || node.label === "目标待识别")).toBe(false);
+    expect(chart.journeys).toEqual([expect.objectContaining({
+      app: "app:codex", route: "route:local_ai_gateway",
+      target: "target:api.deepseek.com\u0000model", value: 500,
+    })]);
   });
 
   it("defaults the UI scope to AI and preserves full journeys for highlighting", () => {
@@ -60,5 +86,34 @@ describe("traffic Sankey model", () => {
       column: "target", label: "203.0.113.39:993", kind: "ip",
     }));
     expect(chart.nodes.some(node => node.label === "其他站点")).toBe(true);
+  });
+
+  it("bounds ephemeral IP nodes while preserving the direct-IP category", () => {
+    const flows: TrafficFlowInput[] = Array.from({ length: 200 }, (_, index) => ({
+      app: "Downloader", app_key: "downloader", route: "local_direct",
+      target: `203.0.${Math.floor(index / 250)}.${index % 250 + 1}`,
+      target_key: `203.0.${Math.floor(index / 250)}.${index % 250 + 1}`,
+      kind: "site", traffic_class: "non_ai", sessions: 1, active_sessions: 0, bytes: 200 - index,
+    }));
+    const chart = buildTrafficSankey(flows, "bytes", "all");
+    const targets = chart.nodes.filter(node => node.column === "target");
+    expect(targets.length).toBeLessThanOrEqual(25);
+    expect(targets.some(node => node.label === "其他IP 直连")).toBe(true);
+    expect(targets.some(node => node.kind === "ip")).toBe(true);
+  });
+
+  it("folds default-port and case variants into one target", () => {
+    const chart = buildTrafficSankey([
+      flows[0],
+      {
+        ...flows[0], target: "API.DeepSeek.COM.:443",
+        target_key: "API.DeepSeek.COM.:443", bytes: 75,
+      },
+    ], "bytes", "ai");
+    const targets = chart.nodes.filter(node => node.column === "target");
+    expect(targets).toHaveLength(1);
+    expect(targets[0]).toEqual(expect.objectContaining({
+      label: "api.deepseek.com", value: 575,
+    }));
   });
 });

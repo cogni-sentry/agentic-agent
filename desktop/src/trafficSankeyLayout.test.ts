@@ -54,4 +54,36 @@ describe("traffic Sankey layout", () => {
       expect(node.y + node.height).toBeLessThanOrEqual(layout.height);
     }
   });
+
+  it("never allocates more incoming or outgoing flow than a node can contain", () => {
+    const routes = [
+      "local_ai_gateway", "local_ai_fallback", "gateway",
+      "fallback", "learned_direct",
+    ];
+    const model = buildTrafficSankey([
+      {
+        app: "Codex", app_key: "codex", route: routes[0],
+        target: "large.example", target_key: "large.example",
+        kind: "site", traffic_class: "ai", sessions: 1, active_sessions: 0,
+        bytes: 1_000_000_000,
+      },
+      ...routes.map((route, index) => ({
+        app: "Codex", app_key: "codex", route,
+        target: `tiny-${index}.example`, target_key: `tiny-${index}.example`,
+        kind: "site" as const, traffic_class: "ai" as const,
+        sessions: 1, active_sessions: 0, bytes: 1,
+      })),
+    ], "bytes", "ai");
+    const layout = layoutTrafficSankey(model);
+    for (const node of layout.nodes.values()) {
+      const incoming = layout.edges
+        .filter(item => item.edge.target === node.node.id)
+        .reduce((sum, item) => sum + item.width, 0);
+      const outgoing = layout.edges
+        .filter(item => item.edge.source === node.node.id)
+        .reduce((sum, item) => sum + item.width, 0);
+      expect(incoming).toBeLessThanOrEqual(node.height + 0.001);
+      expect(outgoing).toBeLessThanOrEqual(node.height + 0.001);
+    }
+  });
 });

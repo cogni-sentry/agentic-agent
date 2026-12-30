@@ -1468,6 +1468,48 @@ describe("shared AI scope", () => {
     ]);
   });
 
+  it("uses flow facts for active AI sessions when the snapshot session list is bounded", () => {
+    const value = snapshot({
+      sessions: [],
+      analytics: {
+        window_hours: 24,
+        traffic: {
+          ai_sessions: 9,
+          retained_ai_sessions: 9,
+          ai_bytes: 500,
+          flows: [
+            { app: "Codex", route: "local_ai_gateway", target: "api.deepseek.com", sessions: 7, active_sessions: 2, bytes: 400, traffic_class: "ai" },
+            { app: "Chrome", route: "local_direct", target: "example.test", sessions: 30, active_sessions: 9, bytes: 900, traffic_class: "non_ai" },
+          ],
+        },
+      },
+    });
+    expect(aiTrafficSummary(value).activeSessions).toBe(2);
+  });
+
+  it("excludes placeholder targets, folds default ports, and preserves IPv6 in traffic rankings", () => {
+    const value = snapshot({
+      analytics: {
+        window_hours: 24,
+        traffic: {
+          ai_sessions: 5,
+          retained_ai_sessions: 5,
+          ai_bytes: 1000,
+          flows: [
+            { app: "unknown", route: "local_ai_fallback", target: "未知目标", sessions: 99, bytes: 9999, traffic_class: "ai" },
+            { app: "Codex", route: "local_ai_fallback", target: "api.deepseek.com", sessions: 2, bytes: 600, traffic_class: "ai" },
+            { app: "Codex", route: "local_ai_gateway", target: "API.DeepSeek.COM.:443", sessions: 1, bytes: 300, traffic_class: "ai" },
+            { app: "Codex", route: "local_direct", target: "[2001:db8::10]:443", sessions: 2, bytes: 100, traffic_class: "ai" },
+          ],
+        },
+      },
+    });
+    expect(aiTrafficTargets(value)).toEqual([
+      { target: "api.deepseek.com", requests: 3, bytes: 900 },
+      { target: "[2001:db8::10]:443", requests: 2, bytes: 100 },
+    ]);
+  });
+
   it("uses one observed-app list across home, apps and activity", () => {
     const used = app({
       id: "asset-safari",
