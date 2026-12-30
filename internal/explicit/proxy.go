@@ -1240,21 +1240,6 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	certificateIncompatible := false
-	nonAIWhitelisted := false
-	if preflightRoute != pfuRouteBypass &&
-		p.config.Telemetry != nil {
-		host, portText, splitErr := net.SplitHostPort(target)
-		host = normalizeLocalMITMHost(host)
-		process := telemetry.ApplicationIdentity(preflightProcess)
-		port, portErr := strconv.Atoi(portText)
-		if splitErr == nil && portErr == nil && host != "" {
-			nonAIWhitelisted = p.config.Telemetry.NonAIBypassAllowed(
-				process,
-				host,
-				port,
-			)
-		}
-	}
 	if preflightRoute != pfuRouteBypass &&
 		p.localMITMEnabled(target) &&
 		p.config.CertificateBypass != nil {
@@ -1295,8 +1280,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, request *http.Request) {
 	if preflightRoute != pfuRouteBypass &&
 		p.localMITMEnabled(target) &&
 		p.TrafficEnabled() &&
-		!certificateIncompatible &&
-		!nonAIWhitelisted {
+		!certificateIncompatible {
 		conn, rw, hijackErr := p.hijackOnce(w, request)
 		if hijackErr != nil {
 			errorText = hijackErr.Error()
@@ -1358,7 +1342,6 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, request *http.Request) {
 	}
 	if route != pfuRouteBypass && route != pfuRouteReject &&
 		p.localMITMEnabled(target) &&
-		!nonAIWhitelisted &&
 		(protocolName == "tls" || protocolName == "http") {
 		if protocolName == "http" {
 			p.handleLocalPlainConnect(w, request, target, process)
@@ -1390,7 +1373,6 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, request *http.Request) {
 	}
 	mitmUnavailable := route == pfuRouteGateway &&
 		!certificateIncompatible &&
-		!nonAIWhitelisted &&
 		(protocolName == "" || (protocolName == "tls" && ipOnlyHost(target)))
 	if mitmUnavailable {
 		// A successful CONNECT probe that found no HTTP/TLS context is an
@@ -1424,8 +1406,6 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, request *http.Request) {
 	}()
 	if certificateIncompatible {
 		p.beginSessionWithMode(request, flowID, "CONNECT", target, "", routeName, "certificate_bypass")
-	} else if nonAIWhitelisted {
-		p.beginSessionWithMode(request, flowID, "CONNECT", target, "", routeName, "non_ai_whitelist")
 	} else {
 		p.beginSession(request, flowID, "CONNECT", target, "", routeName)
 	}
@@ -1456,12 +1436,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, request *http.Request) {
 			return
 		}
 	}
-	if certificateIncompatible || nonAIWhitelisted {
-		// A proven certificate-incompatible connection and an exact local
-		// non-AI whitelist entry are transport-only. Preserve the original
-		// application path and never relay through the management gateway,
-		// which would establish another origin leg and could change TLS or
-		// application semantics for a connection Guard decided not to inspect.
+	if certificateIncompatible {
+		// A proven certificate-incompatible connection is transport-only. It
+		// must use the application's native path directly, never the
+		// management gateway: the gateway would establish a new origin leg
+		// and can change TLS or application semantics for a connection Guard
+		// already decided not to inspect.
 		setRoute("direct")
 		requestBytes, responseBytes, statusCode, errorText = p.handleDirectConnect(
 			w, request, target, false,
