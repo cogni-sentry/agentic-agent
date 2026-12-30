@@ -59,11 +59,13 @@ const (
 	localMITMOriginFallbackBodyMax     = 64 << 10
 	localMITMOriginFallbackRetryWindow = 5 * time.Second
 	localMITMOriginFallbackMaxEntries  = 1024
+	localMITMSuccessfulRetryThreshold  = 3
 )
 
 type localMITMOriginRetryTracker struct {
-	mu       sync.Mutex
-	failures map[string]time.Time
+	mu        sync.Mutex
+	failures  map[string]time.Time
+	successes map[string]map[string]time.Time
 }
 
 type localMITMOriginFallbackAttempt struct {
@@ -73,7 +75,8 @@ type localMITMOriginFallbackAttempt struct {
 
 func newLocalMITMOriginRetryTracker() *localMITMOriginRetryTracker {
 	return &localMITMOriginRetryTracker{
-		failures: make(map[string]time.Time),
+		failures:  make(map[string]time.Time),
+		successes: make(map[string]map[string]time.Time),
 	}
 }
 
@@ -173,6 +176,61 @@ func (tracker *localMITMOriginRetryTracker) pruneLocked(now time.Time) {
 			delete(tracker.failures, key)
 		}
 	}
+	for key, sources := range tracker.successes {
+		for source, observedAt := range sources {
+			if now.Sub(observedAt) > localMITMOriginFallbackRetryWindow {
+				delete(sources, source)
+			}
+		}
+		if len(sources) == 0 {
+			delete(tracker.successes, key)
+		}
+	}
+}
+
+// recordSuccessfulRetry detects clients that silently reject the local MITM
+// certificate even though their TLS stack completes the handshake and receives
+// an apparently successful HTTP response. Requiring successful non-AI
+// responses on distinct connections avoids treating normal HTTP keep-alive
+// reuse or retryable transport failures as incompatibility evidence.
+func (tracker *localMITMOriginRetryTracker) recordSuccessfulRetry(
+	key string,
+	source string,
+	now time.Time,
+) bool {
+	if tracker == nil || key == "" || strings.TrimSpace(source) == "" {
+		return false
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if tracker.successes == nil {
+		tracker.successes = make(map[string]map[string]time.Time)
+	}
+	tracker.pruneLocked(now)
+	if len(tracker.successes) >= localMITMOriginFallbackMaxEntries {
+		oldestKey := ""
+		var oldest time.Time
+		for candidate, sources := range tracker.successes {
+			for _, observedAt := range sources {
+				if oldestKey == "" || observedAt.Before(oldest) {
+					oldestKey = candidate
+					oldest = observedAt
+				}
+			}
+		}
+		delete(tracker.successes, oldestKey)
+	}
+	sources := tracker.successes[key]
+	if sources == nil {
+		sources = make(map[string]time.Time)
+		tracker.successes[key] = sources
+	}
+	sources[strings.TrimSpace(source)] = now
+	if len(sources) < localMITMSuccessfulRetryThreshold {
+		return false
+	}
+	delete(tracker.successes, key)
+	return true
 }
 
 func (tracker *localMITMOriginRetryTracker) recordFailure(key string, now time.Time) {
@@ -1881,6 +1939,29 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 			})
 		}
 		return nil, true, err
+	}
+	if fallbackAttempt != nil &&
+		classification.Class == aitraffic.ClassNonAI &&
+		response != nil &&
+		response.StatusCode >= http.StatusOK &&
+		response.StatusCode < http.StatusMultipleChoices &&
+		p.localMITMOriginRetries.recordSuccessfulRetry(
+			fallbackAttempt.key,
+			meta.source,
+			time.Now(),
+		) {
+		if p.config.OriginTransportIncompatibleHandler != nil {
+			p.config.OriginTransportIncompatibleHandler(
+				host, meta.process, string(classification.Class),
+			)
+		}
+		log.Printf(
+			"local MITM dynamic transport fallback: non-AI client repeatedly reconnected and received successful responses to the same request; switching subsequent connections to raw transport for 2m host=%q method=%q path=%q process=%q",
+			host,
+			request.Method,
+			request.URL.Path,
+			meta.process.Executable,
+		)
 	}
 	if classification.Class == aitraffic.ClassAI &&
 		response != nil &&

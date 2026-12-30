@@ -165,11 +165,13 @@ func TestLocalMITMSuccessfulRepeatedRequestDoesNotDowngrade(t *testing.T) {
 		target: "api.openai.com:443", destination: "api.openai.com:443",
 		process: process,
 	}
-	for call := 0; call < 2; call++ {
+	const chatRequest = `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`
+	for call := 0; call < 3; call++ {
+		meta.source = "192.0.2.1:" + strconv.Itoa(50000+call)
 		request := httptest.NewRequest(
 			http.MethodPost,
-			"https://api.openai.com/v1/telemetry/events?seq=same",
-			strings.NewReader(`{"op":"query"}`),
+			"https://api.openai.com/v1/chat/completions",
+			strings.NewReader(chatRequest),
 		)
 		request.Host = "api.openai.com"
 		response, _, err := proxy.forwardLocalMITMRequest(request, "https", meta)
@@ -182,23 +184,6 @@ func TestLocalMITMSuccessfulRepeatedRequestDoesNotDowngrade(t *testing.T) {
 		_, _ = io.Copy(io.Discard, response.Body)
 		_ = response.Body.Close()
 	}
-	aiRequest := httptest.NewRequest(
-		http.MethodPost,
-		"https://api.openai.com/v1/chat/completions",
-		strings.NewReader(
-			`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`,
-		),
-	)
-	aiRequest.Host = "api.openai.com"
-	aiResponse, _, err := proxy.forwardLocalMITMRequest(aiRequest, "https", meta)
-	if err != nil {
-		t.Fatalf("same-host AI request failed: %v", err)
-	}
-	aiBody, _ := io.ReadAll(aiResponse.Body)
-	_ = aiResponse.Body.Close()
-	if aiResponse.StatusCode != http.StatusOK || string(aiBody) != "ok" {
-		t.Fatalf("same-host AI response = %d %q", aiResponse.StatusCode, aiBody)
-	}
 	if originCalls.Load() != 3 {
 		t.Fatalf("origin received %d requests, want 3 inspected requests", originCalls.Load())
 	}
@@ -206,7 +191,87 @@ func TestLocalMITMSuccessfulRepeatedRequestDoesNotDowngrade(t *testing.T) {
 		t.Fatalf("successful repeated requests triggered dynamic fallback %d times", handlerCalls)
 	}
 	if bypass.ShouldBypass(process, "api.openai.com") {
-		t.Fatal("successful repeated requests armed a raw-TLS bypass")
+		t.Fatal("successful repeated AI requests armed a raw-TLS bypass")
+	}
+}
+
+func TestLocalMITMSuccessfulNonAIReconnectsTriggerDynamicFallback(t *testing.T) {
+	var originCalls atomic.Int32
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(
+		writer http.ResponseWriter,
+		_ *http.Request,
+	) {
+		originCalls.Add(1)
+		writer.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(writer, "ok")
+	}))
+	defer origin.Close()
+
+	process := telemetry.ProcessInfo{
+		PID: 44, Name: "meeting", AppID: "com.example.meeting",
+		TeamID: "EXAMPLETEAM", Executable: "/Applications/ExampleMeeting.app/Contents/MacOS/ExampleMeeting",
+	}
+	bypass := transparent.NewCertificateBypass(time.Hour)
+	handlerCalls := 0
+	proxy := &Proxy{
+		config: Config{
+			OriginTransportIncompatibleHandler: func(host string, got telemetry.ProcessInfo, _ string) {
+				handlerCalls++
+				bypass.RecordDynamic(got, host, time.Minute)
+			},
+		},
+		directHTTPTransport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, origin.Listener.Addr().String())
+			},
+		},
+	}
+	proxy.localMITMOriginRetries = newLocalMITMOriginRetryTracker()
+	for call := 0; call < localMITMSuccessfulRetryThreshold; call++ {
+		meta := localMITMConnection{
+			target: "media.example.test:443", destination: "media.example.test:443",
+			source: "192.0.2.2:" + strconv.Itoa(51000+call), process: process,
+		}
+		request := httptest.NewRequest(
+			http.MethodPost,
+			"https://media.example.test/xcast_main/videoapp/",
+			strings.NewReader(`{"op":"query"}`),
+		)
+		request.Host = "media.example.test"
+		response, _, err := proxy.forwardLocalMITMRequest(request, "https", meta)
+		if err != nil {
+			t.Fatalf("request %d failed: %v", call+1, err)
+		}
+		if response == nil || response.StatusCode != http.StatusOK {
+			t.Fatalf("request %d response = %#v", call+1, response)
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+		if call+1 < localMITMSuccessfulRetryThreshold {
+			if handlerCalls != 0 || bypass.ShouldBypass(process, "media.example.test") {
+				t.Fatalf("request %d downgraded before enough reconnect evidence", call+1)
+			}
+		}
+	}
+	if originCalls.Load() != localMITMSuccessfulRetryThreshold {
+		t.Fatalf("origin received %d requests, want %d", originCalls.Load(), localMITMSuccessfulRetryThreshold)
+	}
+	if handlerCalls != 1 {
+		t.Fatalf("dynamic fallback handler calls = %d, want 1", handlerCalls)
+	}
+	if !bypass.ShouldBypass(process, "media.example.test") {
+		t.Fatal("non-AI reconnect evidence did not arm the scoped dynamic bypass")
+	}
+	if bypass.ShouldBypass(process, "other.example.test") {
+		t.Fatal("dynamic bypass leaked to another host")
+	}
+	otherApp := telemetry.ProcessInfo{
+		PID: 45, Name: "other", AppID: "com.example.other",
+		Executable: "/Applications/Other.app/Contents/MacOS/Other",
+	}
+	if bypass.ShouldBypass(otherApp, "media.example.test") {
+		t.Fatal("dynamic bypass leaked to another application")
 	}
 }
 
@@ -395,6 +460,32 @@ func TestLocalMITMOriginFailureBodyRecordsIntegrityErrorsOnly(t *testing.T) {
 	}
 	if observed != 1 {
 		t.Fatalf("incomplete response recorded %d failures, want 1", observed)
+	}
+}
+
+func TestLocalMITMSuccessfulRetryTrackerRequiresDistinctFreshConnections(t *testing.T) {
+	tracker := newLocalMITMOriginRetryTracker()
+	now := time.Unix(1000, 0)
+	for attempt := 0; attempt < 5; attempt++ {
+		if tracker.recordSuccessfulRetry("key", "192.0.2.1:50000", now) {
+			t.Fatal("repeated requests on one client connection created fallback evidence")
+		}
+	}
+	if tracker.recordSuccessfulRetry("key", "192.0.2.1:50001", now) {
+		t.Fatal("two client connections were enough to create fallback evidence")
+	}
+	if !tracker.recordSuccessfulRetry("key", "192.0.2.1:50002", now) {
+		t.Fatal("three distinct successful client connections did not create fallback evidence")
+	}
+	if tracker.recordSuccessfulRetry("fresh", "192.0.2.1:50003", now) {
+		t.Fatal("first connection for fresh evidence created fallback")
+	}
+	if tracker.recordSuccessfulRetry(
+		"fresh",
+		"192.0.2.1:50004",
+		now.Add(localMITMOriginFallbackRetryWindow+time.Second),
+	) {
+		t.Fatal("evidence older than the retry window was reused")
 	}
 }
 
