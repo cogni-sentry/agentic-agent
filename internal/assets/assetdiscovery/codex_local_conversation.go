@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -35,13 +37,23 @@ func (codexLocalConversationAdapter) Discover(
 	ctx context.Context,
 	homes []string,
 ) []localConversationRecord {
+	records, _ := (codexLocalConversationAdapter{}).DiscoverWithIssues(ctx, homes)
+	return records
+}
+
+func (codexLocalConversationAdapter) DiscoverWithIssues(
+	ctx context.Context,
+	homes []string,
+) ([]localConversationRecord, []localConversationIssue) {
 	var records []localConversationRecord
+	collector := newLocalConversationIssueCollector(codexLocalConversationKind)
 	for _, home := range homes {
 		if ctx.Err() != nil {
+			collector.addError(home, "scan Codex local conversations", ctx.Err())
 			break
 		}
-		for _, path := range discoverCodexSessionFiles(home) {
-			parsed, ok := parseCodexSessionFile(ctx, path)
+		for _, path := range discoverCodexSessionFilesWithIssues(ctx, home, collector) {
+			parsed, ok := parseCodexSessionFileWithIssues(ctx, path, collector)
 			if !ok {
 				continue
 			}
@@ -62,7 +74,7 @@ func (codexLocalConversationAdapter) Discover(
 			})
 		}
 	}
-	return records
+	return records, collector.issues
 }
 
 type codexLocalConversationResult struct {
@@ -150,6 +162,16 @@ func appendCodexMessage(
 }
 
 func discoverCodexSessionFiles(home string) []string {
+	return discoverCodexSessionFilesWithIssues(
+		context.Background(), home, nil,
+	)
+}
+
+func discoverCodexSessionFilesWithIssues(
+	ctx context.Context,
+	home string,
+	collector *localConversationIssueCollector,
+) []string {
 	type candidate struct {
 		path    string
 		size    int64
@@ -161,12 +183,32 @@ func discoverCodexSessionFiles(home string) []string {
 		filepath.Join(home, ".codex", "archived_sessions"),
 	} {
 		info, err := os.Stat(root)
-		if err != nil || !info.IsDir() {
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			collector.addError(root, "stat Codex session root", err)
+			continue
+		}
+		if !info.IsDir() {
+			collector.add(root, "partial", "Codex session root is not a directory")
 			continue
 		}
 		const maxDepth = 6
-		_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		walkErr := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+			if ctx.Err() != nil {
+				collector.addError(root, "scan Codex session root", ctx.Err())
+				return ctx.Err()
+			}
 			if walkErr != nil {
+				collector.addError(path, "walk Codex session root", walkErr)
+				if entry != nil && entry.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if entry == nil {
+				collector.add(path, "partial", "Codex session walk returned no directory entry")
 				return nil
 			}
 			if entry.IsDir() {
@@ -175,6 +217,7 @@ func discoverCodexSessionFiles(home string) []string {
 					len(strings.FieldsFunc(relative, func(r rune) bool {
 						return r == '/' || r == '\\'
 					})) > maxDepth {
+					collector.add(path, "partial", "Codex session directory exceeds maximum scan depth")
 					return filepath.SkipDir
 				}
 				return nil
@@ -184,8 +227,15 @@ func discoverCodexSessionFiles(home string) []string {
 				return nil
 			}
 			fileInfo, err := entry.Info()
-			if err != nil || !fileInfo.Mode().IsRegular() ||
-				fileInfo.Size() <= 0 || fileInfo.Size() > maxCodexSessionFileBytes {
+			if err != nil {
+				collector.addError(path, "inspect Codex session file", err)
+				return nil
+			}
+			if !fileInfo.Mode().IsRegular() || fileInfo.Size() <= 0 {
+				return nil
+			}
+			if fileInfo.Size() > maxCodexSessionFileBytes {
+				collector.add(path, "partial", "Codex session file exceeds maximum readable size")
 				return nil
 			}
 			candidates = append(candidates, candidate{
@@ -193,6 +243,9 @@ func discoverCodexSessionFiles(home string) []string {
 			})
 			return nil
 		})
+		if walkErr != nil && !errors.Is(walkErr, context.Canceled) {
+			collector.addError(root, "walk Codex session root", walkErr)
+		}
 	}
 	sort.SliceStable(candidates, func(left, right int) bool {
 		if !candidates[left].modTime.Equal(candidates[right].modTime) {
@@ -203,8 +256,20 @@ func discoverCodexSessionFiles(home string) []string {
 	result := make([]string, 0, min(len(candidates), maxCodexSessionFiles))
 	var total int64
 	for _, candidate := range candidates {
-		if len(result) >= maxCodexSessionFiles ||
-			total+candidate.size > maxCodexSessionTotalBytes {
+		if len(result) >= maxCodexSessionFiles {
+			collector.add(
+				candidate.path,
+				"partial",
+				"Codex session file-count budget omitted additional transcripts",
+			)
+			break
+		}
+		if total+candidate.size > maxCodexSessionTotalBytes {
+			collector.add(
+				candidate.path,
+				"partial",
+				"Codex session byte budget omitted additional transcripts",
+			)
 			break
 		}
 		total += candidate.size
@@ -217,13 +282,23 @@ func parseCodexSessionFile(
 	ctx context.Context,
 	path string,
 ) (codexLocalConversationResult, bool) {
+	return parseCodexSessionFileWithIssues(ctx, path, nil)
+}
+
+func parseCodexSessionFileWithIssues(
+	ctx context.Context,
+	path string,
+	collector *localConversationIssueCollector,
+) (codexLocalConversationResult, bool) {
 	file, err := os.Open(path)
 	if err != nil {
+		collector.addError(path, "open Codex session file", err)
 		return codexLocalConversationResult{}, false
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
+		collector.addError(path, "stat Codex session file", err)
 		return codexLocalConversationResult{}, false
 	}
 	scanner := bufio.NewScanner(file)
@@ -238,9 +313,11 @@ func parseCodexSessionFile(
 	}
 	turns := make(map[string]bool)
 	lineNumber := 0
+	invalidLines := 0
 	for scanner.Scan() {
 		lineNumber++
 		if lineNumber%256 == 0 && ctx.Err() != nil {
+			collector.addError(path, "scan Codex session file", ctx.Err())
 			return codexLocalConversationResult{}, false
 		}
 		line := bytes.TrimSpace(scanner.Bytes())
@@ -249,6 +326,7 @@ func parseCodexSessionFile(
 		}
 		var event codexLogEvent
 		if json.Unmarshal(line, &event) != nil {
+			invalidLines++
 			continue
 		}
 		timestamp := parseCodexTimestamp(event.Timestamp)
@@ -289,6 +367,16 @@ func parseCodexSessionFile(
 		case "response_item":
 			parseCodexResponseItem(builder, event.Payload)
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		collector.addError(path, "read Codex session file", err)
+	}
+	if invalidLines > 0 {
+		collector.add(
+			path,
+			"partial",
+			fmt.Sprintf("Codex session file contained %d malformed JSON lines", invalidLines),
+		)
 	}
 	if session.ID == "" || len(builder.visibleMessages) == 0 {
 		return codexLocalConversationResult{}, false

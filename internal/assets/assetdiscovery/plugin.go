@@ -31,28 +31,29 @@ const (
 )
 
 type Plugin struct {
-	client             *assetplugin.Plugin
-	clients            map[string]*assetplugin.Plugin
-	mu                 sync.RWMutex
-	scanMu             sync.Mutex
-	skillFilesMu       sync.Mutex
-	skillFiles         map[string][]telemetry.AssetSkillFile
-	report             assets.Report
-	homeDir            string
-	homeDirs           []string
-	homeOnly           bool
-	platformRoots      map[string]string
-	assetAPIPaths      []string
-	lowImpact          bool
-	dedicatedCPUBudget bool
-	cpuBudgetPercent   float64
-	disableCPUPacing   bool
-	cpuPacer           func(context.Context)
-	forcePrivileged    bool
-	deepSeekSessions   map[string][]telemetry.AssetLocalSession
-	deepSeekBundles    map[string][]string
-	localConversations map[string][]localConversationRecord
-	localRefreshAt     time.Time
+	client                  *assetplugin.Plugin
+	clients                 map[string]*assetplugin.Plugin
+	mu                      sync.RWMutex
+	scanMu                  sync.Mutex
+	skillFilesMu            sync.Mutex
+	skillFiles              map[string][]telemetry.AssetSkillFile
+	report                  assets.Report
+	homeDir                 string
+	homeDirs                []string
+	homeOnly                bool
+	platformRoots           map[string]string
+	assetAPIPaths           []string
+	lowImpact               bool
+	dedicatedCPUBudget      bool
+	cpuBudgetPercent        float64
+	disableCPUPacing        bool
+	cpuPacer                func(context.Context)
+	forcePrivileged         bool
+	deepSeekSessions        map[string][]telemetry.AssetLocalSession
+	deepSeekBundles         map[string][]string
+	localConversations      map[string][]localConversationRecord
+	localConversationIssues []localConversationIssue
+	localRefreshAt          time.Time
 }
 
 func New() *Plugin {
@@ -201,24 +202,86 @@ func (plugin *Plugin) LocalConversationSnapshots() []assets.LocalConversationSna
 			"\x00" + result[right].AppID + "\x00" + result[right].SessionID
 		return leftKey < rightKey
 	})
-	bounded := make([]assets.LocalConversationSnapshot, 0, len(result))
+	return boundLocalConversationSnapshots(
+		result, maxLocalConversationSnapshotTransferBytes,
+	)
+}
+
+func boundLocalConversationSnapshots(
+	snapshots []assets.LocalConversationSnapshot,
+	limit int,
+) []assets.LocalConversationSnapshot {
+	if limit <= 0 {
+		return nil
+	}
+	bounded := make([]assets.LocalConversationSnapshot, 0, len(snapshots))
 	transferBytes := 0
-	for _, snapshot := range result {
-		size := 256
-		for _, message := range snapshot.Messages {
-			size += len(message.Role) + len(message.Content)
-			for _, call := range message.ToolCalls {
-				size += len(call)
-			}
+	for _, snapshot := range snapshots {
+		size := localConversationSnapshotTransferSize(snapshot)
+		if size > limit {
+			// Preserve the stable row identity but discard an unbounded
+			// transcript before crossing the parent/child IPC contract.
+			snapshot.Messages = nil
+			snapshot.Truncated = true
+			size = localConversationSnapshotTransferSize(snapshot)
 		}
-		if len(bounded) > 0 &&
-			transferBytes+size > maxLocalConversationSnapshotTransferBytes {
+		if transferBytes+size > limit {
 			break
 		}
 		transferBytes += size
 		bounded = append(bounded, snapshot)
 	}
 	return bounded
+}
+
+func localConversationJSONStringSize(value string) int {
+	if value == "" {
+		return 0
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return len(value)
+	}
+	return len(encoded)
+}
+
+func localConversationSnapshotTransferSize(
+	snapshot assets.LocalConversationSnapshot,
+) int {
+	// Fixed slack covers JSON field names, punctuation, timestamps, booleans,
+	// and numeric fields. Every variable string is measured as its encoded JSON
+	// form so escaping cannot hide a large transfer.
+	size := 512
+	size += localConversationJSONStringSize(snapshot.Home)
+	size += localConversationJSONStringSize(snapshot.Source)
+	size += localConversationJSONStringSize(snapshot.CaptureSource)
+	size += localConversationJSONStringSize(snapshot.AppID)
+	size += localConversationJSONStringSize(snapshot.AppName)
+	size += localConversationJSONStringSize(snapshot.Provider)
+	size += localConversationJSONStringSize(snapshot.TargetHost)
+	size += localConversationJSONStringSize(snapshot.Protocol)
+	size += localConversationJSONStringSize(snapshot.SessionID)
+	size += localConversationJSONStringSize(snapshot.Model)
+	size += localConversationJSONStringSize(snapshot.Title)
+	size += localConversationJSONStringSize(snapshot.Workspace)
+	for _, message := range snapshot.Messages {
+		size += 128
+		size += localConversationJSONStringSize(message.Role)
+		size += localConversationJSONStringSize(message.Event)
+		size += localConversationJSONStringSize(message.Content)
+		size += localConversationJSONStringSize(message.ToolName)
+		size += localConversationJSONStringSize(message.ToolUseID)
+		for _, call := range message.ToolCalls {
+			size += localConversationJSONStringSize(call)
+		}
+		for _, detail := range message.ToolCallDetails {
+			size += 64
+			size += localConversationJSONStringSize(detail.ID)
+			size += localConversationJSONStringSize(detail.Name)
+			size += localConversationJSONStringSize(detail.Arguments)
+		}
+	}
+	return size
 }
 
 // RefreshLocalConversations updates only the bounded application transcript
@@ -243,10 +306,13 @@ func (plugin *Plugin) RefreshLocalConversations(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	conversations := discoverMonitoredLocalConversationHistory(ctx, homes)
+	conversations, issues := discoverMonitoredLocalConversationHistoryWithIssues(ctx, homes)
 	plugin.paceCPU(ctx)
 	plugin.mu.Lock()
 	plugin.localConversations = conversations
+	plugin.localConversationIssues = append(
+		plugin.localConversationIssues[:0], issues...,
+	)
 	plugin.localRefreshAt = time.Now()
 	plugin.mu.Unlock()
 	return plugin.LocalConversationSnapshots(), nil
@@ -286,14 +352,17 @@ func (plugin *Plugin) Scan(ctx context.Context, mode assets.ScanMode) ([]telemet
 		// milliseconds. Run them before the broad filesystem/application walk
 		// so a long or timed-out asset scan cannot suppress newly observed
 		// certificate-pinned conversations.
-		discover := discoverLocalConversationHistory
+		discover := discoverLocalConversationHistoryWithIssues
 		if mode == assets.ScanProcesses {
-			discover = discoverMonitoredLocalConversationHistory
+			discover = discoverMonitoredLocalConversationHistoryWithIssues
 		}
-		conversations := discover(ctx, homes)
+		conversations, issues := discover(ctx, homes)
 		plugin.paceCPU(ctx)
 		plugin.mu.Lock()
 		plugin.localConversations = conversations
+		plugin.localConversationIssues = append(
+			plugin.localConversationIssues[:0], issues...,
+		)
 		plugin.localRefreshAt = time.Now()
 		plugin.mu.Unlock()
 	}
@@ -1176,6 +1245,17 @@ func (plugin *Plugin) LastReport() assets.Report {
 			Issues:       append([]telemetry.AssetScanIssue(nil), plugin.report.Coverage.Issues...),
 			OutOfScope:   append([]string(nil), plugin.report.Coverage.OutOfScope...),
 		},
+	}
+	for _, issue := range plugin.localConversationIssues {
+		report.Coverage.Issues = append(report.Coverage.Issues, telemetry.AssetScanIssue{
+			Surface: issue.Surface,
+			Path:    issue.Path,
+			Status:  issue.Status,
+			Reason:  issue.Reason,
+		})
+	}
+	if len(plugin.localConversationIssues) > 0 {
+		report.Coverage.Complete = false
 	}
 	for _, item := range plugin.report.ReviewQueue {
 		item.Signals = append([]string(nil), item.Signals...)

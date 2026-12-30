@@ -22,12 +22,26 @@ func (deepSeekHarnessLocalConversationAdapter) Discover(
 	ctx context.Context,
 	homes []string,
 ) []localConversationRecord {
+	records, _ := (deepSeekHarnessLocalConversationAdapter{}).DiscoverWithIssues(
+		ctx, homes,
+	)
+	return records
+}
+
+func (deepSeekHarnessLocalConversationAdapter) DiscoverWithIssues(
+	ctx context.Context,
+	homes []string,
+) ([]localConversationRecord, []localConversationIssue) {
 	var records []localConversationRecord
+	collector := newLocalConversationIssueCollector(deepSeekLocalConversationKind)
 	for _, home := range homes {
 		if ctx.Err() != nil {
+			collector.addError(home, "scan DeepSeek Harness local conversations", ctx.Err())
 			break
 		}
-		for _, parsed := range discoverDeepSeekConversationResults(ctx, home) {
+		parsedResults, issues := discoverDeepSeekConversationResultsWithIssues(ctx, home)
+		collector.issues = append(collector.issues, issues...)
+		for _, parsed := range parsedResults {
 			records = append(records, localConversationRecord{
 				Home:       home,
 				AppID:      deepSeekAppID,
@@ -45,7 +59,7 @@ func (deepSeekHarnessLocalConversationAdapter) Discover(
 			})
 		}
 	}
-	return records
+	return records, collector.issues
 }
 
 type deepSeekLocalConversationResult struct {

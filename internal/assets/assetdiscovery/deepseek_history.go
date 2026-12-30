@@ -117,16 +117,29 @@ func discoverDeepSeekConversationResults(
 	ctx context.Context,
 	home string,
 ) []deepSeekLocalConversationResult {
+	results, _ := discoverDeepSeekConversationResultsWithIssues(ctx, home)
+	return results
+}
+
+func discoverDeepSeekConversationResultsWithIssues(
+	ctx context.Context,
+	home string,
+) ([]deepSeekLocalConversationResult, []localConversationIssue) {
+	collector := newLocalConversationIssueCollector(deepSeekLocalConversationKind)
 	root := filepath.Join(home, ".dsh", "sessions")
 	projects, err := os.ReadDir(root)
 	if err != nil {
-		return nil
+		if !errors.Is(err, os.ErrNotExist) {
+			collector.addError(root, "read DeepSeek session root", err)
+		}
+		return nil, collector.issues
 	}
 	byID := make(map[string]deepSeekLocalConversationResult)
 	filesRead := 0
 	decodedBytes := int64(0)
 	for _, project := range projects {
-		if filesRead >= maxDeepSeekSessionFiles || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			collector.addError(root, "scan DeepSeek session root", ctx.Err())
 			break
 		}
 		if !project.IsDir() {
@@ -135,10 +148,12 @@ func discoverDeepSeekConversationResults(
 		projectPath := filepath.Join(root, project.Name())
 		entries, readErr := os.ReadDir(projectPath)
 		if readErr != nil {
+			collector.addError(projectPath, "read DeepSeek project directory", readErr)
 			continue
 		}
 		for _, entry := range entries {
-			if filesRead >= maxDeepSeekSessionFiles || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				collector.addError(projectPath, "scan DeepSeek project directory", ctx.Err())
 				break
 			}
 			if !entry.IsDir() {
@@ -147,20 +162,50 @@ func discoverDeepSeekConversationResults(
 			sessionDir := filepath.Join(projectPath, entry.Name())
 			path := filepath.Join(sessionDir, "session.v4.jsonl.zstd")
 			info, statErr := os.Lstat(path)
-			if statErr != nil || !info.Mode().IsRegular() ||
-				info.Size() <= 0 || info.Size() > maxDeepSeekSessionFileBytes {
+			if errors.Is(statErr, os.ErrNotExist) {
 				continue
+			}
+			if statErr != nil {
+				collector.addError(path, "inspect DeepSeek session file", statErr)
+				continue
+			}
+			if !info.Mode().IsRegular() || info.Size() <= 0 {
+				continue
+			}
+			if info.Size() > maxDeepSeekSessionFileBytes {
+				collector.add(path, "partial", "DeepSeek Harness session file exceeds maximum compressed size")
+				continue
+			}
+			if filesRead >= maxDeepSeekSessionFiles {
+				collector.add(
+					path,
+					"partial",
+					"DeepSeek Harness session file-count budget omitted additional transcripts",
+				)
+				break
 			}
 			filesRead++
 			remaining := maxDeepSeekSessionBytes - decodedBytes
 			if remaining <= 0 {
+				collector.add(
+					path,
+					"partial",
+					"DeepSeek Harness decoded-byte budget omitted additional transcripts",
+				)
 				break
 			}
-			parsed, decoded, parseErr := parseDeepSeekSessionFile(
+			parsed, decoded, parseErr, coverageErr := parseDeepSeekSessionFile(
 				ctx, path, strings.TrimPrefix(entry.Name(), "session-"), info.ModTime().UTC(), remaining,
 			)
 			decodedBytes += decoded
-			if parseErr != nil || parsed.Session.ID == "" ||
+			if parseErr != nil {
+				collector.addError(path, "parse DeepSeek session file", parseErr)
+				continue
+			}
+			if coverageErr != nil {
+				collector.addError(path, "inspect DeepSeek session content", coverageErr)
+			}
+			if parsed.Session.ID == "" ||
 				parsed.Session.Content == nil || len(parsed.Session.Content.Messages) == 0 {
 				continue
 			}
@@ -186,9 +231,14 @@ func discoverDeepSeekConversationResults(
 		return result[left].Session.ID < result[right].Session.ID
 	})
 	if len(result) > maxDeepSeekSessionsPerApp {
+		collector.add(
+			root,
+			"partial",
+			"DeepSeek Harness session cap omitted older transcripts",
+		)
 		result = result[:maxDeepSeekSessionsPerApp]
 	}
-	return result
+	return result, collector.issues
 }
 
 func parseDeepSeekSessionFile(
@@ -196,10 +246,15 @@ func parseDeepSeekSessionFile(
 	path, fallbackID string,
 	fallbackTime time.Time,
 	maxDecodedBytes int64,
-) (deepSeekLocalConversationResult, int64, error) {
+) (
+	deepSeekLocalConversationResult,
+	int64,
+	error,
+	error,
+) {
 	file, err := os.Open(path)
 	if err != nil {
-		return deepSeekLocalConversationResult{}, 0, err
+		return deepSeekLocalConversationResult{}, 0, err, nil
 	}
 	defer file.Close()
 	decoder, err := zstd.NewReader(
@@ -208,7 +263,7 @@ func parseDeepSeekSessionFile(
 		zstd.WithDecoderMaxMemory(uint64(maxDeepSeekSessionBytes)+1),
 	)
 	if err != nil {
-		return deepSeekLocalConversationResult{}, 0, err
+		return deepSeekLocalConversationResult{}, 0, err, nil
 	}
 	defer decoder.Close()
 	limited := &io.LimitedReader{R: decoder, N: maxDecodedBytes}
@@ -221,7 +276,7 @@ func parseDeepSeekSessionFile(
 	for scanner.Scan() {
 		lines++
 		if lines%256 == 0 && ctx.Err() != nil {
-			return deepSeekLocalConversationResult{}, limited.N, ctx.Err()
+			return deepSeekLocalConversationResult{}, limited.N, ctx.Err(), nil
 		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -278,9 +333,11 @@ func parseDeepSeekSessionFile(
 	}
 	decoded := maxDecodedBytes - limited.N
 	scanErr := scanner.Err()
+	coverageErr := error(nil)
 	if scanErr != nil && !errors.Is(scanErr, io.EOF) && decoded > 0 {
 		// A line can exceed the metadata budget. Earlier session/header and
 		// accounting events are still valid metadata, so retain them.
+		coverageErr = scanErr
 		scanErr = nil
 	}
 	session.CreatedAt = deepSeekEventTime(createdMS)
@@ -313,7 +370,7 @@ func parseDeepSeekSessionFile(
 		Analysis:          analysis,
 		AnalysisTruncated: analysisTruncated,
 		EvidencePath:      path,
-	}, decoded, scanErr
+	}, decoded, scanErr, coverageErr
 }
 
 func deepSeekEventTime(milliseconds int64) time.Time {

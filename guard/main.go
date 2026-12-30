@@ -668,11 +668,13 @@ func runDaemon(arguments []string) error {
 				process.Executable,
 			)
 		},
-		OriginTransportIncompatibleHandler: func(target string, process telemetry.ProcessInfo) {
+		OriginTransportIncompatibleHandler: func(target string, process telemetry.ProcessInfo, trafficClass string) {
 			certificateBypass.RecordDynamic(process, target, 2*time.Minute)
-			recordOriginTransportIncompatible(telemetryStore, target, process)
+			recordOriginTransportIncompatible(
+				telemetryStore, target, process, trafficClass,
+			)
 			log.Printf(
-				"client repeated identical request; dynamically switching this app and target to raw transport for subsequent connections target=%q process=%q lease=2m",
+				"client retried an identical request after a proxied transport failure; dynamically switching this app and target to raw transport for subsequent connections target=%q process=%q lease=2m",
 				target,
 				process.Executable,
 			)
@@ -1218,9 +1220,14 @@ func recordOriginTransportIncompatible(
 	store *telemetry.Store,
 	target string,
 	process telemetry.ProcessInfo,
+	trafficClass string,
 ) {
 	if store == nil {
 		return
+	}
+	trafficClass = strings.ToLower(strings.TrimSpace(trafficClass))
+	if trafficClass != "ai" {
+		trafficClass = "non_ai"
 	}
 	identity := telemetry.ApplicationIdentity(process)
 	id := flowid.NewFallback()
@@ -1230,10 +1237,10 @@ func recordOriginTransportIncompatible(
 	})
 	store.SetClassification(
 		id,
-		"non_ai",
+		trafficClass,
 		"confirmed",
-		"客户端重复发送相同请求，证明代理结果不兼容；已动态切换到临时直连，租约到期后自动恢复代理检查",
-		[]string{"client repeated an identical non-idempotent request"},
+		"客户端在代理出现传输协议或响应完整性错误后重试了相同请求；已动态切换到临时直连，租约到期后自动恢复代理检查",
+		[]string{"proxied transport or response-integrity failure followed by an identical client retry"},
 		"local_direct",
 	)
 	store.End(id, telemetry.EndOptions{State: "closed", Route: "local_direct"})

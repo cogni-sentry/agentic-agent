@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -32,7 +33,17 @@ func (doubaoLocalConversationAdapter) Discover(
 	ctx context.Context,
 	homes []string,
 ) []localConversationRecord {
-	return (doubaoLocalConversationAdapter{}).discoverForOS(ctx, homes, runtime.GOOS)
+	records, _ := (doubaoLocalConversationAdapter{}).DiscoverWithIssues(ctx, homes)
+	return records
+}
+
+func (doubaoLocalConversationAdapter) DiscoverWithIssues(
+	ctx context.Context,
+	homes []string,
+) ([]localConversationRecord, []localConversationIssue) {
+	return (doubaoLocalConversationAdapter{}).discoverForOSWithIssues(
+		ctx, homes, runtime.GOOS,
+	)
 }
 
 func (doubaoLocalConversationAdapter) discoverForOS(
@@ -40,18 +51,37 @@ func (doubaoLocalConversationAdapter) discoverForOS(
 	homes []string,
 	goos string,
 ) []localConversationRecord {
+	records, _ := (doubaoLocalConversationAdapter{}).discoverForOSWithIssues(
+		ctx, homes, goos,
+	)
+	return records
+}
+
+func (doubaoLocalConversationAdapter) discoverForOSWithIssues(
+	ctx context.Context,
+	homes []string,
+	goos string,
+) ([]localConversationRecord, []localConversationIssue) {
 	var records []localConversationRecord
+	coverage := newLocalConversationIssueCollector(doubaoLocalConversationKind)
 	for _, home := range homes {
 		if ctx.Err() != nil {
+			coverage.addError(home, "scan Doubao local conversations", ctx.Err())
 			break
 		}
-		for _, directory := range discoverDoubaoIndexedDBDirectories(home, goos) {
-			collector := newDoubaoLocalConversationCollector()
+		for _, directory := range discoverDoubaoIndexedDBDirectoriesWithIssues(
+			ctx, home, goos, coverage,
+		) {
+			doubaoCollector := newDoubaoLocalConversationCollector()
 			// A live Chromium database can have a partial final WAL record.
 			// scanChromiumIndexedDB keeps every complete record it could read
 			// and still returns already observed messages with a diagnostic.
-			_ = scanChromiumIndexedDB(ctx, directory, collector.observe)
-			for _, parsed := range collector.sessions() {
+			if scanErr := scanChromiumIndexedDB(
+				ctx, directory, doubaoCollector.observe,
+			); scanErr != nil {
+				coverage.addError(directory, "scan Doubao IndexedDB transcript", scanErr)
+			}
+			for _, parsed := range doubaoCollector.sessions() {
 				records = append(records, localConversationRecord{
 					Home:       home,
 					AppID:      doubaoAppID,
@@ -70,21 +100,42 @@ func (doubaoLocalConversationAdapter) discoverForOS(
 			}
 		}
 	}
-	return records
+	return records, coverage.issues
 }
 
 func discoverDoubaoIndexedDBDirectories(
 	home string,
 	goos string,
 ) []string {
+	return discoverDoubaoIndexedDBDirectoriesWithIssues(
+		context.Background(), home, goos, nil,
+	)
+}
+
+func discoverDoubaoIndexedDBDirectoriesWithIssues(
+	ctx context.Context,
+	home string,
+	goos string,
+	collector *localConversationIssueCollector,
+) []string {
 	seen := make(map[string]bool)
 	var result []string
 	for _, root := range doubaoDataRootsForOS(home, goos) {
 		info, err := os.Stat(root)
-		if err != nil || !info.IsDir() {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		for _, directory := range findChromiumIndexedDBDirectories(root) {
+		if err != nil {
+			collector.addError(root, "stat Doubao data root", err)
+			continue
+		}
+		if !info.IsDir() {
+			collector.add(root, "partial", "Doubao data root is not a directory")
+			continue
+		}
+		for _, directory := range findChromiumIndexedDBDirectories(
+			ctx, root, collector,
+		) {
 			key := strings.ToLower(filepath.Clean(directory))
 			if seen[key] {
 				continue
@@ -152,18 +203,32 @@ func doubaoDataRootsForOS(home, goos string) []string {
 	return result
 }
 
-func findChromiumIndexedDBDirectories(root string) []string {
+func findChromiumIndexedDBDirectories(
+	ctx context.Context,
+	root string,
+	collector *localConversationIssueCollector,
+) []string {
 	const maxDepth = 8
 	var result []string
-	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			collector.addError(root, "scan Doubao data root", ctx.Err())
+			return ctx.Err()
+		}
 		if err != nil {
+			collector.addError(path, "walk Doubao data root", err)
 			if entry != nil && entry.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
+		if entry == nil {
+			collector.add(path, "partial", "Doubao walk returned no directory entry")
+			return nil
+		}
 		relative, relativeErr := filepath.Rel(root, path)
 		if relativeErr != nil {
+			collector.addError(path, "resolve Doubao data path", relativeErr)
 			return nil
 		}
 		depth := 0
@@ -173,6 +238,7 @@ func findChromiumIndexedDBDirectories(root string) []string {
 			}))
 		}
 		if entry.IsDir() && depth > maxDepth {
+			collector.add(path, "partial", "Doubao data directory exceeds maximum scan depth")
 			return filepath.SkipDir
 		}
 		if entry.IsDir() &&
@@ -186,6 +252,9 @@ func findChromiumIndexedDBDirectories(root string) []string {
 		}
 		return nil
 	})
+	if walkErr != nil && !errors.Is(walkErr, context.Canceled) {
+		collector.addError(root, "walk Doubao data root", walkErr)
+	}
 	return result
 }
 

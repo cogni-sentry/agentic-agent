@@ -160,11 +160,12 @@ type Config struct {
 	// original TLS connection cannot be replayed after termination, so Guard
 	// learns to preserve raw TLS for later connections from the same process.
 	OriginTLSIncompatibleHandler func(target string, process telemetry.ProcessInfo)
-	// OriginTransportIncompatibleHandler is called when a client repeats the
-	// same non-idempotent request, proving that the proxied response was not
-	// acceptable to it. Guard adds a short runtime-only fallback for the same
-	// application and target, then resumes proxy inspection after the lease.
-	OriginTransportIncompatibleHandler func(target string, process telemetry.ProcessInfo)
+	// OriginTransportIncompatibleHandler is called when a client retries the
+	// exact same request after Guard observed a protocol or response-integrity
+	// failure. Successful repeated requests are not incompatibility evidence.
+	// Guard adds a short runtime-only fallback for the same application and
+	// target, then resumes proxy inspection after the lease.
+	OriginTransportIncompatibleHandler func(target string, process telemetry.ProcessInfo, trafficClass string)
 	// CertificateAcceptedHandler releases concurrent connections waiting for
 	// the first MITM handshake to prove whether a client accepts the local CA.
 	CertificateAcceptedHandler func(target string, process telemetry.ProcessInfo)

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -36,7 +37,15 @@ func (workBuddyLocalConversationAdapter) Discover(
 	ctx context.Context,
 	homes []string,
 ) []localConversationRecord {
-	return (workBuddyLocalConversationAdapter{}).discoverForOS(
+	records, _ := (workBuddyLocalConversationAdapter{}).DiscoverWithIssues(ctx, homes)
+	return records
+}
+
+func (workBuddyLocalConversationAdapter) DiscoverWithIssues(
+	ctx context.Context,
+	homes []string,
+) ([]localConversationRecord, []localConversationIssue) {
+	return (workBuddyLocalConversationAdapter{}).discoverForOSWithIssues(
 		ctx, homes, runtime.GOOS,
 	)
 }
@@ -46,23 +55,52 @@ func (workBuddyLocalConversationAdapter) discoverForOS(
 	homes []string,
 	goos string,
 ) []localConversationRecord {
+	records, _ := (workBuddyLocalConversationAdapter{}).discoverForOSWithIssues(
+		ctx, homes, goos,
+	)
+	return records
+}
+
+func (workBuddyLocalConversationAdapter) discoverForOSWithIssues(
+	ctx context.Context,
+	homes []string,
+	goos string,
+) ([]localConversationRecord, []localConversationIssue) {
 	var records []localConversationRecord
+	collector := newLocalConversationIssueCollector(workBuddyLocalConversationKind)
 	for _, home := range homes {
 		if ctx.Err() != nil {
+			collector.addError(home, "scan WorkBuddy local conversations", ctx.Err())
 			break
 		}
-		files, _ := discoverWorkBuddySessionFiles(ctx, home, goos)
+		files, _ := discoverWorkBuddySessionFilesWithIssues(
+			ctx, home, goos, collector,
+		)
 		if len(files) > maxWorkBuddySessionFiles {
+			collector.add(
+				home,
+				"partial",
+				fmt.Sprintf("WorkBuddy session file-count budget retained %d and omitted %d", maxWorkBuddySessionFiles, len(files)-maxWorkBuddySessionFiles),
+			)
 			files = files[:maxWorkBuddySessionFiles]
 		}
 		readBytes := int64(0)
 		for _, path := range files {
-			if ctx.Err() != nil || readBytes >= maxWorkBuddySessionTotalBytes {
+			if ctx.Err() != nil {
+				collector.addError(home, "scan WorkBuddy sessions", ctx.Err())
+				break
+			}
+			if readBytes >= maxWorkBuddySessionTotalBytes {
+				collector.add(
+					path,
+					"partial",
+					"WorkBuddy session byte budget omitted additional transcripts",
+				)
 				break
 			}
 			remaining := maxWorkBuddySessionTotalBytes - readBytes
-			parsed, read, ok := parseWorkBuddySessionFile(
-				ctx, path, remaining,
+			parsed, read, ok := parseWorkBuddySessionFileWithIssues(
+				ctx, path, remaining, collector,
 			)
 			readBytes += read
 			if !ok {
@@ -75,12 +113,20 @@ func (workBuddyLocalConversationAdapter) discoverForOS(
 			records = append(records, parsed)
 		}
 	}
-	return records
+	return records, collector.issues
 }
 
 func discoverWorkBuddySessionFiles(
 	ctx context.Context,
 	home, goos string,
+) ([]string, int64) {
+	return discoverWorkBuddySessionFilesWithIssues(ctx, home, goos, nil)
+}
+
+func discoverWorkBuddySessionFilesWithIssues(
+	ctx context.Context,
+	home, goos string,
+	collector *localConversationIssueCollector,
 ) ([]string, int64) {
 	seenDirectories := make(map[string]bool)
 	type candidate struct {
@@ -100,22 +146,37 @@ func discoverWorkBuddySessionFiles(
 		}
 		seenDirectories[key] = true
 		info, err := os.Stat(root)
-		if err != nil || !info.IsDir() {
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			collector.addError(root, "stat WorkBuddy project root", err)
+			continue
+		}
+		if !info.IsDir() {
+			collector.add(root, "partial", "WorkBuddy project root is not a directory")
 			continue
 		}
 		const maxDepth = 8
-		_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		walkErr := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 			if ctx.Err() != nil {
+				collector.addError(root, "scan WorkBuddy project root", ctx.Err())
 				return ctx.Err()
 			}
 			if err != nil {
+				collector.addError(path, "walk WorkBuddy project root", err)
 				if entry != nil && entry.IsDir() {
 					return filepath.SkipDir
 				}
 				return nil
 			}
+			if entry == nil {
+				collector.add(path, "partial", "WorkBuddy walk returned no directory entry")
+				return nil
+			}
 			relative, relativeErr := filepath.Rel(root, path)
 			if relativeErr != nil {
+				collector.addError(path, "resolve WorkBuddy project path", relativeErr)
 				return nil
 			}
 			depth := 0
@@ -125,7 +186,11 @@ func discoverWorkBuddySessionFiles(
 				}))
 			}
 			if entry.IsDir() {
-				if depth > maxDepth || depth > 0 && localConversationScanSkipDirectory(entry.Name()) {
+				if depth > maxDepth {
+					collector.add(path, "partial", "WorkBuddy project directory exceeds maximum scan depth")
+					return filepath.SkipDir
+				}
+				if depth > 0 && localConversationScanSkipDirectory(entry.Name()) {
 					return filepath.SkipDir
 				}
 				return nil
@@ -135,8 +200,15 @@ func discoverWorkBuddySessionFiles(
 				return nil
 			}
 			info, statErr := entry.Info()
-			if statErr != nil || !info.Mode().IsRegular() ||
-				info.Size() <= 0 || info.Size() > maxWorkBuddySessionFileBytes {
+			if statErr != nil {
+				collector.addError(path, "inspect WorkBuddy session file", statErr)
+				return nil
+			}
+			if !info.Mode().IsRegular() || info.Size() <= 0 {
+				return nil
+			}
+			if info.Size() > maxWorkBuddySessionFileBytes {
+				collector.add(path, "partial", "WorkBuddy session file exceeds maximum readable size")
 				return nil
 			}
 			totalBytes += info.Size()
@@ -145,6 +217,9 @@ func discoverWorkBuddySessionFiles(
 			})
 			return nil
 		})
+		if walkErr != nil && !errors.Is(walkErr, context.Canceled) {
+			collector.addError(root, "walk WorkBuddy project root", walkErr)
+		}
 	}
 	sort.Slice(candidates, func(left, right int) bool {
 		if !candidates[left].modTime.Equal(candidates[right].modTime) {
@@ -231,14 +306,35 @@ func parseWorkBuddySessionFile(
 	path string,
 	budget int64,
 ) (localConversationRecord, int64, bool) {
+	return parseWorkBuddySessionFileWithIssues(ctx, path, budget, nil)
+}
+
+func parseWorkBuddySessionFileWithIssues(
+	ctx context.Context,
+	path string,
+	budget int64,
+	collector *localConversationIssueCollector,
+) (localConversationRecord, int64, bool) {
 	file, err := os.Open(path)
 	if err != nil {
+		collector.addError(path, "open WorkBuddy session file", err)
 		return localConversationRecord{}, 0, false
 	}
 	defer file.Close()
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 ||
-		info.Size() > budget {
+	if err != nil {
+		collector.addError(path, "stat WorkBuddy session file", err)
+		return localConversationRecord{}, 0, false
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 {
+		return localConversationRecord{}, 0, false
+	}
+	if info.Size() > budget {
+		collector.add(
+			path,
+			"partial",
+			"WorkBuddy session file exceeds the remaining readable byte budget",
+		)
 		return localConversationRecord{}, 0, false
 	}
 	fallbackTime := info.ModTime().UTC()
@@ -254,9 +350,11 @@ func parseWorkBuddySessionFile(
 	limited := &io.LimitedReader{R: file, N: budget}
 	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 64<<10), maxWorkBuddySessionLineBytes)
+	invalidLines := 0
 	for scanner.Scan() {
 		order++
 		if order%256 == 0 && ctx.Err() != nil {
+			collector.addError(path, "scan WorkBuddy session file", ctx.Err())
 			return localConversationRecord{}, budget - limited.N, false
 		}
 		line := strings.TrimSpace(scanner.Text())
@@ -265,6 +363,7 @@ func parseWorkBuddySessionFile(
 		}
 		var event workBuddySessionEvent
 		if json.Unmarshal([]byte(line), &event) != nil {
+			invalidLines++
 			continue
 		}
 		if event.SessionID != "" {
@@ -341,6 +440,19 @@ func parseWorkBuddySessionFile(
 		if model == "" {
 			model = strings.TrimSpace(event.Model)
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		collector.addError(path, "read WorkBuddy session file", err)
+	}
+	if ctx.Err() != nil {
+		collector.addError(path, "scan WorkBuddy session file", ctx.Err())
+	}
+	if invalidLines > 0 {
+		collector.add(
+			path,
+			"partial",
+			fmt.Sprintf("WorkBuddy session file contained %d malformed JSON lines", invalidLines),
+		)
 	}
 	if !sawConversation || len(byID) == 0 {
 		return localConversationRecord{}, budget - limited.N, false

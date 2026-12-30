@@ -2,6 +2,9 @@ package assetdiscovery
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
@@ -13,6 +16,7 @@ import (
 
 const (
 	maxLocalConversationSessionsPerAsset = 50
+	maxLocalConversationCoverageIssues   = 64
 	// Security analysis uses an unredacted transient view of the transcript.
 	// Keep a larger rolling window than the bounded UI preview, but never hold
 	// an unbounded file or full LevelDB history in memory.
@@ -32,6 +36,10 @@ const (
 type localConversationAdapter interface {
 	Name() string
 	Discover(ctx context.Context, homes []string) []localConversationRecord
+	DiscoverWithIssues(
+		ctx context.Context,
+		homes []string,
+	) ([]localConversationRecord, []localConversationIssue)
 }
 
 type localConversationRecord struct {
@@ -42,6 +50,72 @@ type localConversationRecord struct {
 	Session       telemetry.AssetLocalSession
 	Analysis      []telemetry.AIMessagePreview
 	AnalysisTrunc bool
+}
+
+type localConversationIssue struct {
+	Surface string
+	Path    string
+	Status  string
+	Reason  string
+}
+
+type localConversationIssueCollector struct {
+	surface string
+	issues  []localConversationIssue
+	seen    map[string]bool
+}
+
+func newLocalConversationIssueCollector(surface string) *localConversationIssueCollector {
+	return &localConversationIssueCollector{
+		surface: surface,
+		issues:  make([]localConversationIssue, 0, 8),
+		seen:    make(map[string]bool),
+	}
+}
+
+func (collector *localConversationIssueCollector) add(
+	path, status, reason string,
+) {
+	if collector == nil {
+		return
+	}
+	status = strings.TrimSpace(status)
+	if status == "" {
+		status = "partial"
+	}
+	reason = strings.TrimSpace(reason)
+	key := strings.Join([]string{collector.surface, path, status, reason}, "\x00")
+	if collector.seen[key] {
+		return
+	}
+	if len(collector.issues) >= maxLocalConversationCoverageIssues {
+		return
+	}
+	collector.seen[key] = true
+	collector.issues = append(collector.issues, localConversationIssue{
+		Surface: collector.surface,
+		Path:    path,
+		Status:  status,
+		Reason:  reason,
+	})
+}
+
+func (collector *localConversationIssueCollector) addError(
+	path, operation string,
+	err error,
+) {
+	if err == nil {
+		return
+	}
+	status := "partial"
+	if errors.Is(err, os.ErrPermission) {
+		status = "unavailable"
+	}
+	collector.add(
+		path,
+		status,
+		strings.TrimSpace(operation+": "+err.Error()),
+	)
 }
 
 var localConversationAdapters = []localConversationAdapter{
@@ -55,7 +129,8 @@ func discoverLocalConversationHistory(
 	ctx context.Context,
 	homes []string,
 ) map[string][]localConversationRecord {
-	return discoverLocalConversationHistoryFiltered(ctx, homes, "")
+	records, _ := discoverLocalConversationHistoryWithIssuesFiltered(ctx, homes, "")
+	return records
 }
 
 // discoverMonitoredLocalConversationHistory is used by frequent liveness and
@@ -65,7 +140,10 @@ func discoverMonitoredLocalConversationHistory(
 	ctx context.Context,
 	homes []string,
 ) map[string][]localConversationRecord {
-	return discoverLocalConversationHistoryFiltered(ctx, homes, assets.ScanProcesses)
+	records, _ := discoverLocalConversationHistoryWithIssuesFiltered(
+		ctx, homes, assets.ScanProcesses,
+	)
+	return records
 }
 
 func discoverLocalConversationHistoryFiltered(
@@ -73,15 +151,73 @@ func discoverLocalConversationHistoryFiltered(
 	homes []string,
 	mode assets.ScanMode,
 ) map[string][]localConversationRecord {
+	records, _ := discoverLocalConversationHistoryWithIssuesFiltered(ctx, homes, mode)
+	return records
+}
+
+func discoverLocalConversationHistoryWithIssues(
+	ctx context.Context,
+	homes []string,
+) (map[string][]localConversationRecord, []localConversationIssue) {
+	return discoverLocalConversationHistoryWithIssuesFiltered(ctx, homes, "")
+}
+
+func discoverMonitoredLocalConversationHistoryWithIssues(
+	ctx context.Context,
+	homes []string,
+) (map[string][]localConversationRecord, []localConversationIssue) {
+	return discoverLocalConversationHistoryWithIssuesFiltered(
+		ctx, homes, assets.ScanProcesses,
+	)
+}
+
+func discoverLocalConversationHistoryWithIssuesFiltered(
+	ctx context.Context,
+	homes []string,
+	mode assets.ScanMode,
+) (map[string][]localConversationRecord, []localConversationIssue) {
 	result := make(map[string][]localConversationRecord, len(homes))
+	issues := make([]localConversationIssue, 0)
+	issueSeen := make(map[string]bool)
+	addIssues := func(values ...localConversationIssue) {
+		for _, issue := range values {
+			if len(issues) >= maxLocalConversationCoverageIssues {
+				return
+			}
+			key := strings.Join(
+				[]string{issue.Surface, issue.Path, issue.Status, issue.Reason},
+				"\x00",
+			)
+			if issueSeen[key] {
+				continue
+			}
+			issueSeen[key] = true
+			issues = append(issues, issue)
+		}
+	}
 	for _, adapter := range localConversationAdapters {
 		if ctx.Err() != nil {
+			addIssues(localConversationIssue{
+				Surface: adapter.Name(),
+				Status:  "partial",
+				Reason:  "local conversation scan canceled: " + ctx.Err().Error(),
+			})
 			break
 		}
 		if mode == assets.ScanProcesses && adapter.Name() == codexLocalConversationKind {
 			continue
 		}
-		for _, record := range adapter.Discover(ctx, homes) {
+		records, adapterIssues := adapter.DiscoverWithIssues(ctx, homes)
+		addIssues(adapterIssues...)
+		if ctx.Err() != nil {
+			addIssues(localConversationIssue{
+				Surface: adapter.Name(),
+				Status:  "partial",
+				Reason:  "local conversation scan canceled: " + ctx.Err().Error(),
+			})
+			break
+		}
+		for _, record := range records {
 			if strings.TrimSpace(record.Home) == "" || strings.TrimSpace(record.Session.ID) == "" {
 				continue
 			}
@@ -100,6 +236,7 @@ func discoverLocalConversationHistoryFiltered(
 		// Cap each application independently. A shared per-profile cap would let
 		// one busy assistant evict every transcript belonging to another adapter.
 		perAsset := make(map[string]int)
+		limitedAssets := make(map[string]int)
 		limited := make([]localConversationRecord, 0, min(len(records), maxLocalConversationSessionsPerAsset*len(localConversationAdapters)))
 		for _, record := range records {
 			key := normalizedAssetName(record.AppID)
@@ -110,14 +247,23 @@ func discoverLocalConversationHistoryFiltered(
 				key = normalizedAssetName(record.Session.Source)
 			}
 			if perAsset[key] >= maxLocalConversationSessionsPerAsset {
+				limitedAssets[key]++
 				continue
 			}
 			perAsset[key]++
 			limited = append(limited, record)
 		}
+		for asset, count := range limitedAssets {
+			addIssues(localConversationIssue{
+				Surface: asset,
+				Path:    home,
+				Status:  "partial",
+				Reason:  fmt.Sprintf("local conversation session cap retained %d most recent sessions and omitted %d", maxLocalConversationSessionsPerAsset, count),
+			})
+		}
 		result[home] = limited
 	}
-	return result
+	return result, issues
 }
 
 // boundLocalConversationAnalysis retains the newest messages needed for

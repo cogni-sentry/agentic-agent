@@ -81,7 +81,7 @@ func TestLocalMITMDoesNotDowngradeOnOriginTimeout(t *testing.T) {
 	handlerCalls := 0
 	proxy := &Proxy{
 		config: Config{
-			OriginTransportIncompatibleHandler: func(host string, got telemetry.ProcessInfo) {
+			OriginTransportIncompatibleHandler: func(host string, got telemetry.ProcessInfo, _ string) {
 				handlerCalls++
 				bypass.RecordDynamic(got, host, time.Minute)
 			},
@@ -128,7 +128,7 @@ func TestLocalMITMDoesNotDowngradeOnOriginTimeout(t *testing.T) {
 	}
 }
 
-func TestLocalMITMDownshiftsRepeatedSemanticRetryToDynamicFallback(t *testing.T) {
+func TestLocalMITMSuccessfulRepeatedRequestDoesNotDowngrade(t *testing.T) {
 	var originCalls atomic.Int32
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(
 		writer http.ResponseWriter,
@@ -148,7 +148,7 @@ func TestLocalMITMDownshiftsRepeatedSemanticRetryToDynamicFallback(t *testing.T)
 	handlerCalls := 0
 	proxy := &Proxy{
 		config: Config{
-			OriginTransportIncompatibleHandler: func(host string, got telemetry.ProcessInfo) {
+			OriginTransportIncompatibleHandler: func(host string, got telemetry.ProcessInfo, _ string) {
 				handlerCalls++
 				bypass.RecordDynamic(got, host, time.Minute)
 			},
@@ -162,16 +162,16 @@ func TestLocalMITMDownshiftsRepeatedSemanticRetryToDynamicFallback(t *testing.T)
 	}
 	proxy.localMITMOriginRetries = newLocalMITMOriginRetryTracker()
 	meta := localMITMConnection{
-		target: "meeting.example.test:443", destination: "meeting.example.test:443",
+		target: "api.openai.com:443", destination: "api.openai.com:443",
 		process: process,
 	}
-	for call := 0; call < localMITMOriginFallbackRetryCount; call++ {
+	for call := 0; call < 2; call++ {
 		request := httptest.NewRequest(
 			http.MethodPost,
-			"https://meeting.example.test/xcast_main/videoapp/?seq=same",
+			"https://api.openai.com/v1/telemetry/events?seq=same",
 			strings.NewReader(`{"op":"query"}`),
 		)
-		request.Host = "meeting.example.test"
+		request.Host = "api.openai.com"
 		response, _, err := proxy.forwardLocalMITMRequest(request, "https", meta)
 		if err != nil {
 			t.Fatalf("request %d failed: %v", call+1, err)
@@ -182,19 +182,35 @@ func TestLocalMITMDownshiftsRepeatedSemanticRetryToDynamicFallback(t *testing.T)
 		_, _ = io.Copy(io.Discard, response.Body)
 		_ = response.Body.Close()
 	}
-	if originCalls.Load() != localMITMOriginFallbackRetryCount {
-		t.Fatalf("origin received %d requests, want %d before dynamic switch", originCalls.Load(), localMITMOriginFallbackRetryCount)
+	aiRequest := httptest.NewRequest(
+		http.MethodPost,
+		"https://api.openai.com/v1/chat/completions",
+		strings.NewReader(
+			`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`,
+		),
+	)
+	aiRequest.Host = "api.openai.com"
+	aiResponse, _, err := proxy.forwardLocalMITMRequest(aiRequest, "https", meta)
+	if err != nil {
+		t.Fatalf("same-host AI request failed: %v", err)
 	}
-	if handlerCalls != 1 {
-		t.Fatalf("dynamic fallback handler calls = %d, want 1", handlerCalls)
+	aiBody, _ := io.ReadAll(aiResponse.Body)
+	_ = aiResponse.Body.Close()
+	if aiResponse.StatusCode != http.StatusOK || string(aiBody) != "ok" {
+		t.Fatalf("same-host AI response = %d %q", aiResponse.StatusCode, aiBody)
 	}
-	if !bypass.ShouldBypass(process, "meeting.example.test") {
-		t.Fatal("repeated semantic retry did not arm the runtime fallback")
+	if originCalls.Load() != 3 {
+		t.Fatalf("origin received %d requests, want 3 inspected requests", originCalls.Load())
+	}
+	if handlerCalls != 0 {
+		t.Fatalf("successful repeated requests triggered dynamic fallback %d times", handlerCalls)
+	}
+	if bypass.ShouldBypass(process, "api.openai.com") {
+		t.Fatal("successful repeated requests armed a raw-TLS bypass")
 	}
 }
 
 func TestLocalMITMOriginFallbackCoversReplaySafeHTTPSMethods(t *testing.T) {
-	nonAI := aitraffic.Result{Class: aitraffic.ClassNonAI}
 	for _, method := range []string{
 		http.MethodGet, http.MethodHead, http.MethodDelete, http.MethodOptions,
 		http.MethodPost, http.MethodPut, http.MethodPatch,
@@ -204,10 +220,188 @@ func TestLocalMITMOriginFallbackCoversReplaySafeHTTPSMethods(t *testing.T) {
 			body = strings.NewReader(`{"op":"query"}`)
 		}
 		request := httptest.NewRequest(method, "https://generic.example.test/resource", body)
-		if !localMITMOriginFallbackEligible(request, "https", nonAI) {
+		if !localMITMOriginFallbackEligible(request, "https") {
 			t.Errorf("%s request was not eligible for adaptive transport fallback", method)
 		}
 	}
+}
+
+func TestLocalMITMRetriesOnlyAfterObservedProtocolFailure(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		host          string
+		path          string
+		body          string
+		expectedClass string
+	}{
+		{
+			name: "non_ai", host: "telemetry.example.test",
+			path: "/events", body: `{"event":"sync"}`,
+			expectedClass: "non_ai",
+		},
+		{
+			name: "ai", host: "api.openai.com",
+			path:          "/v1/chat/completions",
+			body:          `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`,
+			expectedClass: "ai",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var originCalls atomic.Int32
+			origin := httptest.NewTLSServer(http.HandlerFunc(func(
+				writer http.ResponseWriter,
+				_ *http.Request,
+			) {
+				originCalls.Add(1)
+				hijacker, ok := writer.(http.Hijacker)
+				if !ok {
+					t.Errorf("origin response writer does not support hijacking")
+					return
+				}
+				connection, _, err := hijacker.Hijack()
+				if err != nil {
+					t.Errorf("hijack origin connection: %v", err)
+					return
+				}
+				_, _ = io.WriteString(connection, "not-an-http-response\r\n\r\n")
+				_ = connection.Close()
+			}))
+			defer origin.Close()
+
+			process := telemetry.ProcessInfo{
+				PID: 43, Name: "fixture-client", AppID: "com.example.fixture-client",
+				TeamID:     "EXAMPLETEAM",
+				Executable: "/Applications/ExampleFixture.app/Contents/MacOS/ExampleFixture",
+			}
+			handlerCalls := 0
+			handlerClass := ""
+			proxy := &Proxy{
+				config: Config{
+					OriginTransportIncompatibleHandler: func(
+						_ string,
+						got telemetry.ProcessInfo,
+						trafficClass string,
+					) {
+						handlerCalls++
+						handlerClass = trafficClass
+						if got.AppID != process.AppID {
+							t.Errorf("handler process = %#v", got)
+						}
+					},
+				},
+				directHTTPTransport: &http.Transport{
+					TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+					DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+						return (&net.Dialer{}).DialContext(
+							ctx, network, origin.Listener.Addr().String(),
+						)
+					},
+				},
+			}
+			proxy.localMITMOriginRetries = newLocalMITMOriginRetryTracker()
+			meta := localMITMConnection{
+				target:      test.host + ":443",
+				destination: test.host + ":443",
+				process:     process,
+			}
+			run := func() (*http.Response, error) {
+				request := httptest.NewRequest(
+					http.MethodPost,
+					"https://"+test.host+test.path,
+					strings.NewReader(test.body),
+				)
+				request.Host = test.host
+				response, _, err := proxy.forwardLocalMITMRequest(
+					request, "https", meta,
+				)
+				return response, err
+			}
+
+			if response, err := run(); response != nil || err == nil {
+				t.Fatalf("first malformed origin response = %#v err=%v", response, err)
+			}
+			if handlerCalls != 0 {
+				t.Fatalf("first failed request triggered fallback before a retry")
+			}
+			if response, _ := run(); response != nil {
+				t.Fatalf("retry unexpectedly returned %#v", response)
+			}
+			if handlerCalls != 1 || handlerClass != test.expectedClass {
+				t.Fatalf(
+					"retry fallback calls=%d class=%q, want 1/%q",
+					handlerCalls, handlerClass, test.expectedClass,
+				)
+			}
+			if originCalls.Load() < 2 {
+				t.Fatalf("origin calls=%d, want first attempt and client retry", originCalls.Load())
+			}
+		})
+	}
+}
+
+func TestLocalMITMOriginRetryEvidenceIsBoundedAndExpires(t *testing.T) {
+	tracker := newLocalMITMOriginRetryTracker()
+	now := time.Now()
+	for index := 0; index < localMITMOriginFallbackMaxEntries*3; index++ {
+		tracker.recordFailure(strconv.Itoa(index), now)
+	}
+	tracker.mu.Lock()
+	retained := len(tracker.failures)
+	tracker.mu.Unlock()
+	if retained != localMITMOriginFallbackMaxEntries {
+		t.Fatalf("retained retry evidence = %d, want %d", retained, localMITMOriginFallbackMaxEntries)
+	}
+
+	tracker.recordFailure("expired", now)
+	if tracker.takeRetry(
+		"expired", now.Add(localMITMOriginFallbackRetryWindow+time.Nanosecond),
+	) {
+		t.Fatal("expired transport failure evidence armed a retry fallback")
+	}
+	tracker.recordFailure("fresh", now)
+	if !tracker.takeRetry("fresh", now.Add(time.Second)) {
+		t.Fatal("fresh transport failure evidence did not arm its retry")
+	}
+	if tracker.takeRetry("fresh", now.Add(time.Second)) {
+		t.Fatal("transport failure evidence armed more than one retry")
+	}
+}
+
+func TestLocalMITMOriginFailureBodyRecordsIntegrityErrorsOnly(t *testing.T) {
+	observed := 0
+	success := &localMITMOriginFailureBody{
+		ReadCloser: io.NopCloser(strings.NewReader("complete")),
+		observed:   func() { observed++ },
+	}
+	if _, err := io.ReadAll(success); err != nil {
+		t.Fatal(err)
+	}
+	if observed != 0 {
+		t.Fatalf("complete response recorded %d failures", observed)
+	}
+
+	failure := &localMITMOriginFailureBody{
+		ReadCloser: io.NopCloser(localMITMErrorReader{}),
+		observed:   func() { observed++ },
+	}
+	for {
+		_, err := failure.Read(make([]byte, 8))
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read integrity fixture: %v", err)
+		}
+	}
+	if observed != 1 {
+		t.Fatalf("incomplete response recorded %d failures, want 1", observed)
+	}
+}
+
+type localMITMErrorReader struct{}
+
+func (localMITMErrorReader) Read([]byte) (int, error) {
+	return 0, io.ErrUnexpectedEOF
 }
 
 func TestAIIdentificationContextLimitIsOneMiB(t *testing.T) {

@@ -58,36 +58,30 @@ const (
 	localOriginDirectBypassFailureTTL  = 5 * time.Minute
 	localMITMOriginFallbackBodyMax     = 64 << 10
 	localMITMOriginFallbackRetryWindow = 5 * time.Second
-	localMITMOriginFallbackRetryCount  = 2
+	localMITMOriginFallbackMaxEntries  = 1024
 )
 
 type localMITMOriginRetryTracker struct {
-	mu      sync.Mutex
-	repeats map[string]localMITMOriginRepeatState
-}
-
-type localMITMOriginRepeatState struct {
-	firstAt  time.Time
-	attempts int
+	mu       sync.Mutex
+	failures map[string]time.Time
 }
 
 type localMITMOriginFallbackAttempt struct {
 	repeated bool
+	key      string
 }
 
 func newLocalMITMOriginRetryTracker() *localMITMOriginRetryTracker {
 	return &localMITMOriginRetryTracker{
-		repeats: make(map[string]localMITMOriginRepeatState),
+		failures: make(map[string]time.Time),
 	}
 }
 
 func localMITMOriginFallbackEligible(
 	request *http.Request,
 	scheme string,
-	classification aitraffic.Result,
 ) bool {
 	if request == nil ||
-		classification.Class != aitraffic.ClassNonAI ||
 		!strings.EqualFold(strings.TrimSpace(scheme), "https") {
 		return false
 	}
@@ -147,14 +141,14 @@ func localMITMOriginFallbackKey(
 	)
 }
 
-func (tracker *localMITMOriginRetryTracker) arm(
+func localMITMOriginRetryKey(
 	process telemetry.ProcessInfo,
 	host, scheme string,
 	request *http.Request,
 	body []byte,
-) (string, bool, bool) {
-	if tracker == nil || request == nil || request.URL == nil {
-		return "", false, false
+) string {
+	if request == nil || request.URL == nil {
+		return ""
 	}
 	key := localMITMOriginFallbackKey(
 		process,
@@ -164,50 +158,108 @@ func (tracker *localMITMOriginRetryTracker) arm(
 		request.URL.Path,
 	)
 	if key == "" {
-		return "", false, false
+		return ""
 	}
-	trackRepeated := request.Method != http.MethodGet &&
-		request.Method != http.MethodHead &&
-		request.Method != http.MethodOptions
-	repeatKey := ""
-	if trackRepeated {
-		requestHash := sha256.New()
-		_, _ = requestHash.Write([]byte(request.URL.RequestURI()))
-		_, _ = requestHash.Write([]byte{0})
-		_, _ = requestHash.Write(body)
-		repeatKey = key + "\x00" + hex.EncodeToString(requestHash.Sum(nil))
+	requestHash := sha256.New()
+	_, _ = requestHash.Write([]byte(request.URL.RequestURI()))
+	_, _ = requestHash.Write([]byte{0})
+	_, _ = requestHash.Write(body)
+	return key + "\x00" + hex.EncodeToString(requestHash.Sum(nil))
+}
+
+func (tracker *localMITMOriginRetryTracker) pruneLocked(now time.Time) {
+	for key, observedAt := range tracker.failures {
+		if now.Sub(observedAt) > localMITMOriginFallbackRetryWindow {
+			delete(tracker.failures, key)
+		}
+	}
+}
+
+func (tracker *localMITMOriginRetryTracker) recordFailure(key string, now time.Time) {
+	if tracker == nil || key == "" {
+		return
 	}
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
-	now := time.Now()
-	repeated := false
-	if trackRepeated {
-		repeat := tracker.repeats[repeatKey]
-		if repeat.firstAt.IsZero() ||
-			now.Sub(repeat.firstAt) > localMITMOriginFallbackRetryWindow {
-			repeat = localMITMOriginRepeatState{firstAt: now}
+	if tracker.failures == nil {
+		tracker.failures = make(map[string]time.Time)
+	}
+	tracker.pruneLocked(now)
+	if len(tracker.failures) >= localMITMOriginFallbackMaxEntries {
+		oldestKey := ""
+		var oldest time.Time
+		for candidate, observedAt := range tracker.failures {
+			if oldestKey == "" || observedAt.Before(oldest) {
+				oldestKey = candidate
+				oldest = observedAt
+			}
 		}
-		repeat.attempts++
-		if repeat.attempts >= localMITMOriginFallbackRetryCount {
-			repeated = true
-			delete(tracker.repeats, repeatKey)
-		} else {
-			tracker.repeats[repeatKey] = repeat
+		delete(tracker.failures, oldestKey)
+	}
+	tracker.failures[key] = now
+}
+
+func (tracker *localMITMOriginRetryTracker) takeRetry(key string, now time.Time) bool {
+	if tracker == nil || key == "" {
+		return false
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	observedAt, found := tracker.failures[key]
+	if !found {
+		return false
+	}
+	delete(tracker.failures, key)
+	return now.Sub(observedAt) <= localMITMOriginFallbackRetryWindow
+}
+
+func isLocalMITMOriginRetryEvidence(err error) bool {
+	if err == nil || isOriginTLSCompatibilityFailure(err) {
+		return false
+	}
+	var recordHeader tls.RecordHeaderError
+	if errors.As(err, &recordHeader) ||
+		errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"http2:",
+		"malformed http",
+		"protocol error",
+		"response body",
+		"invalid header",
+		"frame too large",
+	} {
+		if strings.Contains(message, marker) {
+			return true
 		}
 	}
+	return false
+}
 
-	return key, false, repeated
+type localMITMOriginFailureBody struct {
+	io.ReadCloser
+	once     sync.Once
+	observed func()
+}
+
+func (body *localMITMOriginFailureBody) Read(buffer []byte) (int, error) {
+	count, err := body.ReadCloser.Read(buffer)
+	if err != nil && isLocalMITMOriginRetryEvidence(err) {
+		body.once.Do(body.observed)
+	}
+	return count, err
 }
 
 func (p *Proxy) beginLocalMITMOriginFallback(
 	request *http.Request,
 	meta localMITMConnection,
 	host, scheme string,
-	classification aitraffic.Result,
 ) (*http.Request, *localMITMOriginFallbackAttempt) {
 	if p == nil ||
 		p.localMITMOriginRetries == nil ||
-		!localMITMOriginFallbackEligible(request, scheme, classification) {
+		!localMITMOriginFallbackEligible(request, scheme) {
 		return request, nil
 	}
 	body, readErr := io.ReadAll(io.LimitReader(
@@ -221,7 +273,7 @@ func (p *Proxy) beginLocalMITMOriginFallback(
 		int64(len(body)) != request.ContentLength {
 		return request, nil
 	}
-	key, _, repeated := p.localMITMOriginRetries.arm(
+	key := localMITMOriginRetryKey(
 		meta.process,
 		host,
 		scheme,
@@ -231,6 +283,10 @@ func (p *Proxy) beginLocalMITMOriginFallback(
 	if key == "" {
 		return request, nil
 	}
+	attempt := &localMITMOriginFallbackAttempt{key: key}
+	if !p.localMITMOriginRetries.takeRetry(key, time.Now()) {
+		return request, attempt
+	}
 	firstRequest := request.Clone(
 		withLocalMITMOriginFreshConnection(request.Context()),
 	)
@@ -238,7 +294,8 @@ func (p *Proxy) beginLocalMITMOriginFallback(
 	firstRequest.GetBody = func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(body)), nil
 	}
-	return firstRequest, &localMITMOriginFallbackAttempt{repeated: repeated}
+	attempt.repeated = true
+	return firstRequest, attempt
 }
 
 var localMITMResponseCopyBuffers = sync.Pool{
@@ -1758,14 +1815,15 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		meta,
 		host,
 		scheme,
-		classification,
 	)
 	if fallbackAttempt != nil && fallbackAttempt.repeated {
 		if p.config.OriginTransportIncompatibleHandler != nil {
-			p.config.OriginTransportIncompatibleHandler(host, meta.process)
+			p.config.OriginTransportIncompatibleHandler(
+				host, meta.process, string(classification.Class),
+			)
 		}
 		log.Printf(
-			"local MITM transport fallback: identical fast request repeated; dynamically switching subsequent client connections to raw transport for 2m host=%q method=%q path=%q process=%q",
+			"local MITM transport fallback: identical request retried after a protocol or response-integrity failure; dynamically switching subsequent client connections to raw transport for 2m host=%q method=%q path=%q process=%q",
 			host,
 			request.Method,
 			request.URL.Path,
@@ -1787,6 +1845,15 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		originTLSIncompatible := isOriginTLSCompatibilityFailure(err)
 		if originTLSIncompatible && p.config.OriginTLSIncompatibleHandler != nil {
 			p.config.OriginTLSIncompatibleHandler(host, meta.process)
+		}
+		if fallbackAttempt != nil &&
+			!fallbackAttempt.repeated &&
+			!originTLSIncompatible &&
+			!clientRequestCanceled(request, err) &&
+			isLocalMITMOriginRetryEvidence(err) {
+			p.localMITMOriginRetries.recordFailure(
+				fallbackAttempt.key, time.Now(),
+			)
 		}
 		if route == "local_direct" &&
 			!clientRequestCanceled(request, err) &&
@@ -2264,6 +2331,19 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 			ResponseBytes: int64(max(0, int(response.ContentLength))),
 			Latency:       time.Since(started),
 		})
+	}
+	if fallbackAttempt != nil &&
+		response != nil &&
+		response.Body != nil &&
+		response.Body != http.NoBody {
+		response.Body = &localMITMOriginFailureBody{
+			ReadCloser: response.Body,
+			observed: func() {
+				p.localMITMOriginRetries.recordFailure(
+					fallbackAttempt.key, time.Now(),
+				)
+			},
+		}
 	}
 	return response, request.Close, nil
 }
