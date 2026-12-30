@@ -199,6 +199,7 @@ type Config struct {
 type CertificateInspectionBypass interface {
 	BypassBeforeInspection(process telemetry.ProcessInfo, host string, wait time.Duration) bool
 	ShouldBypass(process telemetry.ProcessInfo, host string) bool
+	InspectionSucceeded(host string)
 }
 
 // clientLookupTimeout bounds the socket-owner lookup so a slow process table
@@ -3741,6 +3742,12 @@ func (p *Proxy) lookupTrustedBridgeProcess(
 			return accepted, true
 		}
 		if ctx.Err() != nil {
+			return telemetry.ProcessInfo{}, false
+		}
+		if strings.TrimSpace(originalDestination) != "" {
+			// A target-bound lookup must never fall back to a local-port-only
+			// cache. Short-lived clients reuse ports while the cached owner may
+			// still be the previous application.
 			return telemetry.ProcessInfo{}, false
 		}
 	}

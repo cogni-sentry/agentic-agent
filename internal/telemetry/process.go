@@ -149,21 +149,38 @@ func (resolver *CachedLsofResolver) LookupConnection(
 }
 
 // LookupTransparentConnection resolves the accepted PF socket by its original
-// local endpoint. A transparent redirect changes the peer target to the
-// intercept listener, and PF preserves the original local port. Keep the
-// shared snapshot at its normal low-frequency cadence, then perform one
-// bounded exact-port lookup only for a miss while the socket is still alive.
+// local endpoint and target. A transparent redirect changes the peer target to
+// the intercept listener, and PF preserves the original local port. The target
+// prevents a reused local port from inheriting the previous socket's process.
+// Keep the shared snapshot at its normal low-frequency cadence, then perform
+// one bounded exact-tuple lookup only for a miss while the socket is alive.
 // Exact lookups are coalesced, single-flight and rate-limited so bursts cannot
 // turn into continuous lsof polling or a fork storm.
 func (resolver *CachedLsofResolver) LookupTransparentConnection(
 	ctx context.Context,
 	sourceEndpoint string,
 	_ string,
-	_ string,
+	originalTarget string,
 ) (ProcessInfo, error) {
 	source := strings.TrimSpace(sourceEndpoint)
 	if source == "" || source == "@" {
 		return ProcessInfo{}, ErrProcessLookupPending
+	}
+	target := strings.TrimSpace(originalTarget)
+	if target != "" {
+		// Local ports are reusable. A cache entry by local port alone can
+		// survive a short-lived client exit and attribute the next socket to
+		// the previous process. The PF bridge knows the original target, so
+		// require the complete live connection tuple before accepting a
+		// process identity from the shared snapshot or exact fallback.
+		key := source + "->" + target
+		if process, err := resolver.lookup(ctx, key, true); err == nil && process.PID > 0 {
+			return process, nil
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return ProcessInfo{}, ctx.Err()
+		}
+		return resolver.lookupExactConnection(ctx, source, target)
 	}
 	if process, err := resolver.lookup(ctx, source, false); err == nil && process.PID > 0 {
 		return process, nil
@@ -262,6 +279,30 @@ func (resolver *CachedLsofResolver) lookupExactEndpoint(
 	ctx context.Context,
 	endpoint string,
 ) (ProcessInfo, error) {
+	return resolver.lookupExact(ctx, endpoint, false, endpoint, "")
+}
+
+func (resolver *CachedLsofResolver) lookupExactConnection(
+	ctx context.Context,
+	sourceEndpoint string,
+	destinationEndpoint string,
+) (ProcessInfo, error) {
+	return resolver.lookupExact(
+		ctx,
+		sourceEndpoint+"->"+destinationEndpoint,
+		true,
+		sourceEndpoint,
+		destinationEndpoint,
+	)
+}
+
+func (resolver *CachedLsofResolver) lookupExact(
+	ctx context.Context,
+	key string,
+	connectionLookup bool,
+	sourceEndpoint string,
+	destinationEndpoint string,
+) (ProcessInfo, error) {
 	resolver.exactMu.Lock()
 	if resolver.exactCalls == nil {
 		resolver.exactCalls = make(map[string]*exactEndpointLookup)
@@ -269,7 +310,7 @@ func (resolver *CachedLsofResolver) lookupExactEndpoint(
 	if resolver.exactSlots == nil {
 		resolver.exactSlots = make(chan struct{}, 1)
 	}
-	if existing, ok := resolver.exactCalls[endpoint]; ok {
+	if existing, ok := resolver.exactCalls[key]; ok {
 		resolver.exactMu.Unlock()
 		select {
 		case <-existing.done:
@@ -279,12 +320,12 @@ func (resolver *CachedLsofResolver) lookupExactEndpoint(
 		}
 	}
 	call := &exactEndpointLookup{done: make(chan struct{})}
-	resolver.exactCalls[endpoint] = call
+	resolver.exactCalls[key] = call
 	resolver.exactMu.Unlock()
 
 	defer func() {
 		resolver.exactMu.Lock()
-		delete(resolver.exactCalls, endpoint)
+		delete(resolver.exactCalls, key)
 		close(call.done)
 		resolver.exactMu.Unlock()
 	}()
@@ -325,7 +366,14 @@ func (resolver *CachedLsofResolver) lookupExactEndpoint(
 		}
 	}
 
-	process, err := (LsofResolver{Executable: resolver.Executable}).Lookup(ctx, endpoint)
+	lookup := LsofResolver{Executable: resolver.Executable}
+	var process ProcessInfo
+	var err error
+	if connectionLookup {
+		process, err = lookup.LookupConnection(ctx, sourceEndpoint, destinationEndpoint)
+	} else {
+		process, err = lookup.Lookup(ctx, sourceEndpoint)
+	}
 	if err != nil || process.PID <= 0 {
 		call.err = ErrProcessLookupPending
 		return ProcessInfo{}, call.err
@@ -333,10 +381,15 @@ func (resolver *CachedLsofResolver) lookupExactEndpoint(
 	call.process = process
 	resolver.mu.Lock()
 	if resolver.TTL > 0 {
-		resolver.byEndpoint[endpoint] = cachedEndpointProcess{
+		cached := cachedEndpointProcess{
 			Process:  process,
 			Expires:  time.Now().Add(resolver.TTL),
 			Enriched: true,
+		}
+		if connectionLookup {
+			resolver.byConnection[key] = cached
+		} else {
+			resolver.byEndpoint[sourceEndpoint] = cached
 		}
 	}
 	resolver.mu.Unlock()
@@ -552,6 +605,65 @@ func (resolver LsofResolver) Lookup(ctx context.Context, endpoint string) (Proce
 	enrichProcessIdentity(ctx, &process)
 	enrichResponsibleProcess(ctx, &process)
 	return process, nil
+}
+
+func (resolver LsofResolver) LookupConnection(
+	ctx context.Context,
+	sourceEndpoint string,
+	destinationEndpoint string,
+) (ProcessInfo, error) {
+	sourceEndpoint = strings.TrimSpace(sourceEndpoint)
+	destinationEndpoint = strings.TrimSpace(destinationEndpoint)
+	if sourceEndpoint == "" || destinationEndpoint == "" {
+		return ProcessInfo{}, ErrProcessLookupPending
+	}
+	executable := resolver.Executable
+	if executable == "" {
+		executable = defaultLsofExecutable()
+	}
+	command := exec.CommandContext(
+		ctx,
+		executable,
+		"-nP",
+		"-a",
+		"-iTCP@"+sourceEndpoint,
+		"-sTCP:ESTABLISHED",
+		"-Fpcun",
+	)
+	output, err := command.Output()
+	if err != nil {
+		return ProcessInfo{}, fmt.Errorf("lsof process lookup: %w", err)
+	}
+	owners := make(map[int]ProcessInfo)
+	var exact ProcessInfo
+	for _, connection := range parseLsofConnections(output) {
+		if connection.Local != sourceEndpoint || connection.Process.PID <= 0 {
+			continue
+		}
+		owners[connection.Process.PID] = connection.Process
+		if connection.Remote == destinationEndpoint {
+			exact = connection.Process
+		}
+	}
+	if exact.PID > 0 {
+		exact.Executable = processExecutable(ctx, exact.PID)
+		enrichProcessIdentity(ctx, &exact)
+		enrichResponsibleProcess(ctx, &exact)
+		return exact, nil
+	}
+	// Redirected sockets can report the PF listener as their peer on some
+	// macOS builds. Accept that representation only when the live local port
+	// has one unambiguous owner; a shared/reused port must not inherit another
+	// application's identity.
+	if len(owners) == 1 {
+		for _, process := range owners {
+			process.Executable = processExecutable(ctx, process.PID)
+			enrichProcessIdentity(ctx, &process)
+			enrichResponsibleProcess(ctx, &process)
+			return process, nil
+		}
+	}
+	return ProcessInfo{}, ErrProcessLookupPending
 }
 
 func defaultLsofExecutable() string {

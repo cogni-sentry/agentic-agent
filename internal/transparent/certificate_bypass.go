@@ -181,12 +181,9 @@ func (bypass *CertificateBypass) Record(process telemetry.ProcessInfo, host stri
 	} else {
 		bypass.hostEntries[host] = now.Add(min(bypass.ttl, unknownIdentityBypassTTL))
 	}
-	pending := bypass.pending[host]
-	delete(bypass.pending, host)
+	released := bypass.detachPendingHostLocked(host)
 	bypass.mu.Unlock()
-	if pending != nil {
-		close(pending.done)
-	}
+	closeCertificateBypassPending(released)
 	bypass.persist()
 }
 
@@ -210,12 +207,9 @@ func (bypass *CertificateBypass) RecordDynamic(
 	}
 	bypass.mu.Lock()
 	bypass.dynamicEntries[key] = bypass.now().Add(ttl)
-	pending := bypass.pending[host]
-	delete(bypass.pending, host)
+	released := bypass.detachPendingHostLocked(host)
 	bypass.mu.Unlock()
-	if pending != nil {
-		close(pending.done)
-	}
+	closeCertificateBypassPending(released)
 }
 
 // InspectionSucceeded releases concurrent connections waiting on a normal
@@ -229,12 +223,9 @@ func (bypass *CertificateBypass) InspectionSucceeded(host string) {
 		return
 	}
 	bypass.mu.Lock()
-	pending := bypass.pending[host]
-	delete(bypass.pending, host)
+	released := bypass.detachPendingHostLocked(host)
 	bypass.mu.Unlock()
-	if pending != nil {
-		close(pending.done)
-	}
+	closeCertificateBypassPending(released)
 }
 
 func (bypass *CertificateBypass) ShouldBypass(process telemetry.ProcessInfo, host string) bool {
@@ -306,28 +297,70 @@ func (bypass *CertificateBypass) BypassBeforeInspection(
 	bypass.mu.Lock()
 	now := bypass.now()
 	if bypass.shouldBypassLocked(process, host, now) {
+		released := bypass.detachPendingHostLocked(host)
 		bypass.mu.Unlock()
+		closeCertificateBypassPending(released)
 		return true
 	}
-	if pending := bypass.pending[host]; pending != nil {
-		if time.Since(pending.started) < wait {
+	pendingKey := certificateBypassPendingKey(process, host)
+	if pending := bypass.pending[pendingKey]; pending != nil {
+		if remaining := wait - now.Sub(pending.started); remaining > 0 {
 			done := pending.done
 			bypass.mu.Unlock()
-			timer := time.NewTimer(wait)
+			timer := time.NewTimer(remaining)
 			defer timer.Stop()
 			select {
 			case <-done:
 			case <-timer.C:
+				bypass.mu.Lock()
+				if bypass.pending[pendingKey] == pending {
+					delete(bypass.pending, pendingKey)
+					close(pending.done)
+				}
+				bypass.mu.Unlock()
 			}
 			return bypass.ShouldBypass(process, host)
 		}
-		delete(bypass.pending, host)
+		delete(bypass.pending, pendingKey)
 	}
-	bypass.pending[host] = &certificateBypassPending{
-		done: make(chan struct{}), started: time.Now(),
+	bypass.pending[pendingKey] = &certificateBypassPending{
+		done: make(chan struct{}), started: now,
 	}
 	bypass.mu.Unlock()
 	return false
+}
+
+func certificateBypassPendingKey(process telemetry.ProcessInfo, host string) string {
+	if key := certificateBypassKey(process, host); key != "" {
+		return key
+	}
+	return unknownApplicationKey + host
+}
+
+func (bypass *CertificateBypass) detachPendingHostLocked(
+	host string,
+) []*certificateBypassPending {
+	if bypass == nil || len(bypass.pending) == 0 {
+		return nil
+	}
+	suffix := "\x00" + host
+	var released []*certificateBypassPending
+	for key, pending := range bypass.pending {
+		if !strings.HasSuffix(key, suffix) {
+			continue
+		}
+		delete(bypass.pending, key)
+		released = append(released, pending)
+	}
+	return released
+}
+
+func closeCertificateBypassPending(released []*certificateBypassPending) {
+	for _, pending := range released {
+		if pending != nil {
+			close(pending.done)
+		}
+	}
 }
 
 func (bypass *CertificateBypass) shouldBypassLocked(

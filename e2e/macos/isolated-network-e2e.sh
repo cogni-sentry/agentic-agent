@@ -14,6 +14,7 @@ set -Eeuo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 GUARD="${AGENTICGUARD_E2E_GUARD:-$ROOT_DIR/bin/guard}"
 FENCE="$ROOT_DIR/packaging/macos/bin/agenticguard-network-fence"
+LOCAL_MITM_DIR="${AGENTICGUARD_E2E_LOCAL_MITM_DIR:-/usr/local/agenticguard/config/certs/local-mitm}"
 GATEWAY="${AGENTICGUARD_E2E_GATEWAY:-198.51.100.92:8443}"
 SERVER_NAME="${AGENTICGUARD_E2E_SERVER_NAME:-gateway}"
 CREDENTIALS="${AGENTICGUARD_CREDENTIALS_DIR:-/usr/local/agenticguard/config/certs}"
@@ -30,6 +31,10 @@ if [[ -z "$TARGET_USER" || "$TARGET_USER" == "root" ]]; then
 fi
 [[ -n "$TARGET_USER" && "$TARGET_USER" != "root" && -x "$GUARD" ]] || {
     echo "a non-root target user and built Guard binary are required" >&2
+    exit 64
+}
+[[ -r "$LOCAL_MITM_DIR/local-mitm-ca.crt" ]] || {
+    echo "a system-trusted local MITM directory is required: $LOCAL_MITM_DIR" >&2
     exit 64
 }
 
@@ -118,8 +123,7 @@ production_anchor_active && {
     exit 64
 }
 
-"$GUARD" local-mitm init --dir "$WORK/local-mitm" --terminal-id "$TEST_TERMINAL_ID" >/dev/null
-cp "$WORK/local-mitm/local-mitm-ca.crt" "$WORK/mitm-ca.crt"
+cp "$LOCAL_MITM_DIR/local-mitm-ca.crt" "$WORK/mitm-ca.crt"
 chmod 0644 "$WORK/mitm-ca.crt"
 
 "$GUARD" run \
@@ -128,7 +132,7 @@ chmod 0644 "$WORK/mitm-ca.crt"
     --gateway-ca "$CREDENTIALS/ca.pem" \
     --client-cert "$CREDENTIALS/mtls.pem" --client-key "$CREDENTIALS/mtls.pem" \
     --pf-anchor-scope "$TEST_TERMINAL_ID" \
-    --local-mitm-dir "$WORK/local-mitm" \
+    --local-mitm-dir "$LOCAL_MITM_DIR" \
     --app-id com.openai.codex --state-file "$WORK/state.json" \
     --state-db "$WORK/guard.db" --bridge-socket "$WORK/guard.sock" \
     --network-intercept=true --network-intercept-capture=true \

@@ -3303,6 +3303,12 @@ func (p *Proxy) bypassLocalMITM(
 		if !p.config.CertificateBypass.ShouldBypass(process, host) {
 			return false
 		}
+		// The trusted bridge cannot always attribute a short-lived client
+		// before forwarding the CONNECT. Its pending lease must be released
+		// when this layer proves that durable application-scoped bypass
+		// evidence already exists; otherwise later connections wait for a
+		// handshake that this bypassed connection will never perform.
+		p.config.CertificateBypass.InspectionSucceeded(host)
 	} else {
 		if !p.config.CertificateBypass.BypassBeforeInspection(
 			process,
@@ -3311,6 +3317,7 @@ func (p *Proxy) bypassLocalMITM(
 		) {
 			return false
 		}
+		p.config.CertificateBypass.InspectionSucceeded(host)
 	}
 	log.Printf(
 		"local MITM certificate incompatibility bypass for target=%q process=%q",

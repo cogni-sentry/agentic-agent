@@ -15,7 +15,8 @@ endif
 	test test-linux test-windows test-race test-desktop desktop-install desktop-build \
 	desktop-test desktop-native-test desktop-e2e desktop-live-e2e desktop-package package package-linux package-windows \
 	package-macos package-cross-linux package-linux-e2e test-linux-control desktop-web \
-	test-macos-uninstaller docker-build docker-build-clean docs-check clean distclean
+	test-macos-uninstaller test-network-proxy test-network-proxy-e2e \
+	docker-build docker-build-clean docs-check clean distclean
 
 build:
 	mkdir -p $(BIN_DIR)
@@ -53,6 +54,12 @@ test-macos-uninstaller:
 
 test-race:
 	go test -race -p 1 ./...
+
+test-network-proxy:
+	bash scripts/test-network-proxy-matrix.sh
+
+test-network-proxy-e2e:
+	sudo -E bash scripts/test-network-proxy-matrix.sh --macos-e2e
 
 test-desktop: desktop-build desktop-test desktop-e2e
 

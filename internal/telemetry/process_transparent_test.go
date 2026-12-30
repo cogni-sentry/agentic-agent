@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func TestCachedLsofResolverResolvesTransparentConnectionByExactLocalPort(t *testing.T) {
+func TestCachedLsofResolverResolvesTransparentConnectionByCompleteTuple(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell fixture is not available on Windows")
 	}
@@ -42,7 +42,7 @@ esac
 		context.Background(),
 		"192.0.2.10:62041",
 		"127.0.0.2:18082",
-		"api.deepseek.com:443",
+		"203.0.113.1:443",
 	)
 	if err != nil || process.PID != 999 || process.Name != "codex" {
 		t.Fatalf("transparent lookup = %#v, %v", process, err)
@@ -51,7 +51,7 @@ esac
 		context.Background(),
 		"192.0.2.10:62041",
 		"127.0.0.2:18082",
-		"api.deepseek.com:443",
+		"203.0.113.1:443",
 	); err != nil {
 		t.Fatalf("cached transparent lookup: %v", err)
 	}
@@ -147,7 +147,7 @@ esac
 		context.Background(),
 		"192.0.2.10:62041",
 		"127.0.0.2:18082",
-		"api.deepseek.com:443",
+		"203.0.113.1:443",
 	); err != nil || process.PID != 999 {
 		t.Fatalf("first lookup = %#v, %v", process, err)
 	}
@@ -157,7 +157,7 @@ esac
 		ctx,
 		"192.0.2.10:62057",
 		"127.0.0.2:18082",
-		"api.deepseek.com:443",
+		"203.0.113.1:443",
 	); err != nil || process.PID != 999 {
 		t.Fatalf("queued lookup = %#v, %v", process, err)
 	}
@@ -167,5 +167,80 @@ esac
 	}
 	if calls := strings.Count(string(output), "\n"); calls != 3 {
 		t.Fatalf("lsof calls = %d, want one snapshot and two rate-limited exact lookups: %q", calls, output)
+	}
+}
+
+func TestCachedLsofResolverKeepsSharedLocalPortsScopedByRemote(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture is not available on Windows")
+	}
+	directory := t.TempDir()
+	executable := filepath.Join(directory, "lsof")
+	script := `#!/bin/sh
+printf '%s\n' \
+  'p101' 'ccurl' 'u501' 'n192.0.2.10:62041->203.0.113.1:443' \
+  'p202' 'cOther' 'u501' 'n192.0.2.10:62041->198.51.100.8:443'
+`
+	if err := os.WriteFile(executable, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resolver := NewCachedLsofResolver(time.Minute)
+	resolver.Executable = executable
+	resolver.RefreshInterval = time.Hour
+	resolver.ExactLookupInterval = time.Millisecond
+
+	first, err := resolver.LookupTransparentConnection(
+		context.Background(),
+		"192.0.2.10:62041",
+		"127.0.0.2:18082",
+		"203.0.113.1:443",
+	)
+	if err != nil || first.PID != 101 {
+		t.Fatalf("first target lookup = %#v, %v", first, err)
+	}
+	second, err := resolver.LookupTransparentConnection(
+		context.Background(),
+		"192.0.2.10:62041",
+		"127.0.0.2:18082",
+		"198.51.100.8:443",
+	)
+	if err != nil || second.PID != 202 {
+		t.Fatalf("second target lookup = %#v, %v", second, err)
+	}
+	if process, err := resolver.LookupTransparentConnection(
+		context.Background(),
+		"192.0.2.10:62041",
+		"127.0.0.2:18082",
+		"203.0.113.99:443",
+	); !errors.Is(err, ErrProcessLookupPending) {
+		t.Fatalf("ambiguous unmatched target lookup = %#v, %v; want deferred miss", process, err)
+	}
+}
+
+func TestCachedLsofResolverAcceptsUniqueOwnerWhenRedirectHidesRemote(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture is not available on Windows")
+	}
+	directory := t.TempDir()
+	executable := filepath.Join(directory, "lsof")
+	script := `#!/bin/sh
+printf '%s\n' \
+  'p303' 'ccurl' 'u501' 'n192.0.2.10:62041->127.0.0.2:18082'
+`
+	if err := os.WriteFile(executable, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resolver := NewCachedLsofResolver(time.Minute)
+	resolver.Executable = executable
+	resolver.RefreshInterval = time.Hour
+
+	process, err := resolver.LookupTransparentConnection(
+		context.Background(),
+		"192.0.2.10:62041",
+		"127.0.0.2:18082",
+		"203.0.113.1:443",
+	)
+	if err != nil || process.PID != 303 || process.Name != "curl" {
+		t.Fatalf("unique-owner lookup = %#v, %v", process, err)
 	}
 }

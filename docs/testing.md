@@ -16,6 +16,27 @@ make test-windows
 make test-race
 ```
 
+网络代理与回源专项矩阵：
+
+```bash
+make test-network-proxy
+```
+
+该目标固定运行透明桥、显式 MITM、系统代理回注、证书/传输旁路、回源失败回退、
+PF 规则和进程归属的竞态与静态检查。完成安装并停止生产 Guard 后，可在 macOS
+执行真实隔离数据面矩阵：
+
+```bash
+AGENTICGUARD_E2E_GUARD=$PWD/bin/guard \
+AGENTICGUARD_E2E_GATEWAY=127.0.0.1:28443 \
+AGENTICGUARD_E2E_SERVER_NAME=gateway \
+AGENTICGUARD_CREDENTIALS_DIR=/secure/test-pki \
+  make test-network-proxy-e2e
+```
+
+后者顺序验证动态本地代理回注与端口切换、真实 PF 本地回源/fail-open，以及显式
+HTTP/SOCKS5 代理、平台在线/离线和 fence 清理。
+
 文档与本地链接：
 
 ```bash

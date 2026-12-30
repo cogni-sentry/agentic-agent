@@ -34,6 +34,10 @@ pwsh -NoProfile -File .\e2e\windows\installer-mode-e2e.ps1 `
   -Installer .\dist\AgenticGuard-<version>-windows-x64-setup.exe
 ```
 
+macOS 隔离脚本必须使用已受系统信任的本地 MITM 目录，默认读取
+`/usr/local/agenticguard/config/certs/local-mitm`；也可通过
+`AGENTICGUARD_E2E_LOCAL_MITM_DIR` 指向测试安装的等价目录。脚本不会临时修改系统根证书信任。
+
 没有现成管理平台时，macOS 隔离脚本可使用仓库内的最小 mTLS Gateway 夹具：
 
 ```bash

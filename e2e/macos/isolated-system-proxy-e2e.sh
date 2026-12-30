@@ -14,6 +14,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 GUARD="${AGENTICGUARD_E2E_GUARD:-$ROOT_DIR/bin/guard}"
 FENCE="$ROOT_DIR/packaging/macos/bin/agenticguard-network-fence"
 PROXY_TEST="$ROOT_DIR/e2e/macos/isolated-connect-proxy.py"
+LOCAL_MITM_DIR="${AGENTICGUARD_E2E_LOCAL_MITM_DIR:-/usr/local/agenticguard/config/certs/local-mitm}"
 GATEWAY="${AGENTICGUARD_E2E_GATEWAY:-198.51.100.92:8443}"
 SERVER_NAME="${AGENTICGUARD_E2E_SERVER_NAME:-gateway}"
 CREDENTIALS="${AGENTICGUARD_CREDENTIALS_DIR:-/usr/local/agenticguard/config/certs}"
@@ -33,6 +34,10 @@ fi
 }
 [[ -r "$CREDENTIALS/ca.pem" && -r "$CREDENTIALS/mtls.pem" ]] || {
     echo "test deployment credentials are unavailable in $CREDENTIALS" >&2
+    exit 64
+}
+[[ -r "$LOCAL_MITM_DIR/local-mitm-ca.crt" ]] || {
+    echo "a system-trusted local MITM directory is required: $LOCAL_MITM_DIR" >&2
     exit 64
 }
 
@@ -130,8 +135,7 @@ done
 /usr/sbin/networksetup -getsecurewebproxy Wi-Fi >"$WORK/secureproxy.before"
 
 AI_IP="$(resolve_ipv4 "$AI_HOST")"
-"$GUARD" local-mitm init --dir "$WORK/local-mitm" --terminal-id "macos-proxy-e2e-$$" >/dev/null
-cp "$WORK/local-mitm/local-mitm-ca.crt" "$WORK/mitm-ca.crt"
+cp "$LOCAL_MITM_DIR/local-mitm-ca.crt" "$WORK/mitm-ca.crt"
 chmod 0644 "$WORK/mitm-ca.crt"
 printf '%s\n' \
     'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' \
@@ -304,7 +308,7 @@ start_guard() {
         --gateway "$gateway" --gateway-server-name "$SERVER_NAME" \
         --gateway-ca "$CREDENTIALS/ca.pem" \
         --client-cert "$CREDENTIALS/mtls.pem" --client-key "$CREDENTIALS/mtls.pem" \
-        --local-mitm-dir "$WORK/local-mitm" \
+        --local-mitm-dir "$LOCAL_MITM_DIR" \
         --app-id com.openai.codex \
         --state-file "$phase_dir/state.json" --state-db "$phase_dir/guard.db" \
         --bridge-socket "$phase_dir/guard.sock" \
@@ -516,8 +520,12 @@ reset_proxy_log
 sleep 0.2
 assert_client_proxy_after_cleanup
 curl --noproxy '*' -fsS --max-time 10 -o /dev/null https://www.apple.com/
-curl --noproxy '' --proxy http://127.0.0.1:7890 \
-    -fsS --max-time 10 -o /dev/null https://www.apple.com/
+if /usr/bin/nc -z 127.0.0.1 7890 >/dev/null 2>&1; then
+    curl --noproxy '' --proxy http://127.0.0.1:7890 \
+        -fsS --max-time 10 -o /dev/null https://www.apple.com/
+else
+    echo "no pre-existing proxy on 127.0.0.1:7890; isolated proxy preservation was already verified"
+fi
 /usr/sbin/networksetup -getwebproxy Wi-Fi >"$WORK/webproxy.after"
 /usr/sbin/networksetup -getsecurewebproxy Wi-Fi >"$WORK/secureproxy.after"
 cmp -s "$WORK/webproxy.before" "$WORK/webproxy.after"

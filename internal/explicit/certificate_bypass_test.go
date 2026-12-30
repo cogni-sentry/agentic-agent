@@ -14,11 +14,12 @@ import (
 )
 
 type capturedCertificateBypass struct {
-	bypass  bool
-	calls   int
-	process telemetry.ProcessInfo
-	host    string
-	wait    time.Duration
+	bypass    bool
+	calls     int
+	process   telemetry.ProcessInfo
+	host      string
+	wait      time.Duration
+	succeeded []string
 }
 
 func (bypass *capturedCertificateBypass) BypassBeforeInspection(
@@ -38,6 +39,10 @@ func (bypass *capturedCertificateBypass) ShouldBypass(
 	_ string,
 ) bool {
 	return bypass.bypass
+}
+
+func (bypass *capturedCertificateBypass) InspectionSucceeded(host string) {
+	bypass.succeeded = append(bypass.succeeded, host)
 }
 
 func TestExplicitProxyUsesPersistedCertificateBypassDecision(t *testing.T) {
@@ -171,5 +176,30 @@ func TestTrustedBridgeDoesNotWaitOnItsOwnCertificateInspectionLease(t *testing.T
 	bypass.Record(process, host)
 	if !proxy.bypassLocalMITM(host+":443", process, true) {
 		t.Fatal("recorded certificate rejection did not bypass trusted bridge traffic")
+	}
+}
+
+func TestTrustedBridgeCacheHitReleasesUnidentifiedInspectionLease(t *testing.T) {
+	bypass := transparent.NewCertificateBypass(time.Minute)
+	process := telemetry.ProcessInfo{
+		PID:        42,
+		AppID:      "com.example.bridge-client",
+		Executable: "/opt/example/bridge-client",
+	}
+	const host = "signal.example.com"
+	bypass.Record(process, host)
+	if bypass.BypassBeforeInspection(telemetry.ProcessInfo{}, host, 2*time.Second) {
+		t.Fatal("first unidentified connection unexpectedly bypassed")
+	}
+	proxy := &Proxy{config: Config{CertificateBypass: bypass}}
+	if !proxy.bypassLocalMITM(host+":443", process, true) {
+		t.Fatal("trusted bridge did not use persisted application bypass evidence")
+	}
+	started := time.Now()
+	if bypass.BypassBeforeInspection(telemetry.ProcessInfo{}, host, 2*time.Second) {
+		t.Fatal("fresh unidentified lease unexpectedly bypassed")
+	}
+	if elapsed := time.Since(started); elapsed > 250*time.Millisecond {
+		t.Fatalf("cache hit left a stale host lease that blocked the next connection for %s", elapsed)
 	}
 }

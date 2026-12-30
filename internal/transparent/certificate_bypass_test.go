@@ -93,6 +93,82 @@ func TestCertificateRejectionCoalescesConcurrentSDKConnections(t *testing.T) {
 	}
 }
 
+func TestCertificateBypassPendingLeaseIsScopedByIdentity(t *testing.T) {
+	bypass := NewCertificateBypass(time.Minute)
+	appA := telemetry.ProcessInfo{AppID: "com.example.a", TeamID: "TEAM1"}
+	appB := telemetry.ProcessInfo{AppID: "com.example.b", TeamID: "TEAM2"}
+
+	if bypass.BypassBeforeInspection(appA, "signal.example.com", time.Second) {
+		t.Fatal("first observed app unexpectedly bypassed")
+	}
+	if bypass.BypassBeforeInspection(appB, "signal.example.com", time.Second) {
+		t.Fatal("second observed app unexpectedly bypassed")
+	}
+	bypass.mu.Lock()
+	pending := len(bypass.pending)
+	bypass.mu.Unlock()
+	if pending != 2 {
+		t.Fatalf("pending leases = %d, want one per application identity", pending)
+	}
+}
+
+func TestCertificateBypassPendingLeaseIsRemovedAfterWait(t *testing.T) {
+	bypass := NewCertificateBypass(time.Minute)
+	process := telemetry.ProcessInfo{AppID: "com.example.a", TeamID: "TEAM1"}
+	if bypass.BypassBeforeInspection(process, "signal.example.com", time.Second) {
+		t.Fatal("first observed connection unexpectedly bypassed")
+	}
+	started := time.Now()
+	if bypass.BypassBeforeInspection(process, "signal.example.com", 30*time.Millisecond) {
+		t.Fatal("expired inspection lease unexpectedly produced bypass evidence")
+	}
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("lease waiter was not bounded: %s", elapsed)
+	}
+	bypass.mu.Lock()
+	pending := len(bypass.pending)
+	bypass.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("expired pending leases = %d, want 0", pending)
+	}
+}
+
+func TestCertificateInspectionCompletionReleasesHostWaiters(t *testing.T) {
+	bypass := NewCertificateBypass(time.Minute)
+	app := telemetry.ProcessInfo{AppID: "com.example.a", TeamID: "TEAM1"}
+	if bypass.BypassBeforeInspection(app, "signal.example.com", time.Second) {
+		t.Fatal("first identified connection unexpectedly bypassed")
+	}
+	if bypass.BypassBeforeInspection(telemetry.ProcessInfo{}, "signal.example.com", time.Second) {
+		t.Fatal("first unidentified connection unexpectedly bypassed")
+	}
+	bypass.InspectionSucceeded("signal.example.com")
+	bypass.mu.Lock()
+	pending := len(bypass.pending)
+	bypass.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pending leases after inspection completion = %d, want 0", pending)
+	}
+}
+
+func TestCertificateBypassCacheHitReleasesOtherPendingLease(t *testing.T) {
+	bypass := NewCertificateBypass(time.Minute)
+	app := telemetry.ProcessInfo{AppID: "com.example.a", TeamID: "TEAM1"}
+	bypass.Record(app, "signal.example.com")
+	if bypass.BypassBeforeInspection(telemetry.ProcessInfo{}, "signal.example.com", time.Second) {
+		t.Fatal("unidentified connection unexpectedly bypassed")
+	}
+	if !bypass.BypassBeforeInspection(app, "signal.example.com", time.Second) {
+		t.Fatal("persisted application evidence did not bypass")
+	}
+	bypass.mu.Lock()
+	pending := len(bypass.pending)
+	bypass.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pending leases after cache hit = %d, want 0", pending)
+	}
+}
+
 func TestCertificateBypassIsPerApplicationAndTargetHost(t *testing.T) {
 	now := time.Unix(1000, 0)
 	bypass := NewCertificateBypass(30 * time.Minute)

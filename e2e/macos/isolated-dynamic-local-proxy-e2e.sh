@@ -16,6 +16,7 @@ set -Eeuo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 GUARD="${AGENTICGUARD_E2E_GUARD:-$ROOT_DIR/bin/guard}"
 PROXY_TEST="$ROOT_DIR/e2e/macos/isolated-connect-proxy.py"
+LOCAL_MITM_DIR="${AGENTICGUARD_E2E_LOCAL_MITM_DIR:-/usr/local/agenticguard/config/certs/local-mitm}"
 SERVICE="${AGENTICGUARD_E2E_SERVICE:-Wi-Fi}"
 TARGET_USER="${AGENTICGUARD_TEST_USER:-${SUDO_USER:-}}"
 if [[ -z "$TARGET_USER" || "$TARGET_USER" == "root" ]]; then
@@ -27,6 +28,10 @@ fi
 }
 [[ -x "$PROXY_TEST" ]] || {
     echo "local CONNECT proxy fixture is unavailable: $PROXY_TEST" >&2
+    exit 64
+}
+[[ -r "$LOCAL_MITM_DIR/local-mitm-ca.crt" ]] || {
+    echo "a system-trusted local MITM directory is required: $LOCAL_MITM_DIR" >&2
     exit 64
 }
 
@@ -134,7 +139,7 @@ ORIGIN_CERT="$WORK/origin.pem"
     -keyout "$ORIGIN_KEY" -out "$ORIGIN_CSR" \
     -subj '/CN=localhost' >/dev/null 2>&1
 /usr/bin/openssl x509 -req -in "$ORIGIN_CSR" \
-    -CA "$CA_CERT" -CAkey "$CA_KEY" -CAcreateserial \
+    -CA "$CA_CERT" -CAkey "$CA_KEY" -CAcreateserial -CAserial "$WORK/ca.srl" \
     -out "$ORIGIN_CERT" -days 1 \
     -extfile <(printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n') \
     >/dev/null 2>&1
@@ -171,14 +176,12 @@ wait_port "$ORIGIN_PORT"
 wait_port "$PROXY_PORT_ONE"
 wait_port "$PROXY_PORT_TWO"
 
-"$GUARD" local-mitm init --dir "$WORK/local-mitm" \
-    --terminal-id "macos-dynamic-proxy-e2e-$$" >/dev/null
-cat "$WORK/local-mitm/local-mitm-ca.crt" "$CA_CERT" >"$WORK/client-ca-bundle.pem"
-chmod 0644 "$WORK/local-mitm/local-mitm-ca.crt" "$WORK/client-ca-bundle.pem"
+cat "$LOCAL_MITM_DIR/local-mitm-ca.crt" "$CA_CERT" >"$WORK/client-ca-bundle.pem"
+chmod 0644 "$WORK/client-ca-bundle.pem"
 
 "$GUARD" run \
     --listen "127.0.0.1:$TEST_PORT" --ui-listen "127.0.0.1:$UI_PORT" \
-    --local-mitm-dir "$WORK/local-mitm" \
+    --local-mitm-dir "$LOCAL_MITM_DIR" \
     --local-origin-ca "$CA_CERT" \
     --app-id com.openai.codex \
     --state-file "$WORK/state.json" --state-db "$WORK/guard.db" \
