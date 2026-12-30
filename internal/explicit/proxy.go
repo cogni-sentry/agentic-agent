@@ -160,6 +160,11 @@ type Config struct {
 	// original TLS connection cannot be replayed after termination, so Guard
 	// learns to preserve raw TLS for later connections from the same process.
 	OriginTLSIncompatibleHandler func(target string, process telemetry.ProcessInfo)
+	// OriginTransportIncompatibleHandler is called when a client repeats the
+	// same non-idempotent request, proving that the proxied response was not
+	// acceptable to it. Guard adds a short runtime-only fallback for the same
+	// application and target, then resumes proxy inspection after the lease.
+	OriginTransportIncompatibleHandler func(target string, process telemetry.ProcessInfo)
 	// CertificateAcceptedHandler releases concurrent connections waiting for
 	// the first MITM handshake to prove whether a client accepts the local CA.
 	CertificateAcceptedHandler func(target string, process telemetry.ProcessInfo)
@@ -290,6 +295,8 @@ type Proxy struct {
 	localMITMIssuer                terminalCertificateIssuer
 	directHTTPTransport            *http.Transport
 	directOriginFallback           *http.Transport
+	localMITMOriginRetries         *localMITMOriginRetryTracker
+	directHTTPTransportNoReuse     *http.Transport
 	originalProxyTransports        sync.Map
 	directOriginDestinations       sync.Map
 	directOriginBypassFailed       sync.Map
@@ -500,6 +507,7 @@ func NewProxy(config Config) (*Proxy, error) {
 	}
 	if proxy.localMITMIssuer != nil {
 		proxy.directHTTPTransport = newLocalOriginTransport()
+		proxy.localMITMOriginRetries = newLocalMITMOriginRetryTracker()
 		configureLocalOriginRootCAs(proxy.directHTTPTransport, config.LocalOriginCAs)
 		usesLocalProxy := configureLocalOriginTransportProxy(
 			proxy.directHTTPTransport,
@@ -524,6 +532,8 @@ func NewProxy(config Config) (*Proxy, error) {
 			config.GuardDirectSourcePortMin,
 			config.GuardDirectSourcePortMax,
 		)
+		proxy.directHTTPTransportNoReuse = proxy.directHTTPTransport.Clone()
+		proxy.directHTTPTransportNoReuse.DisableKeepAlives = true
 		if gatewayConfigured {
 			gatewayTransport, err := newGatewayAIAuditTransport(
 				config.GatewayAddress,

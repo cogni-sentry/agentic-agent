@@ -668,6 +668,15 @@ func runDaemon(arguments []string) error {
 				process.Executable,
 			)
 		},
+		OriginTransportIncompatibleHandler: func(target string, process telemetry.ProcessInfo) {
+			certificateBypass.RecordDynamic(process, target, 2*time.Minute)
+			recordOriginTransportIncompatible(telemetryStore, target, process)
+			log.Printf(
+				"client repeated identical request; dynamically switching this app and target to raw transport for subsequent connections target=%q process=%q lease=2m",
+				target,
+				process.Executable,
+			)
+		},
 		CertificateAcceptedHandler: func(target string, _ telemetry.ProcessInfo) {
 			certificateBypass.InspectionSucceeded(target)
 		},
@@ -1200,6 +1209,31 @@ func recordOriginTLSIncompatible(
 		"confirmed",
 		"原站 TLS 证书不符合 Guard 的标准校验；已降级为原生 TLS 透传，正文不可见",
 		[]string{"origin certificate verification incompatible"},
+		"local_direct",
+	)
+	store.End(id, telemetry.EndOptions{State: "closed", Route: "local_direct"})
+}
+
+func recordOriginTransportIncompatible(
+	store *telemetry.Store,
+	target string,
+	process telemetry.ProcessInfo,
+) {
+	if store == nil {
+		return
+	}
+	identity := telemetry.ApplicationIdentity(process)
+	id := flowid.NewFallback()
+	store.BeginWithOptions(id, telemetry.BeginOptions{
+		Mode: "transport_bypass", Route: "local_direct", Protocol: "tls",
+		Destination: target, Process: identity, Host: target,
+	})
+	store.SetClassification(
+		id,
+		"non_ai",
+		"confirmed",
+		"客户端重复发送相同请求，证明代理结果不兼容；已动态切换到临时直连，租约到期后自动恢复代理检查",
+		[]string{"client repeated an identical non-idempotent request"},
 		"local_direct",
 	)
 	store.End(id, telemetry.EndOptions{State: "closed", Route: "local_direct"})

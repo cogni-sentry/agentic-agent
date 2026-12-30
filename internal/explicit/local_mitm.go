@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,9 +54,192 @@ const (
 	// A loopback VPN/enterprise proxy can accept an HTTP request and then stop
 	// responding. Bound only idempotent requests so a stuck local route can
 	// fall back to a directly reachable origin instead of leaving pages loading.
-	localOriginProxySafeHeaderTimeout = 3 * time.Second
-	localOriginDirectBypassFailureTTL = 5 * time.Minute
+	localOriginProxySafeHeaderTimeout  = 3 * time.Second
+	localOriginDirectBypassFailureTTL  = 5 * time.Minute
+	localMITMOriginFallbackBodyMax     = 64 << 10
+	localMITMOriginFallbackRetryWindow = 5 * time.Second
+	localMITMOriginFallbackRetryCount  = 2
 )
+
+type localMITMOriginRetryTracker struct {
+	mu      sync.Mutex
+	repeats map[string]localMITMOriginRepeatState
+}
+
+type localMITMOriginRepeatState struct {
+	firstAt  time.Time
+	attempts int
+}
+
+type localMITMOriginFallbackAttempt struct {
+	repeated bool
+}
+
+func newLocalMITMOriginRetryTracker() *localMITMOriginRetryTracker {
+	return &localMITMOriginRetryTracker{
+		repeats: make(map[string]localMITMOriginRepeatState),
+	}
+}
+
+func localMITMOriginFallbackEligible(
+	request *http.Request,
+	scheme string,
+	classification aitraffic.Result,
+) bool {
+	if request == nil ||
+		classification.Class != aitraffic.ClassNonAI ||
+		!strings.EqualFold(strings.TrimSpace(scheme), "https") {
+		return false
+	}
+	switch request.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch,
+		http.MethodGet, http.MethodHead, http.MethodDelete, http.MethodOptions:
+	default:
+		return false
+	}
+	if request.URL == nil {
+		return false
+	}
+	if request.ContentLength < 0 ||
+		request.ContentLength > localMITMOriginFallbackBodyMax {
+		return false
+	}
+	switch request.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		if request.ContentLength <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func localMITMOriginFallbackKey(
+	process telemetry.ProcessInfo,
+	host, scheme, method, requestPath string,
+) string {
+	identity := ""
+	appID := strings.TrimSpace(process.AppID)
+	if appID != "" && !strings.EqualFold(appID, protocol.NetworkWideAppID) {
+		identity = appID
+		if teamID := strings.TrimSpace(process.TeamID); teamID != "" {
+			identity += "\x00" + teamID
+		}
+	} else if executable := strings.TrimSpace(process.Executable); executable != "" {
+		identity = filepath.Clean(executable)
+		if runtime.GOOS == "windows" {
+			identity = strings.ToLower(identity)
+		}
+	} else {
+		identity = strings.TrimSpace(process.Name)
+	}
+	if identity == "" {
+		return ""
+	}
+	return strings.Join(
+		[]string{
+			identity,
+			normalizeLocalMITMHost(host),
+			strings.ToLower(strings.TrimSpace(scheme)),
+			strings.ToUpper(strings.TrimSpace(method)),
+			requestPath,
+		},
+		"\x00",
+	)
+}
+
+func (tracker *localMITMOriginRetryTracker) arm(
+	process telemetry.ProcessInfo,
+	host, scheme string,
+	request *http.Request,
+	body []byte,
+) (string, bool, bool) {
+	if tracker == nil || request == nil || request.URL == nil {
+		return "", false, false
+	}
+	key := localMITMOriginFallbackKey(
+		process,
+		host,
+		scheme,
+		request.Method,
+		request.URL.Path,
+	)
+	if key == "" {
+		return "", false, false
+	}
+	trackRepeated := request.Method != http.MethodGet &&
+		request.Method != http.MethodHead &&
+		request.Method != http.MethodOptions
+	repeatKey := ""
+	if trackRepeated {
+		requestHash := sha256.New()
+		_, _ = requestHash.Write([]byte(request.URL.RequestURI()))
+		_, _ = requestHash.Write([]byte{0})
+		_, _ = requestHash.Write(body)
+		repeatKey = key + "\x00" + hex.EncodeToString(requestHash.Sum(nil))
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	now := time.Now()
+	repeated := false
+	if trackRepeated {
+		repeat := tracker.repeats[repeatKey]
+		if repeat.firstAt.IsZero() ||
+			now.Sub(repeat.firstAt) > localMITMOriginFallbackRetryWindow {
+			repeat = localMITMOriginRepeatState{firstAt: now}
+		}
+		repeat.attempts++
+		if repeat.attempts >= localMITMOriginFallbackRetryCount {
+			repeated = true
+			delete(tracker.repeats, repeatKey)
+		} else {
+			tracker.repeats[repeatKey] = repeat
+		}
+	}
+
+	return key, false, repeated
+}
+
+func (p *Proxy) beginLocalMITMOriginFallback(
+	request *http.Request,
+	meta localMITMConnection,
+	host, scheme string,
+	classification aitraffic.Result,
+) (*http.Request, *localMITMOriginFallbackAttempt) {
+	if p == nil ||
+		p.localMITMOriginRetries == nil ||
+		!localMITMOriginFallbackEligible(request, scheme, classification) {
+		return request, nil
+	}
+	body, readErr := io.ReadAll(io.LimitReader(
+		request.Body,
+		localMITMOriginFallbackBodyMax+1,
+	))
+	_ = request.Body.Close()
+	request.Body = io.NopCloser(bytes.NewReader(body))
+	if readErr != nil ||
+		len(body) > localMITMOriginFallbackBodyMax ||
+		int64(len(body)) != request.ContentLength {
+		return request, nil
+	}
+	key, _, repeated := p.localMITMOriginRetries.arm(
+		meta.process,
+		host,
+		scheme,
+		request,
+		body,
+	)
+	if key == "" {
+		return request, nil
+	}
+	firstRequest := request.Clone(
+		withLocalMITMOriginFreshConnection(request.Context()),
+	)
+	firstRequest.Body = io.NopCloser(bytes.NewReader(body))
+	firstRequest.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(body)), nil
+	}
+	return firstRequest, &localMITMOriginFallbackAttempt{repeated: repeated}
+}
 
 var localMITMResponseCopyBuffers = sync.Pool{
 	New: func() any {
@@ -131,6 +316,7 @@ type localMITMForwardContext struct {
 
 type originalUpstreamProxyContextKey struct{}
 type localMITMOriginRoundTripperContextKey struct{}
+type localMITMOriginFreshConnectionContextKey struct{}
 
 func withOriginalUpstreamProxy(
 	ctx context.Context,
@@ -154,6 +340,21 @@ func originalUpstreamProxy(ctx context.Context) string {
 	}
 	value, _ := ctx.Value(originalUpstreamProxyContextKey{}).(string)
 	return strings.TrimSpace(value)
+}
+
+func withLocalMITMOriginFreshConnection(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, localMITMOriginFreshConnectionContextKey{}, true)
+}
+
+func localMITMOriginUsesFreshConnection(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	fresh, _ := ctx.Value(localMITMOriginFreshConnectionContextKey{}).(bool)
+	return fresh
 }
 
 func newLocalOriginTransport() *http.Transport {
@@ -1552,23 +1753,32 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 	}
 	var response *http.Response
 	var err error
-	if route == "local_direct" {
-		response, err = p.roundTripLocalOriginWithDestination(
-			request,
-			scheme,
-			target,
-			meta.destination,
-			meta.origin,
-		)
-	} else {
-		response, err = p.roundTripLocalOriginWithDestination(
-			request,
-			scheme,
-			target,
-			meta.destination,
-			meta.origin,
+	originRequest, fallbackAttempt := p.beginLocalMITMOriginFallback(
+		request,
+		meta,
+		host,
+		scheme,
+		classification,
+	)
+	if fallbackAttempt != nil && fallbackAttempt.repeated {
+		if p.config.OriginTransportIncompatibleHandler != nil {
+			p.config.OriginTransportIncompatibleHandler(host, meta.process)
+		}
+		log.Printf(
+			"local MITM transport fallback: identical fast request repeated; dynamically switching subsequent client connections to raw transport for 2m host=%q method=%q path=%q process=%q",
+			host,
+			request.Method,
+			request.URL.Path,
+			meta.process.Executable,
 		)
 	}
+	response, err = p.roundTripLocalOriginWithDestination(
+		originRequest,
+		scheme,
+		target,
+		meta.destination,
+		meta.origin,
+	)
 	requestBytes := int64(len(sample))
 	if requestCounter != nil && requestCounter.bytes.Load() > requestBytes {
 		requestBytes = requestCounter.bytes.Load()
@@ -2528,7 +2738,17 @@ func (p *Proxy) roundTripLocalOriginWithDestination(
 			request, forward, hostHeader, target, destination, state,
 		)
 	}
-	response, err := p.directHTTPTransport.RoundTrip(forward)
+	originTransport := p.directHTTPTransport
+	if localMITMOriginUsesFreshConnection(forward.Context()) &&
+		p.directHTTPTransportNoReuse != nil {
+		// Connection-oriented SDKs may treat a reused upstream connection
+		// boundary as a failed RPC even when the HTTP status is 200. Keep them
+		// on the normal inspected path but give each bounded request its own
+		// origin connection, matching the client's native per-request TLS
+		// lifecycle.
+		originTransport = p.directHTTPTransportNoReuse
+	}
+	response, err := originTransport.RoundTrip(forward)
 	if err == nil && localOriginProxyRetrySafeStatus(forward.Method, response) {
 		if response.Body != nil {
 			_ = response.Body.Close()

@@ -41,6 +41,36 @@ func TestCertificateBypassForKnownApplicationIsDurableAndScoped(t *testing.T) {
 	}
 }
 
+func TestDynamicTransportFallbackIsRuntimeScopedAndRecovers(t *testing.T) {
+	now := time.Unix(100, 0)
+	bypass := NewCertificateBypass(time.Hour)
+	bypass.now = func() time.Time { return now }
+	appA := telemetry.ProcessInfo{AppID: "com.example.meeting", TeamID: "TEAM1"}
+	appB := telemetry.ProcessInfo{AppID: "com.example.other", TeamID: "TEAM1"}
+
+	bypass.RecordDynamic(appA, "meet.example.com", 30*time.Second)
+	if !bypass.ShouldBypass(appA, "MEET.EXAMPLE.COM:8443") {
+		t.Fatal("dynamic transport fallback did not cover the application and target")
+	}
+	if !bypass.ShouldRetainSession(appA, "meet.example.com") {
+		t.Fatal("dynamic fallback did not retain its raw transport session")
+	}
+	if bypass.ShouldBypass(appB, "meet.example.com") {
+		t.Fatal("dynamic fallback leaked to another application")
+	}
+	if bypass.ShouldBypass(appA, "other.example.com") {
+		t.Fatal("dynamic fallback leaked to another target")
+	}
+
+	now = now.Add(30 * time.Second)
+	if bypass.ShouldBypass(appA, "meet.example.com") {
+		t.Fatal("dynamic fallback did not automatically return to proxy inspection")
+	}
+	if bypass.ShouldRetainSession(appA, "meet.example.com") {
+		t.Fatal("expired dynamic fallback still retained a raw session")
+	}
+}
+
 func TestCertificateRejectionCoalescesConcurrentSDKConnections(t *testing.T) {
 	bypass := NewCertificateBypass(time.Minute)
 	process := telemetry.ProcessInfo{AppID: "com.example.meeting", TeamID: "TEAM1"}

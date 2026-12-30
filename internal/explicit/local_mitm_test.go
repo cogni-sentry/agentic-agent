@@ -60,6 +60,156 @@ func TestLocalMITMSourceUsesTrustedBridgeClientEndpoint(t *testing.T) {
 	}
 }
 
+func TestLocalMITMDoesNotDowngradeOnOriginTimeout(t *testing.T) {
+	release := make(chan struct{})
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(
+		writer http.ResponseWriter,
+		request *http.Request,
+	) {
+		select {
+		case <-request.Context().Done():
+		case <-release:
+		}
+	}))
+	defer origin.Close()
+	defer close(release)
+	process := telemetry.ProcessInfo{
+		PID: 42, Name: "slow-client", AppID: "com.example.slow",
+		TeamID: "EXAMPLETEAM", Executable: "/Applications/ExampleSlow.app/Contents/MacOS/ExampleSlow",
+	}
+	bypass := transparent.NewCertificateBypass(time.Hour)
+	handlerCalls := 0
+	proxy := &Proxy{
+		config: Config{
+			OriginTransportIncompatibleHandler: func(host string, got telemetry.ProcessInfo) {
+				handlerCalls++
+				bypass.RecordDynamic(got, host, time.Minute)
+			},
+		},
+		directHTTPTransport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, origin.Listener.Addr().String())
+			},
+		},
+	}
+	proxy.localMITMOriginRetries = newLocalMITMOriginRetryTracker()
+	target := "slow.example.test:443"
+	meta := localMITMConnection{
+		target: target, destination: target, process: process,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	request, err := http.NewRequestWithContext(
+		ctx, http.MethodPost, "https://slow.example.test/resource",
+		strings.NewReader(`{"op":"query"}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Host = "slow.example.test"
+	started := time.Now()
+	response, _, err := proxy.forwardLocalMITMRequest(request, "https", meta)
+	if response != nil {
+		_ = response.Body.Close()
+		t.Fatal("timed-out request unexpectedly returned a response")
+	}
+	if err == nil {
+		t.Fatal("client timeout did not reach the proxy path")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("proxy did not honor client timeout, elapsed %s", elapsed)
+	}
+	if handlerCalls != 0 {
+		t.Fatalf("timeout triggered transport fallback %d times, want 0", handlerCalls)
+	}
+	if bypass.ShouldBypass(process, "slow.example.test") {
+		t.Fatal("timeout incorrectly created a dynamic fallback")
+	}
+}
+
+func TestLocalMITMDownshiftsRepeatedSemanticRetryToDynamicFallback(t *testing.T) {
+	var originCalls atomic.Int32
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(
+		writer http.ResponseWriter,
+		_ *http.Request,
+	) {
+		originCalls.Add(1)
+		writer.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(writer, "ok")
+	}))
+	defer origin.Close()
+
+	process := telemetry.ProcessInfo{
+		PID: 43, Name: "meeting", AppID: "com.example.meeting",
+		TeamID: "EXAMPLETEAM", Executable: "/Applications/ExampleMeeting.app/Contents/MacOS/ExampleMeeting",
+	}
+	bypass := transparent.NewCertificateBypass(time.Hour)
+	handlerCalls := 0
+	proxy := &Proxy{
+		config: Config{
+			OriginTransportIncompatibleHandler: func(host string, got telemetry.ProcessInfo) {
+				handlerCalls++
+				bypass.RecordDynamic(got, host, time.Minute)
+			},
+		},
+		directHTTPTransport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, origin.Listener.Addr().String())
+			},
+		},
+	}
+	proxy.localMITMOriginRetries = newLocalMITMOriginRetryTracker()
+	meta := localMITMConnection{
+		target: "meeting.example.test:443", destination: "meeting.example.test:443",
+		process: process,
+	}
+	for call := 0; call < localMITMOriginFallbackRetryCount; call++ {
+		request := httptest.NewRequest(
+			http.MethodPost,
+			"https://meeting.example.test/xcast_main/videoapp/?seq=same",
+			strings.NewReader(`{"op":"query"}`),
+		)
+		request.Host = "meeting.example.test"
+		response, _, err := proxy.forwardLocalMITMRequest(request, "https", meta)
+		if err != nil {
+			t.Fatalf("request %d failed: %v", call+1, err)
+		}
+		if response == nil || response.StatusCode != http.StatusOK {
+			t.Fatalf("request %d response = %#v", call+1, response)
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+	}
+	if originCalls.Load() != localMITMOriginFallbackRetryCount {
+		t.Fatalf("origin received %d requests, want %d before dynamic switch", originCalls.Load(), localMITMOriginFallbackRetryCount)
+	}
+	if handlerCalls != 1 {
+		t.Fatalf("dynamic fallback handler calls = %d, want 1", handlerCalls)
+	}
+	if !bypass.ShouldBypass(process, "meeting.example.test") {
+		t.Fatal("repeated semantic retry did not arm the runtime fallback")
+	}
+}
+
+func TestLocalMITMOriginFallbackCoversReplaySafeHTTPSMethods(t *testing.T) {
+	nonAI := aitraffic.Result{Class: aitraffic.ClassNonAI}
+	for _, method := range []string{
+		http.MethodGet, http.MethodHead, http.MethodDelete, http.MethodOptions,
+		http.MethodPost, http.MethodPut, http.MethodPatch,
+	} {
+		body := io.Reader(nil)
+		if method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch {
+			body = strings.NewReader(`{"op":"query"}`)
+		}
+		request := httptest.NewRequest(method, "https://generic.example.test/resource", body)
+		if !localMITMOriginFallbackEligible(request, "https", nonAI) {
+			t.Errorf("%s request was not eligible for adaptive transport fallback", method)
+		}
+	}
+}
+
 func TestAIIdentificationContextLimitIsOneMiB(t *testing.T) {
 	const want = 1 << 20
 	if localMITMSampleBytes != want ||

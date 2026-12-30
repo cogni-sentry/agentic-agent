@@ -172,10 +172,10 @@ func networkSessionTLSInspection(
 	session telemetry.Session,
 ) (status, reason string) {
 	switch strings.ToLower(strings.TrimSpace(session.Mode)) {
-	case "certificate_bypass":
+	case "certificate_bypass", "transport_bypass":
 		reason = strings.TrimSpace(session.ClassificationReason)
 		if reason == "" {
-			reason = "客户端拒绝终端 MITM 证书，已降级为原生 TLS 透传"
+			reason = "连接与终端本地 MITM 不兼容，已降级为原生 TLS 透传"
 		}
 		return "mitm_incompatible", reason
 	case "local_mitm":

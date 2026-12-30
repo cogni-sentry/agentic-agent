@@ -32,6 +32,7 @@ type CertificateBypass struct {
 	mu                   sync.Mutex
 	persistMu            sync.Mutex
 	persistentEntries    map[string]time.Time
+	dynamicEntries       map[string]time.Time
 	hostEntries          map[string]time.Time
 	pending              map[string]*certificateBypassPending
 	persistencePath      string
@@ -64,6 +65,7 @@ func NewCertificateBypass(ttl time.Duration) *CertificateBypass {
 	return &CertificateBypass{
 		ttl:               ttl,
 		persistentEntries: make(map[string]time.Time),
+		dynamicEntries:    make(map[string]time.Time),
 		hostEntries:       make(map[string]time.Time),
 		pending:           make(map[string]*certificateBypassPending),
 		now:               time.Now,
@@ -174,6 +176,7 @@ func (bypass *CertificateBypass) Record(process telemetry.ProcessInfo, host stri
 	now := bypass.now()
 	if key != "" {
 		bypass.persistentEntries[key] = time.Time{}
+		delete(bypass.dynamicEntries, key)
 		delete(bypass.hostEntries, host)
 	} else {
 		bypass.hostEntries[host] = now.Add(min(bypass.ttl, unknownIdentityBypassTTL))
@@ -185,6 +188,34 @@ func (bypass *CertificateBypass) Record(process telemetry.ProcessInfo, host stri
 		close(pending.done)
 	}
 	bypass.persist()
+}
+
+// RecordDynamic adds a runtime-only, scoped transport fallback after the
+// client repeats an identical non-idempotent request, proving that the
+// proxied response is incompatible. This is deliberately not persisted: the
+// entry is a short circuit-breaker lease, and after it expires the next
+// connection probes the normal MITM path again.
+func (bypass *CertificateBypass) RecordDynamic(
+	process telemetry.ProcessInfo,
+	host string,
+	ttl time.Duration,
+) {
+	if bypass == nil || ttl <= 0 {
+		return
+	}
+	key := certificateBypassKey(process, host)
+	host = normalizeCertificateBypassHost(host)
+	if key == "" || host == "" {
+		return
+	}
+	bypass.mu.Lock()
+	bypass.dynamicEntries[key] = bypass.now().Add(ttl)
+	pending := bypass.pending[host]
+	delete(bypass.pending, host)
+	bypass.mu.Unlock()
+	if pending != nil {
+		close(pending.done)
+	}
 }
 
 // InspectionSucceeded releases concurrent connections waiting on a normal
@@ -235,8 +266,20 @@ func (bypass *CertificateBypass) ShouldRetainSession(
 	}
 	bypass.mu.Lock()
 	defer bypass.mu.Unlock()
-	expires, ok := bypass.persistentEntries[key]
-	return ok && (expires.IsZero() || bypass.now().Before(expires))
+	now := bypass.now()
+	if expires, ok := bypass.persistentEntries[key]; ok &&
+		(expires.IsZero() || now.Before(expires)) {
+		return true
+	}
+	expires, ok := bypass.dynamicEntries[key]
+	if !ok {
+		return false
+	}
+	if now.Before(expires) {
+		return true
+	}
+	delete(bypass.dynamicEntries, key)
+	return false
 }
 
 // BypassBeforeInspection returns true when Guard already has rejection
@@ -299,6 +342,12 @@ func (bypass *CertificateBypass) shouldBypassLocked(
 				return true
 			}
 			delete(bypass.persistentEntries, key)
+		}
+		if expires, ok := bypass.dynamicEntries[key]; ok {
+			if now.Before(expires) {
+				return true
+			}
+			delete(bypass.dynamicEntries, key)
 		}
 	}
 	// A process whose identity could not be resolved must not bypass through
