@@ -144,6 +144,11 @@ type Config struct {
 	// connections. Platform integrations use it when the native VPN admits only
 	// a specific signed client such as the system netcat binary.
 	OriginRelayDial func(context.Context, string, string) (net.Conn, error)
+	// LocalOriginDial is an optional terminal-aware dialer for local-MITM
+	// direct origin connections. It must preserve the same VPN/process-aware
+	// path as OriginRelayDial without routing origin traffic through the
+	// management gateway. Nil keeps the bounded native source-port pool.
+	LocalOriginDial func(context.Context, string, string) (net.Conn, error)
 	// DisableExplicitClientIdentity turns off socket-owner identification for
 	// requests that did not arrive on the trusted bridge. When false (default),
 	// the per-application policy also governs system-proxy traffic.
@@ -523,14 +528,16 @@ func NewProxy(config Config) (*Proxy, error) {
 			configureLocalOriginRootCAs(proxy.directOriginFallback, config.LocalOriginCAs)
 		}
 		if !usesLocalProxy {
-			configureLocalOriginDirectPorts(
+			configureLocalOriginDirect(
 				proxy.directHTTPTransport,
+				config.LocalOriginDial,
 				config.GuardDirectSourcePortMin,
 				config.GuardDirectSourcePortMax,
 			)
 		}
-		configureLocalOriginDirectPorts(
+		configureLocalOriginDirect(
 			proxy.directOriginFallback,
+			config.LocalOriginDial,
 			config.GuardDirectSourcePortMin,
 			config.GuardDirectSourcePortMax,
 		)

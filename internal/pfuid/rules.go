@@ -173,9 +173,14 @@ func RenderRules(config RuleConfig) (string, error) {
 			)
 		}
 		for _, interfaceName := range vpnInterfaces {
+			// Preserve the client's ephemeral source port. The NAT is only a
+			// VPN-loop guard; remapping a client flow into Guard's reserved
+			// egress-port range would make the later loopback exemption skip
+			// redirection, so the connection would bypass Guard and can hang
+			// at VPN admission.
 			fmt.Fprintf(
 				&rules,
-				"nat inet proto tcp from (%s) to %s port %s -> %s\n",
+				"nat inet proto tcp from (%s) to %s port %s -> %s static-port\n",
 				interfaceName,
 				redirectDestination4,
 				dstPorts,

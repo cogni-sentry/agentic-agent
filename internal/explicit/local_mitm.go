@@ -528,6 +528,25 @@ func configureLocalOriginDirectPorts(
 	}
 }
 
+// configureLocalOriginDirect prefers the terminal-aware origin dialer when
+// the platform supplies one. On macOS that dialer keeps destinations routed
+// through a VPN on the VPN client's admitted raw transport; the native guarded
+// source-port path remains the cross-platform fallback.
+func configureLocalOriginDirect(
+	transport *http.Transport,
+	dial func(context.Context, string, string) (net.Conn, error),
+	minimum, maximum int,
+) {
+	if transport == nil {
+		return
+	}
+	if dial != nil {
+		transport.DialContext = dial
+		return
+	}
+	configureLocalOriginDirectPorts(transport, minimum, maximum)
+}
+
 func dialReservedSourcePort(
 	ctx context.Context,
 	network, address string,
@@ -3175,6 +3194,9 @@ func (p *Proxy) directOriginTransportForDestination(
 	transport := base.Clone()
 	transport.Proxy = nil
 	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		if p.config.LocalOriginDial != nil {
+			return p.config.LocalOriginDial(ctx, network, dialDestination)
+		}
 		timeout := 30 * time.Second
 		if p.directHTTPTransport != nil {
 			timeout = localOriginProxySafeHeaderTimeout

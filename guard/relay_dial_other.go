@@ -19,3 +19,9 @@ func platformOriginRelayDialer(
 ) (net.Conn, error) {
 	return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, address)
 }
+
+// Other platforms retain the bounded native source-port pool configured by
+// internal/explicit; only Darwin needs a process-aware VPN helper.
+func platformLocalOriginDialer() func(context.Context, string, string) (net.Conn, error) {
+	return nil
+}

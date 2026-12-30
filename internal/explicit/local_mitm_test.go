@@ -1998,6 +1998,66 @@ func TestLocalOriginDirectTransportUsesGuardReservedSourcePort(t *testing.T) {
 	}
 }
 
+func TestLocalOriginDirectTransportUsesPlatformDialer(t *testing.T) {
+	authority, err := pki.EnsureLocalAuthority(t.TempDir(), "local-origin-platform-dialer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialed := make(chan string, 2)
+	platformDial := func(_ context.Context, network, address string) (net.Conn, error) {
+		if network != "tcp" {
+			return nil, errors.New("unexpected origin dial network")
+		}
+		dialed <- address
+		connection, peer := net.Pipe()
+		_ = peer.Close()
+		return connection, nil
+	}
+	proxy, err := NewProxy(Config{
+		GatewayOptional:          true,
+		LocalMITMCertificate:     authority.Certificate,
+		LocalMITMKey:             authority.PrivateKey,
+		LocalOriginDial:          platformDial,
+		GuardDirectSourcePortMin: protocol.GuardDirectSourcePortMin,
+		GuardDirectSourcePortMax: protocol.GuardDirectSourcePortMax,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	connection, err := proxy.directHTTPTransport.DialContext(
+		context.Background(),
+		"tcp",
+		"203.0.113.10:443",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = connection.Close()
+	if got := <-dialed; got != "203.0.113.10:443" {
+		t.Fatalf("platform origin dial address = %q", got)
+	}
+
+	// The address-pinned transport must keep the same platform route. A VPN
+	// client can permit the signed helper while rejecting Guard's own socket.
+	pinned := proxy.directOriginTransportForDestination(
+		"vpn.example.test:443",
+		"203.0.113.20:443",
+	)
+	connection, err = pinned.DialContext(
+		context.Background(),
+		"tcp",
+		"vpn.example.test:443",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = connection.Close()
+	if got := <-dialed; got != "203.0.113.20:443" {
+		t.Fatalf("platform pinned origin dial address = %q", got)
+	}
+}
+
 func TestSampleLocalMITMRequestPreservesProbeByte(t *testing.T) {
 	payload := bytes.Repeat([]byte("a"), localMITMSampleBytes+1)
 	sample, replay, truncated, err := sampleLocalMITMRequest(

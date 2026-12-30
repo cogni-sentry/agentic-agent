@@ -629,6 +629,7 @@ func runDaemon(arguments []string) error {
 		OriginRelayAllPorts:             *originRelayAllPorts,
 		OriginRelayCIDRs:                originRelayCIDRs,
 		OriginRelayDial:                 platformOriginRelayDialer,
+		LocalOriginDial:                 platformLocalOriginDialer(),
 		PassThroughTCPPorts:             passThroughTCPPorts,
 		LocalMITMCertificate: func() *x509.Certificate {
 			if localAuthority == nil {

@@ -347,8 +347,8 @@ func TestVPNInterfaceSourcesAreMappedBeforeLoopbackRedirection(t *testing.T) {
 		"no nat inet proto tcp from any to any port { 22, 3389 }",
 		"no nat inet proto tcp from any to { 198.51.100.50/32 }",
 		"no nat inet proto tcp from any to 10.20.30.1 port = 18004",
-		"nat inet proto tcp from (utun10) to 203.0.113.10 port 443 -> 192.0.2.10",
-		"nat inet proto tcp from (utun4) to 203.0.113.10 port 443 -> 192.0.2.10",
+		"nat inet proto tcp from (utun10) to 203.0.113.10 port 443 -> 192.0.2.10 static-port",
+		"nat inet proto tcp from (utun4) to 203.0.113.10 port 443 -> 192.0.2.10 static-port",
 	} {
 		if !strings.Contains(rules, expected) {
 			t.Errorf("VPN source mapping rule missing %q:\n%s", expected, rules)

@@ -86,6 +86,15 @@ func platformOriginRelayDialer(
 	return nil, lastErr
 }
 
+// platformLocalOriginDialer gives local-MITM direct origin traffic the same
+// VPN-process-aware transport used by relayed origins. Some enterprise VPNs
+// admit only their own application or an Apple-signed helper; a socket created
+// directly by Guard can otherwise be rejected even though the original client
+// connection works.
+func platformLocalOriginDialer() func(context.Context, string, string) (net.Conn, error) {
+	return platformOriginRelayDialer
+}
+
 func relaySourcePortInUse(err error) bool {
 	if err == nil {
 		return false
