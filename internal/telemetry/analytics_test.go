@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -120,6 +121,93 @@ func TestAnalyticsUsesDedicatedSQLiteAndIncrementalRollups(t *testing.T) {
 		flow.Target != "www.apple.com" || flow.Kind != "site" ||
 		flow.TrafficClass != "non_ai" || flow.Bytes != 50 {
 		t.Fatalf("site traffic flow = %#v", flow)
+	}
+}
+
+func TestRecoverInterruptedSessionsReconcilesStaleAnalyticsActiveState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "guard.db")
+	now := time.Now().UTC()
+	database, err := OpenSQLite(path, SQLiteOptions{
+		Retention: 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := &Session{
+		ID:                       "interrupted",
+		Mode:                     "local_mitm",
+		Route:                    "local_ai_gateway",
+		Protocol:                 "https",
+		State:                    "active",
+		Destination:              "api.example.test:443",
+		Host:                     "api.example.test",
+		TrafficClass:             "non_ai",
+		ClassificationConfidence: "confirmed",
+		LocalRoute:               "local_direct",
+		StartedAt:                now.Add(-time.Minute),
+		UpdatedAt:                now,
+	}
+	if err := database.SaveSession(session); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := OpenSQLite(path, SQLiteOptions{
+		Retention: 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if err := reopened.RecoverInterruptedSessions(); err != nil {
+		t.Fatal(err)
+	}
+	needed, err := reopened.analyticsReconcileNeededLocked(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !needed {
+		t.Fatal("interrupted session recovery did not request analytics reconciliation")
+	}
+	reopened.mu.Lock()
+	reconciled, err := reopened.reconcileAnalyticsLocked(context.Background())
+	reopened.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reconciled == 0 {
+		t.Fatal("interrupted session analytics were not reconciled")
+	}
+	snapshot, err := reopened.analytics.Snapshot(24*time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Traffic.ActiveSessions != 0 {
+		t.Fatalf("active sessions after restart = %d, want 0", snapshot.Traffic.ActiveSessions)
+	}
+
+	// Also cover installations that already closed the primary row with the
+	// earlier recovery code but still left the derived analytics active.
+	reopened.analytics.mu.Lock()
+	_, err = reopened.analytics.db.Exec(
+		`UPDATE session_facts SET active=1 WHERE session_id=?`,
+		session.ID,
+	)
+	reopened.analytics.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.RecoverInterruptedSessions(); err != nil {
+		t.Fatal(err)
+	}
+	needed, err = reopened.analyticsReconcileNeededLocked(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !needed {
+		t.Fatal("stale derived active analytics did not request reconciliation")
 	}
 }
 

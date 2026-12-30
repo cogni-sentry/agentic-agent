@@ -309,6 +309,18 @@ func (bridge *Bridge) handleConnection(ctx context.Context, client net.Conn) {
 		}
 		return
 	}
+	// A direct connection to the transparent listener reports the listener
+	// itself as SO_ORIGINAL_DST. Forwarding it back to the same listener creates
+	// a recursive relay that consumes descriptors and can make policy lookups
+	// time out. A connection whose original target is this listener never has a
+	// legitimate proxy path, so close it instead of dialing itself.
+	if endpointMatchesLocalAddr(target, client.LocalAddr()) {
+		bridge.config.Logf(
+			"transparent bridge: refusing recursive connection to local intercept listener %s",
+			target,
+		)
+		return
+	}
 	bridge.resolveFailures.reset()
 	originalTarget := target
 	clientReader := bufio.NewReaderSize(client, maxTLSRecordSize+5)
@@ -1630,6 +1642,23 @@ func (bridge *Bridge) dialDirect(ctx context.Context, target string) (net.Conn, 
 		}
 	}
 	return nil, lastErr
+}
+
+func endpointMatchesLocalAddr(endpoint string, localAddr net.Addr) bool {
+	local, ok := localAddr.(*net.TCPAddr)
+	if !ok {
+		return false
+	}
+	host, portText, err := net.SplitHostPort(strings.TrimSpace(endpoint))
+	if err != nil {
+		return false
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port != local.Port {
+		return false
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.Equal(local.IP)
 }
 
 func directRetryDelay(failures int) time.Duration {

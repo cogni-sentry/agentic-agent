@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,113 @@ import (
 	"time"
 	"unicode/utf8"
 )
+
+func TestSQLiteReadsDoNotBlockPolicyPersistence(t *testing.T) {
+	database, err := OpenSQLite(
+		filepath.Join(t.TempDir(), "guard.db"),
+		SQLiteOptions{Retention: 24 * time.Hour},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	now := time.Now().UTC()
+	if err := database.SaveSession(&Session{
+		ID: "reader-test", Mode: "local_direct", Route: "local_direct",
+		Protocol: "http", State: "closed", StartedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	database.mu.Lock()
+	type readResult struct {
+		page SessionPage
+		err  error
+	}
+	readDone := make(chan readResult, 1)
+	go func() {
+		page, err := database.QuerySessions(SessionQuery{PageSize: 1})
+		readDone <- readResult{page: page, err: err}
+	}()
+	select {
+	case result := <-readDone:
+		if result.err != nil {
+			database.mu.Unlock()
+			t.Fatal(result.err)
+		}
+		if result.page.Total != 1 {
+			database.mu.Unlock()
+			t.Fatalf("page total = %d", result.page.Total)
+		}
+	case <-time.After(2 * time.Second):
+		database.mu.Unlock()
+		t.Fatal("read API waited for the writer mutex")
+	}
+	database.mu.Unlock()
+
+	readTx, err := database.readDB.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := readTx.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&count); err != nil {
+		_ = readTx.Rollback()
+		t.Fatal(err)
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- database.SaveProcessObservation(
+			"policy:test", ProcessInfo{Name: "test-agent"}, now,
+		)
+	}()
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			_ = readTx.Rollback()
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		_ = readTx.Rollback()
+		t.Fatal("policy write waited for a read transaction")
+	}
+	if err := readTx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	database.analytics.mu.Lock()
+	analyticsDone := make(chan error, 1)
+	go func() {
+		_, err := database.analytics.Snapshot(24*time.Hour, now)
+		analyticsDone <- err
+	}()
+	select {
+	case err := <-analyticsDone:
+		if err != nil {
+			database.analytics.mu.Unlock()
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		database.analytics.mu.Unlock()
+		t.Fatal("analytics snapshot waited for an analytics writer")
+	}
+	bestEffortDone := make(chan error, 1)
+	go func() {
+		bestEffortDone <- database.analytics.TryRecordResources(
+			ResourceSnapshot{}, now,
+		)
+	}()
+	select {
+	case err := <-bestEffortDone:
+		if err != nil {
+			database.analytics.mu.Unlock()
+			t.Fatal(err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		database.analytics.mu.Unlock()
+		t.Fatal("best-effort snapshot sample waited for an analytics writer")
+	}
+	database.analytics.mu.Unlock()
+}
 
 func TestSQLiteSessionPaginationIsNotLimitedByMemoryCache(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "guard.db")

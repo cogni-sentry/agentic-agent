@@ -224,6 +224,32 @@ func (queue *sessionPersistenceQueue) FlushNow() {
 	queue.flushOnceLocked()
 }
 
+// TryFlush and TryFlushNow preserve read-your-writes when no writer is active.
+// A dashboard/session request must not stall behind a multi-second persistence
+// batch; in that case WAL contains the last committed snapshot and a later
+// request will observe the active batch once it commits.
+func (queue *sessionPersistenceQueue) TryFlush() {
+	if queue == nil || !queue.flushMu.TryLock() {
+		return
+	}
+	defer queue.flushMu.Unlock()
+	queue.mu.Lock()
+	due := queue.lastFlush.IsZero() ||
+		time.Since(queue.lastFlush) >= queue.interval
+	queue.mu.Unlock()
+	if due {
+		queue.flushOnceLocked()
+	}
+}
+
+func (queue *sessionPersistenceQueue) TryFlushNow() {
+	if queue == nil || !queue.flushMu.TryLock() {
+		return
+	}
+	defer queue.flushMu.Unlock()
+	queue.flushOnceLocked()
+}
+
 // DropSessions cancels queued states for records that have been superseded or
 // deleted. Taking flushMu first ensures an already-running batch cannot
 // re-create the row after the caller removes it.

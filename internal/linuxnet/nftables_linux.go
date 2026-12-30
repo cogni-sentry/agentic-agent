@@ -39,13 +39,14 @@ type NftBackend struct {
 }
 
 type NftBackendConfig struct {
-	InterceptPort       uint16
-	DowngradeQUIC       bool
-	EnableIPv6          bool
-	PassThroughPorts    []int
-	ManagementNetworks  []string
-	LocalProxyEndpoints []string
-	GuardCgroupPath     string
+	InterceptPort         uint16
+	DowngradeQUIC         bool
+	EnableIPv6            bool
+	PassThroughPorts      []int
+	ManagementNetworks    []string
+	LocalContainerSources []string
+	LocalProxyEndpoints   []string
+	GuardCgroupPath       string
 }
 
 func NewNftBackend(interceptPort uint16) (*NftBackend, error) {
@@ -96,16 +97,27 @@ func renderNftRules(config NftBackendConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	containerSources, err := normalizeNetworkPrefixes(config.LocalContainerSources)
+	if err != nil {
+		return "", fmt.Errorf("normalize local container source networks: %w", err)
+	}
 	localProxies, err := normalizeLocalProxyEndpoints(config.LocalProxyEndpoints)
 	if err != nil {
 		return "", err
 	}
-	var management4, management6 []string
+	var management4, management6, containerSources4, containerSources6 []string
 	for _, network := range management {
 		if network.Addr().Is4() {
 			management4 = append(management4, network.String())
 		} else {
 			management6 = append(management6, network.String())
+		}
+	}
+	for _, network := range containerSources {
+		if network.Addr().Is4() {
+			containerSources4 = append(containerSources4, network.String())
+		} else {
+			containerSources6 = append(containerSources6, network.String())
 		}
 	}
 	passThrough := map[int]struct{}{22: {}, 3389: {}}
@@ -134,6 +146,12 @@ func renderNftRules(config NftBackendConfig) (string, error) {
 	}
 	if len(management6) > 0 {
 		fmt.Fprintf(&rules, "    ip6 daddr { %s } return\n", strings.Join(management6, ", "))
+	}
+	if len(containerSources4) > 0 {
+		fmt.Fprintf(&rules, "    ip saddr { %s } return\n", strings.Join(containerSources4, ", "))
+	}
+	if len(containerSources6) > 0 {
+		fmt.Fprintf(&rules, "    ip6 saddr { %s } return\n", strings.Join(containerSources6, ", "))
 	}
 	localProxyPorts := make(map[string][]uint16)
 	for _, endpoint := range localProxies {
@@ -248,11 +266,22 @@ func (backend *NftBackend) SetEnabled(enabled bool) error {
 	}
 	backend.mu.Lock()
 	defer backend.mu.Unlock()
-	if enabled == backend.enabled {
-		return nil
-	}
 	if !enabled {
+		if !backend.enabled {
+			return nil
+		}
 		return backend.disableLocked()
+	}
+	if backend.enabled {
+		present, err := backend.tablePresentLocked()
+		if err != nil {
+			backend.enabled = false
+			return err
+		}
+		if present {
+			return nil
+		}
+		backend.enabled = false
 	}
 	_ = backend.disableLocked()
 	return backend.loadRulesLocked(backend.rules)
@@ -274,13 +303,37 @@ func (backend *NftBackend) SetQUICDowngrade(enabled bool) error {
 	}
 	config := backend.config
 	config.DowngradeQUIC = enabled
+	return backend.updateConfigLocked(config)
+}
+
+// SetLocalContainerSources refreshes the local Docker bridge source bypasses.
+// Docker may create bridge interfaces after Guard starts; refreshing keeps
+// host-to-container service traffic out of transparent interception without
+// restarting Guard or widening the bypass to arbitrary private networks.
+func (backend *NftBackend) SetLocalContainerSources(sources []string) error {
+	if backend == nil {
+		return errors.New("nftables backend is unavailable")
+	}
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	config := backend.config
+	config.LocalContainerSources = append([]string(nil), sources...)
+	return backend.updateConfigLocked(config)
+}
+
+func (backend *NftBackend) updateConfigLocked(config NftBackendConfig) error {
 	nextRules, err := renderNftRules(config)
 	if err != nil {
 		return err
 	}
+	if nextRules == backend.rules {
+		backend.config = config
+		backend.downgradeQUIC = config.DowngradeQUIC
+		return nil
+	}
 	if !backend.enabled {
 		backend.config = config
-		backend.downgradeQUIC = enabled
+		backend.downgradeQUIC = config.DowngradeQUIC
 		backend.rules = nextRules
 		return nil
 	}
@@ -293,7 +346,7 @@ func (backend *NftBackend) SetQUICDowngrade(enabled bool) error {
 		return err
 	}
 	backend.config = config
-	backend.downgradeQUIC = enabled
+	backend.downgradeQUIC = config.DowngradeQUIC
 	backend.rules = nextRules
 	return nil
 }
@@ -308,6 +361,24 @@ func (backend *NftBackend) loadRulesLocked(rules string) error {
 	}
 	backend.enabled = true
 	return nil
+}
+
+func (backend *NftBackend) tablePresentLocked() (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), nftCommandTimeout)
+	defer cancel()
+	command := exec.CommandContext(ctx, "nft", "list", "table", "inet", backend.tableName)
+	output, err := command.CombinedOutput()
+	if err == nil {
+		return true, nil
+	}
+	if bytes.Contains(output, []byte("No such file or directory")) {
+		return false, nil
+	}
+	return false, fmt.Errorf(
+		"inspect nftables interception: %w: %s",
+		err,
+		strings.TrimSpace(string(output)),
+	)
 }
 
 func (backend *NftBackend) disableLocked() error {

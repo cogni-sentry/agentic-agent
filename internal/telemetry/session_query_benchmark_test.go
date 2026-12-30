@@ -49,4 +49,20 @@ func BenchmarkQuerySessionsLargeHistory(b *testing.B) {
 			Page:   1, PageSize: 20, Summary: true,
 		})
 	})
+	b.Run("recent_ai_snapshot", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := store.LoadRecentAISessions(20); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("recent_security_snapshot", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := store.LoadRecentSecuritySessions(60); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

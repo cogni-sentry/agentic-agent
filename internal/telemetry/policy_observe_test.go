@@ -1,11 +1,57 @@
 package telemetry
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
 	"agentic-agent/internal/proxypolicy"
 )
+
+func TestObserveProcessDoesNotBlockOnDatabaseWriter(t *testing.T) {
+	database, err := OpenSQLite(
+		filepath.Join(t.TempDir(), "guard.db"),
+		SQLiteOptions{Retention: time.Hour},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	store := NewStore(1, time.Now(), "", "", "", "", nil)
+	if err := store.AttachSQLite(database); err != nil {
+		t.Fatal(err)
+	}
+	database.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		store.ObserveProcess(ProcessInfo{
+			PID: 42, Name: "policy-client", Executable: "/usr/bin/policy-client",
+		})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		database.mu.Unlock()
+		t.Fatal("policy observation waited for the database writer")
+	}
+	database.mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		observations, err := database.LoadProcessObservations()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(observations) == 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("asynchronous process observation was not persisted")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
 
 func TestObserveProcessesSkipsUnchangedEntries(t *testing.T) {
 	store := NewStore(1, time.Now(), "", "", "", "", nil)

@@ -41,6 +41,32 @@ func TestContentStructuresCarrySessionProtocolAnalysis(t *testing.T) {
 	}
 }
 
+func TestOpenAIChatResponsePreviewExcludesFinishReason(t *testing.T) {
+	responseBody := []byte(`{
+		"id":"chat-1","object":"chat.completion","model":"gpt-test",
+		"choices":[{
+			"index":0,
+			"message":{"role":"assistant","content":"benign-response"},
+			"finish_reason":"stop"
+		}]
+	}`)
+	preview, truncated := ResponseContentPreview(responseBody)
+	if truncated || preview != "benign-response" {
+		t.Fatalf("response preview = %q truncated=%t", preview, truncated)
+	}
+	structure := ResponseStructure(responseBody, preview)
+	if structure == nil || len(structure.Messages) != 1 ||
+		structure.Messages[0].Role != "assistant" ||
+		structure.Messages[0].Content != "benign-response" {
+		t.Fatalf("response structure = %#v", structure)
+	}
+	if structure.Protocol == nil ||
+		structure.Protocol.API != sessionproto.APIOpenAIChat ||
+		structure.Protocol.StopReason != "stop" {
+		t.Fatalf("response protocol = %#v", structure.Protocol)
+	}
+}
+
 func TestBoundAIStructureDeepCopiesProtocolAnalysis(t *testing.T) {
 	source := &AIContentStructure{
 		Format: "json",

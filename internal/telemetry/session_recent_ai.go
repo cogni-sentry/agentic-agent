@@ -38,9 +38,7 @@ func (store *SQLiteDB) LoadRecentAISessions(limit int) ([]Session, error) {
 	if store == nil || limit <= 0 {
 		return nil, nil
 	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	rows, err := store.db.Query(
+	rows, err := store.readDatabase().Query(
 		`SELECT `+sessionSnapshotSelectColumns+`
 		 FROM sessions
 		 WHERE `+classifiedTrafficClassSQL+`='ai'
@@ -80,9 +78,7 @@ func (store *SQLiteDB) LoadRecentSecuritySessions(limit int) ([]Session, error) 
 	if store == nil || limit <= 0 {
 		return nil, nil
 	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	rows, err := store.db.Query(
+	rows, err := store.readDatabase().Query(
 		`WITH match_rows AS (
 		     SELECT s.id, s.updated_at, 'request' AS direction,
 		            COALESCE(json_extract(m.value, '$.rule_id'), '') AS rule_id,

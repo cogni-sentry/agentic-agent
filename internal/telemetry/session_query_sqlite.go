@@ -42,9 +42,7 @@ const substantiveAISessionFilterSQL = substantiveAIContentSQL + ` AND NOT (
 // those totals as filter counts can advertise sessions already absent from the
 // primary list.
 func (store *SQLiteDB) SessionCounts() (total, ai, nonAI int64, err error) {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	err = store.db.QueryRow(`
+	err = store.readDatabase().QueryRow(`
 		SELECT COUNT(*),
 		       COALESCE(SUM(CASE
 		         WHEN LOWER(COALESCE(
@@ -78,8 +76,7 @@ func (store *SQLiteDB) QuerySessions(query SessionQuery) (SessionPage, error) {
 	class := strings.ToLower(strings.TrimSpace(query.Class))
 	contentEvidence := strings.ToLower(strings.TrimSpace(query.ContentEvidence))
 
-	store.mu.Lock()
-	defer store.mu.Unlock()
+	db := store.readDatabase()
 	clauses := []string{"1=1"}
 	arguments := make([]any, 0, 5)
 	if state != "" {
@@ -129,7 +126,7 @@ func (store *SQLiteDB) QuerySessions(query SessionQuery) (SessionPage, error) {
 		return store.queryGroupedSessions(query, where, arguments)
 	}
 	var total int
-	if err := store.db.QueryRow(
+	if err := db.QueryRow(
 		"SELECT COUNT(*) FROM sessions WHERE "+where,
 		arguments...,
 	).Scan(&total); err != nil {
@@ -169,7 +166,7 @@ func (store *SQLiteDB) QuerySessions(query SessionQuery) (SessionPage, error) {
 		orderExpression = "started_at"
 	}
 	pageArguments := append(append([]any{}, arguments...), query.PageSize, (query.Page-1)*query.PageSize)
-	rows, err := store.db.Query(
+	rows, err := db.Query(
 		`SELECT id, mode, route, protocol, state, source, destination,
 		        guard_endpoint, process_json, method, host, path, status_code,
 		        request_bytes, response_bytes, classification_json, ai_content_json, latency_ms,
@@ -257,9 +254,7 @@ func sqlPlaceholders(count int) string {
 // SessionByID reads one complete session on demand. List queries omit the
 // role-aware content structures; explicit inspection still receives them.
 func (store *SQLiteDB) SessionByID(id string) (*Session, error) {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	row := store.db.QueryRow(
+	row := store.readDatabase().QueryRow(
 		`SELECT id, mode, route, protocol, state, source, destination,
 		        guard_endpoint, process_json, method, host, path, status_code,
 		        request_bytes, response_bytes, classification_json, ai_content_json, latency_ms,

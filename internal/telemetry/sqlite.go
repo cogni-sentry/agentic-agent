@@ -20,6 +20,7 @@ import (
 
 type SQLiteDB struct {
 	db         *sql.DB
+	readDB     *sql.DB
 	analytics  *AnalyticsDB
 	path       string
 	backupPath string
@@ -27,6 +28,7 @@ type SQLiteDB struct {
 	retain     int
 	retention  time.Duration
 	mu         sync.Mutex
+	saveMu     sync.Mutex
 }
 
 type MaintenanceResult struct {
@@ -94,7 +96,29 @@ func OpenSQLite(path string, options SQLiteOptions) (*SQLiteDB, error) {
 		_ = analytics.Close()
 		return nil, err
 	}
+	readOnly, err := sql.Open(
+		"sqlite",
+		"file:"+absolute+"?mode=ro&_pragma=busy_timeout(5000)",
+	)
+	if err != nil {
+		_ = database.Close()
+		_ = analytics.Close()
+		return nil, fmt.Errorf("open sqlite reader: %w", err)
+	}
+	readOnly.SetMaxOpenConns(8)
+	readOnly.SetMaxIdleConns(8)
+	store.readDB = readOnly
 	return store, nil
+}
+
+func (store *SQLiteDB) readDatabase() *sql.DB {
+	if store == nil {
+		return nil
+	}
+	if store.readDB != nil {
+		return store.readDB
+	}
+	return store.db
 }
 
 func (store *SQLiteDB) backfillAnalytics() error {
@@ -638,7 +662,12 @@ func (store *SQLiteDB) RecoverInterruptedSessions() error {
 	// outcome. They are closed with a note instead of being flagged as proxy
 	// failures: a restart (upgrade, task restart) would otherwise paint the whole
 	// dashboard red even though nothing about the traffic path was wrong.
-	_, err := store.db.Exec(
+	transaction, err := store.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin interrupted session recovery: %w", err)
+	}
+	defer transaction.Rollback()
+	result, err := transaction.Exec(
 		`UPDATE sessions
 		 SET state='closed', error='interrupted: guard restarted while the session was active',
 		     updated_at=?, ended_at=?, duration_ms=MAX(0, duration_ms)
@@ -648,6 +677,30 @@ func (store *SQLiteDB) RecoverInterruptedSessions() error {
 	)
 	if err != nil {
 		return fmt.Errorf("recover interrupted sessions: %w", err)
+	}
+	recovered, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count recovered interrupted sessions: %w", err)
+	}
+	// The analytics database mirrors the active flag from the primary session
+	// table. A crash can leave primary rows active, and a restart with the
+	// previous recovery logic could leave the derived analytics rows active
+	// even after the primary rows were closed. Reconcile in either case so the
+	// dashboard never carries phantom active connections across generations.
+	reconcile := recovered > 0
+	if !reconcile && store.analytics != nil {
+		reconcile, err = store.analytics.hasActiveSessions()
+		if err != nil {
+			return fmt.Errorf("inspect active session analytics: %w", err)
+		}
+	}
+	if reconcile {
+		if err := markAnalyticsReconcileNeeded(transaction); err != nil {
+			return err
+		}
+	}
+	if err := transaction.Commit(); err != nil {
+		return fmt.Errorf("commit interrupted session recovery: %w", err)
 	}
 	return nil
 }
@@ -942,11 +995,34 @@ func (store *SQLiteDB) SaveSessions(sessions []*Session) error {
 	if store == nil || len(sessions) == 0 {
 		return nil
 	}
+	store.saveMu.Lock()
+	defer store.saveMu.Unlock()
+	saved, err := store.saveSessionsMain(sessions)
+	if err != nil {
+		return err
+	}
+	if store.analytics != nil && len(saved) > 0 {
+		if err := store.analytics.UpsertSessions(saved); err != nil {
+			return fmt.Errorf("update session analytics batch: %w", err)
+		}
+		store.mu.Lock()
+		err := store.clearAnalyticsReconcileNeeded(context.Background())
+		store.mu.Unlock()
+		if err != nil {
+			return fmt.Errorf("clear analytics reconciliation marker: %w", err)
+		}
+	}
+	return nil
+}
+
+func (store *SQLiteDB) saveSessionsMain(
+	sessions []*Session,
+) ([]*Session, error) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	transaction, err := store.db.Begin()
 	if err != nil {
-		return fmt.Errorf("begin session batch: %w", err)
+		return nil, fmt.Errorf("begin session batch: %w", err)
 	}
 	defer transaction.Rollback()
 	saved := make([]*Session, 0, len(sessions))
@@ -960,7 +1036,7 @@ func (store *SQLiteDB) SaveSessions(sessions []*Session) error {
 			}
 			normalized, sessionArguments, prepareErr := prepareSessionForStorage(session)
 			if prepareErr != nil {
-				return prepareErr
+				return nil, prepareErr
 			}
 			arguments = append(arguments, sessionArguments...)
 			saved = append(saved, normalized)
@@ -970,26 +1046,18 @@ func (store *SQLiteDB) SaveSessions(sessions []*Session) error {
 			continue
 		}
 		if _, execErr := transaction.Exec(saveSessionsSQL(rows), arguments...); execErr != nil {
-			return fmt.Errorf("save session batch: %w", execErr)
+			return nil, fmt.Errorf("save session batch: %w", execErr)
 		}
 	}
 	if store.analytics != nil {
 		if err := markAnalyticsReconcileNeeded(transaction); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := transaction.Commit(); err != nil {
-		return fmt.Errorf("commit session batch: %w", err)
+		return nil, fmt.Errorf("commit session batch: %w", err)
 	}
-	if store.analytics != nil && len(saved) > 0 {
-		if err := store.analytics.UpsertSessions(saved); err != nil {
-			return fmt.Errorf("update session analytics batch: %w", err)
-		}
-		if err := store.clearAnalyticsReconcileNeeded(context.Background()); err != nil {
-			return fmt.Errorf("clear analytics reconciliation marker: %w", err)
-		}
-	}
-	return nil
+	return saved, nil
 }
 
 func (store *SQLiteDB) DeleteSession(id string) error {
@@ -2192,7 +2260,13 @@ func (store *SQLiteDB) Close() error {
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	err := store.db.Close()
+	var err error
+	if store.readDB != nil {
+		err = store.readDB.Close()
+	}
+	if closeErr := store.db.Close(); err == nil {
+		err = closeErr
+	}
 	if store.analytics != nil {
 		if analyticsErr := store.analytics.Close(); err == nil {
 			err = analyticsErr

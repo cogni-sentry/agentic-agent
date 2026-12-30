@@ -30,6 +30,7 @@ func (store *SQLiteDB) queryGroupedSessions(
 	where string,
 	arguments []any,
 ) (SessionPage, error) {
+	db := store.readDatabase()
 	contentEvidence := strings.ToLower(strings.TrimSpace(query.ContentEvidence))
 	sortKey := strings.ToLower(strings.TrimSpace(query.Sort))
 	if strings.TrimSpace(query.Search) == "" &&
@@ -46,7 +47,7 @@ func (store *SQLiteDB) queryGroupedSessions(
 	}
 	cte := groupedSessionCTE(where)
 	var total int
-	if err := store.db.QueryRow(
+	if err := db.QueryRow(
 		cte+` SELECT
 			COUNT(*) -
 			COUNT(CASE WHEN computed_class='ai' THEN 1 END) +
@@ -178,7 +179,7 @@ func (store *SQLiteDB) queryGroupedSessions(
 		FROM combined
 		ORDER BY ` + orderExpression + ` ` + order + `, id ` + order + `
 		LIMIT ? OFFSET ?`
-	rows, err := store.db.Query(
+	rows, err := db.Query(
 		statement,
 		pageArguments...,
 	)
@@ -219,11 +220,12 @@ func (store *SQLiteDB) queryGroupedSessions(
 func (store *SQLiteDB) queryGroupedSessionsByStarted(
 	query SessionQuery,
 ) (SessionPage, error) {
+	db := store.readDatabase()
 	var totalRows, aiRows, aiGroups int
-	if err := store.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&totalRows); err != nil {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&totalRows); err != nil {
 		return SessionPage{}, fmt.Errorf("count sessions: %w", err)
 	}
-	if err := store.db.QueryRow(
+	if err := db.QueryRow(
 		`SELECT COUNT(*),
 		        COUNT(DISTINCT json_array('ai', `+aiAgentKeySQL("")+`))
 		 FROM sessions
@@ -342,7 +344,7 @@ func (store *SQLiteDB) queryGroupedSessionsByStarted(
 		)
 		ORDER BY started_at ` + order + `, id ` + order + `
 		LIMIT ? OFFSET ?`
-	rows, err := store.db.Query(statement, pageArguments...)
+	rows, err := db.Query(statement, pageArguments...)
 	if err != nil {
 		return SessionPage{}, fmt.Errorf("query grouped session page by start: %w", err)
 	}

@@ -3,12 +3,26 @@
 package main
 
 import (
+	"agentic-agent/internal/adr"
 	"agentic-agent/internal/runtimecapture"
 )
 
-func newRuntimeCaptureController(runtimeCaptureOptions) (runtimecapture.Controller, error) {
-	return runtimecapture.UnavailableController{
-		Platform: "linux",
-		Reason:   "runtime collection is delivered by management platform plugins; no collector is embedded in Guard",
-	}, nil
+func newRuntimeCaptureController(
+	options runtimeCaptureOptions,
+) (runtimecapture.Controller, error) {
+	return adr.NewManager(adr.Config{
+		Enabled:              options.Enabled,
+		RequireGatewayPolicy: options.RequireGatewayPolicy,
+		GatewayPolicyEnabled: options.GatewayPolicyEnabled,
+		BinaryPath:           options.BinaryPath,
+		CollectorConfig:      options.CollectorConfig,
+		WorkDirectory:        options.WorkDirectory,
+		TerminalID:           options.TerminalID,
+		AppID:                options.AppID,
+		TeamID:               options.TeamID,
+		BatchDuration:        options.BatchDuration,
+		Remote:               options.Remote,
+		Targets:              options.Targets,
+		LimitProcess:         adr.LimitCollectorCPU,
+	})
 }

@@ -271,3 +271,71 @@ func TestNftablesFallbackCapturesAllUsersAndOriginalDestination(t *testing.T) {
 		t.Fatalf("nftables table remained after disable: %s", output)
 	}
 }
+
+func TestNftablesBackendReinstallsExternallyRemovedTable(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("nftables integration requires root")
+	}
+	if _, err := exec.LookPath("nft"); err != nil {
+		t.Skip("nft is unavailable")
+	}
+	guardCgroup := filepath.Join(
+		"/sys/fs/cgroup",
+		fmt.Sprintf("agenticguard-nft-guard-test-%d", os.Getpid()),
+	)
+	if err := os.Mkdir(guardCgroup, 0o755); err != nil {
+		t.Skipf("nftables integration requires a writable cgroup hierarchy: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(guardCgroup) })
+
+	backend, err := NewNftBackendWithConfig(NftBackendConfig{
+		InterceptPort:    18083,
+		EnableIPv6:       true,
+		PassThroughPorts: []int{22, 3389},
+		GuardCgroupPath:  guardCgroup,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	if err := backend.SetEnabled(true); err != nil {
+		if nftCgroupPathUnavailable(err.Error()) {
+			t.Skipf("nft cannot resolve the test cgroup in this namespace: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if output, err := exec.Command(
+		"nft",
+		"delete",
+		"table",
+		"inet",
+		backend.tableName,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("delete nftables table: %v: %s", err, output)
+	}
+	if output, err := exec.Command(
+		"nft",
+		"list",
+		"table",
+		"inet",
+		backend.tableName,
+	).CombinedOutput(); err == nil {
+		t.Fatalf("nftables table still exists after external delete: %s", output)
+	}
+
+	if err := backend.SetEnabled(true); err != nil {
+		t.Fatalf("re-enable after external table removal: %v", err)
+	}
+	if output, err := exec.Command(
+		"nft",
+		"list",
+		"table",
+		"inet",
+		backend.tableName,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("nftables table was not reinstalled: %v: %s", err, output)
+	}
+	if !backend.enabled {
+		t.Fatal("nftables backend did not restore its enabled state")
+	}
+}

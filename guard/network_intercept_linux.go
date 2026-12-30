@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -66,7 +67,13 @@ type linuxNativeBackendOptions struct {
 	EnableIPv6          bool
 	PassThroughPorts    []int
 	ManagementNetworks  []string
+	LocalContainerSources []string
 	LocalProxyEndpoints []string
+}
+
+type localNetworkInterface struct {
+	name  string
+	addrs []net.Addr
 }
 
 func defaultNetworkInterceptMode() string {
@@ -113,6 +120,7 @@ func startPlatformNetworkIntercept(
 		return nil, err
 	}
 	managementNetworks := linuxManagementNetworks(ctx, config.ManagementEndpoints)
+	localContainerSources := linuxLocalContainerSourceAddresses()
 	backend, selectedMode, err := newLinuxNativeBackend(linuxNativeBackendOptions{
 		Mode:                mode,
 		InterceptPort:       uint16(port),
@@ -120,6 +128,7 @@ func startPlatformNetworkIntercept(
 		EnableIPv6:          ipv6Available,
 		PassThroughPorts:    config.PassThroughPorts,
 		ManagementNetworks:  managementNetworks,
+		LocalContainerSources: localContainerSources,
 		LocalProxyEndpoints: localProxyEndpoints,
 	})
 	if err != nil {
@@ -229,6 +238,22 @@ func startPlatformNetworkIntercept(
 				continue
 			case <-ticker.C:
 			}
+			if updater, ok := backend.(interface {
+				SetLocalContainerSources([]string) error
+			}); ok {
+				if err := updater.SetLocalContainerSources(
+					linuxLocalContainerSourceAddresses(),
+				); err != nil {
+					_ = backend.SetEnabled(false)
+					active = false
+					setStatus(
+						false,
+						"degraded",
+						"Local container routing update failed; routing directly",
+					)
+					continue
+				}
+			}
 			if config.QUICDowngradeEnabled != nil {
 				if err := backend.SetQUICDowngrade(config.QUICDowngradeEnabled()); err != nil {
 					_ = backend.SetEnabled(false)
@@ -333,6 +358,7 @@ func newLinuxNativeBackend(
 			EnableIPv6:          options.EnableIPv6,
 			PassThroughPorts:    append([]int(nil), options.PassThroughPorts...),
 			ManagementNetworks:  append([]string(nil), options.ManagementNetworks...),
+			LocalContainerSources: append([]string(nil), options.LocalContainerSources...),
 			LocalProxyEndpoints: append([]string(nil), options.LocalProxyEndpoints...),
 			GuardCgroupPath:     currentLinuxProcessCgroup(),
 		})
@@ -357,6 +383,88 @@ func currentLinuxProcessCgroup() string {
 		}
 	}
 	return ""
+}
+
+func linuxLocalContainerSourceAddresses() []string {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		log.Printf("enumerate local container interfaces: %v", err)
+		return nil
+	}
+	observed := make([]localNetworkInterface, 0, len(interfaces))
+	for _, networkInterface := range interfaces {
+		if !dockerBridgeInterface(networkInterface.Name) {
+			continue
+		}
+		addrs, err := networkInterface.Addrs()
+		if err != nil {
+			log.Printf(
+				"read local container interface %q addresses: %v",
+				networkInterface.Name,
+				err,
+			)
+			continue
+		}
+		observed = append(observed, localNetworkInterface{
+			name: networkInterface.Name, addrs: addrs,
+		})
+	}
+	return containerSourceAddresses(observed)
+}
+
+func containerSourceAddresses(interfaces []localNetworkInterface) []string {
+	seen := make(map[string]struct{})
+	result := make([]string, 0, len(interfaces))
+	for _, networkInterface := range interfaces {
+		if !dockerBridgeInterface(networkInterface.name) {
+			continue
+		}
+		for _, value := range networkInterface.addrs {
+			network, ok := value.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			var address netip.Addr
+			var valid bool
+			if ipv4 := network.IP.To4(); ipv4 != nil {
+				address, valid = netip.AddrFromSlice(ipv4)
+			} else if ipv6 := network.IP.To16(); ipv6 != nil {
+				address, valid = netip.AddrFromSlice(ipv6)
+			}
+			if !valid || address.IsLoopback() || address.IsLinkLocalUnicast() ||
+				address.IsLinkLocalMulticast() || address.IsMulticast() ||
+				address.IsUnspecified() {
+				continue
+			}
+			prefix := netip.PrefixFrom(address, address.BitLen()).String()
+			if _, exists := seen[prefix]; exists {
+				continue
+			}
+			seen[prefix] = struct{}{}
+			result = append(result, prefix)
+		}
+	}
+	sort.Strings(result)
+	return result
+}
+
+func dockerBridgeInterface(name string) bool {
+	if name == "docker0" {
+		return true
+	}
+	const dockerBridgePrefix = "br-"
+	const dockerBridgeIDLength = 12
+	if !strings.HasPrefix(name, dockerBridgePrefix) ||
+		len(name) != len(dockerBridgePrefix)+dockerBridgeIDLength {
+		return false
+	}
+	for _, character := range name[len(dockerBridgePrefix):] {
+		if (character < '0' || character > '9') &&
+			(character < 'a' || character > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func linuxManagementNetworks(ctx context.Context, endpoints []string) []string {

@@ -92,6 +92,60 @@ func TestBridgeDialDirectUsesPlatformRoutePreservingDialer(t *testing.T) {
 	}
 }
 
+func TestBridgeRejectsRecursiveConnectionToInterceptListener(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	var directDials atomic.Int32
+	bridge, err := NewBridge(BridgeConfig{
+		GuardSocket: filepath.Join(t.TempDir(), "guard.sock"),
+		Resolver:    staticResolver{target: listener.Addr().String()},
+		DirectDialContext: func(context.Context, string, string) (net.Conn, error) {
+			directDials.Add(1)
+			return nil, errors.New("recursive direct dial must not occur")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serveContext, cancel := context.WithCancel(context.Background())
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- bridge.Serve(serveContext, listener)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-serveErr:
+			if err != nil {
+				t.Errorf("Serve returned error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("Serve did not stop")
+		}
+	})
+
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var payload [1]byte
+	if _, err := client.Read(payload[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("recursive intercept connection remained open: %v", err)
+	}
+	if got := directDials.Load(); got != 0 {
+		t.Fatalf("recursive intercept connection issued %d direct dials", got)
+	}
+}
+
 type identityStaticResolver struct {
 	staticResolver
 	originalSource string

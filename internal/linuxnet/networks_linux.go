@@ -12,6 +12,10 @@ import (
 )
 
 func normalizeManagementNetworks(values []string) ([]netip.Prefix, error) {
+	return normalizeNetworkPrefixes(values)
+}
+
+func normalizeNetworkPrefixes(values []string) ([]netip.Prefix, error) {
 	seen := make(map[netip.Prefix]struct{}, len(values))
 	result := make([]netip.Prefix, 0, len(values))
 	for _, value := range values {

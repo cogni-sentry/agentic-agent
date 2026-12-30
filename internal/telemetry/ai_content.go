@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -2054,10 +2055,11 @@ func collectContentParts(value any, depth int) []string {
 			return result
 		}
 		// Last resort for custom provider schemas: collect textual leaves.
-		for key, nested := range typed {
-			if key == "model" || key == "id" || key == "type" || key == "object" {
+		for _, key := range sortedContentKeys(typed) {
+			if contentMetadataKey(key) {
 				continue
 			}
+			nested := typed[key]
 			if text := contentText(nested, depth+1); text != "" {
 				result = append(result, text)
 			}
@@ -2129,13 +2131,14 @@ func collectContentPartsLimited(value any, depth int, remaining *int) []string {
 		if len(result) > 0 {
 			return result
 		}
-		for key, nested := range typed {
+		for _, key := range sortedContentKeys(typed) {
 			if *remaining <= 0 {
 				break
 			}
-			if key == "model" || key == "id" || key == "type" || key == "object" {
+			if contentMetadataKey(key) {
 				continue
 			}
+			nested := typed[key]
 			if text := contentText(nested, depth+1); text != "" {
 				if len(text) > *remaining {
 					text = previewBytePrefix(text, *remaining)
@@ -2156,6 +2159,26 @@ func collectContentPartsLimited(value any, depth int, remaining *int) []string {
 		return result
 	}
 	return nil
+}
+
+func sortedContentKeys(object map[string]any) []string {
+	keys := make([]string, 0, len(object))
+	for key := range object {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func contentMetadataKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "model", "id", "type", "object", "index", "role", "created",
+		"finish_reason", "stop_reason", "stop_sequence", "usage",
+		"system_fingerprint", "service_tier":
+		return true
+	default:
+		return false
+	}
 }
 
 func contentText(value any, depth int) string {

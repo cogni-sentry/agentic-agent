@@ -120,6 +120,7 @@ type AnalyticsCount struct {
 
 type AnalyticsDB struct {
 	db        *sql.DB
+	readDB    *sql.DB
 	path      string
 	maxBytes  int64
 	retention time.Duration
@@ -158,7 +159,28 @@ func openAnalytics(path string, options SQLiteOptions) (*AnalyticsDB, error) {
 		_ = database.Close()
 		return nil, err
 	}
+	readOnly, err := sql.Open(
+		"sqlite",
+		"file:"+absolute+"?mode=ro&_pragma=busy_timeout(5000)",
+	)
+	if err != nil {
+		_ = database.Close()
+		return nil, fmt.Errorf("open analytics reader: %w", err)
+	}
+	readOnly.SetMaxOpenConns(4)
+	readOnly.SetMaxIdleConns(4)
+	store.readDB = readOnly
 	return store, nil
+}
+
+func (store *AnalyticsDB) readDatabase() *sql.DB {
+	if store == nil {
+		return nil
+	}
+	if store.readDB != nil {
+		return store.readDB
+	}
+	return store.db
 }
 
 func (store *AnalyticsDB) initialize() error {
@@ -948,6 +970,21 @@ func (store *AnalyticsDB) RemoveClosedSessions() error {
 	return nil
 }
 
+func (store *AnalyticsDB) hasActiveSessions() (bool, error) {
+	if store == nil {
+		return false, nil
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	var active int64
+	if err := store.db.QueryRow(
+		`SELECT COALESCE(SUM(active), 0) FROM session_facts`,
+	).Scan(&active); err != nil {
+		return false, fmt.Errorf("query active session analytics facts: %w", err)
+	}
+	return active > 0, nil
+}
+
 // backfillSessions reconciles facts that existed before the dedicated
 // analytics database was introduced. Runs once per analytics database and
 // uses the same per-session upsert as live updates, so a partially populated
@@ -1265,12 +1302,33 @@ func (store *AnalyticsDB) RecordResources(resources ResourceSnapshot, sampledAt 
 	if store == nil {
 		return nil
 	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	return store.recordResourcesLocked(resources, sampledAt)
+}
+
+// TryRecordResources records an optional snapshot-time sample only when the
+// analytics writer is idle. A dashboard read must never wait behind session
+// rollups; the dedicated sampler will record the next interval.
+func (store *AnalyticsDB) TryRecordResources(
+	resources ResourceSnapshot,
+	sampledAt time.Time,
+) error {
+	if store == nil || !store.mu.TryLock() {
+		return nil
+	}
+	defer store.mu.Unlock()
+	return store.recordResourcesLocked(resources, sampledAt)
+}
+
+func (store *AnalyticsDB) recordResourcesLocked(
+	resources ResourceSnapshot,
+	sampledAt time.Time,
+) error {
 	if sampledAt.IsZero() {
 		sampledAt = time.Now().UTC()
 	}
 	sampledAt = sampledAt.UTC()
-	store.mu.Lock()
-	defer store.mu.Unlock()
 	transaction, err := store.db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin resource analytics: %w", err)
@@ -1449,9 +1507,8 @@ func (store *AnalyticsDB) Snapshot(window time.Duration, now time.Time) (Analyti
 		result.Traffic.Series[index].Start = firstHour.Add(time.Duration(index) * time.Hour)
 	}
 
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	rows, err := store.db.Query(
+	db := store.readDatabase()
+	rows, err := db.Query(
 		`SELECT bucket_start, traffic_class, sessions, active_sessions, bytes
 		 FROM traffic_hourly ORDER BY bucket_start`,
 	)
@@ -1499,7 +1556,7 @@ func (store *AnalyticsDB) Snapshot(window time.Duration, now time.Time) (Analyti
 	if err := rows.Close(); err != nil {
 		return result, err
 	}
-	rows, err = store.db.Query(
+	rows, err = db.Query(
 		`SELECT
 			COALESCE(NULLIF(app_key, ''), 'unknown') AS app_key,
 			COALESCE(NULLIF(app_label, ''), '未知应用') AS app_label,
@@ -1544,7 +1601,7 @@ func (store *AnalyticsDB) Snapshot(window time.Duration, now time.Time) (Analyti
 	}
 
 	resourceStart := now.Add(-window).Truncate(resourceBucketSize).Unix()
-	rows, err = store.db.Query(
+	rows, err = db.Query(
 		`SELECT bucket_start, samples, cpu_sum, cpu_max, memory_sum, memory_max,
 		        memory_total, disk_used_max, disk_total
 		 FROM resource_buckets WHERE bucket_start>=? ORDER BY bucket_start`,
@@ -1583,7 +1640,7 @@ func (store *AnalyticsDB) Snapshot(window time.Duration, now time.Time) (Analyti
 	}
 
 	var capturedAtUnix int64
-	err = store.db.QueryRow(
+	err = db.QueryRow(
 		`SELECT captured_at, total, agents, mcp, skills, services, other,
 		        running, protected, risky FROM asset_state WHERE id=1`,
 	).Scan(
@@ -1598,7 +1655,7 @@ func (store *AnalyticsDB) Snapshot(window time.Duration, now time.Time) (Analyti
 	if capturedAtUnix > 0 {
 		result.Assets.CapturedAt = time.Unix(capturedAtUnix, 0).UTC()
 	}
-	rows, err = store.db.Query(`SELECT kind, count FROM asset_kinds ORDER BY kind`)
+	rows, err = db.Query(`SELECT kind, count FROM asset_kinds ORDER BY kind`)
 	if err != nil {
 		return result, fmt.Errorf("query asset kinds: %w", err)
 	}
@@ -1779,7 +1836,14 @@ func (store *AnalyticsDB) Close() error {
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	return store.db.Close()
+	var err error
+	if store.readDB != nil {
+		err = store.readDB.Close()
+	}
+	if closeErr := store.db.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 func fileBytes(paths []string) (int64, error) {

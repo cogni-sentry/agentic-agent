@@ -576,6 +576,7 @@ type Store struct {
 	domainOverrides            map[string]bool
 	observations               map[string]processObservation
 	processObserver            func(ProcessInfo)
+	processPersistence         chan struct{}
 	programScanMu              sync.Mutex
 	programScan                programScan
 	currentProcesses           map[string][]ProcessInfo
@@ -641,6 +642,7 @@ func NewStore(pid int, startedAt time.Time, gateway, serverName, listen, bridgeS
 		processOverrides:      make(map[string]bool),
 		domainOverrides:       make(map[string]bool),
 		observations:          make(map[string]processObservation),
+		processPersistence:    make(chan struct{}, 64),
 		assets:                make(map[string]AssetSummary),
 		protectedProgramPaths: make(map[string]struct{}),
 		assetCoverage:         AssetCoverage{Complete: false},
@@ -1179,7 +1181,21 @@ func (store *Store) ObserveProcess(process ProcessInfo) {
 	database := store.persistence
 	store.mu.Unlock()
 	if database != nil && persist {
-		store.recordStorageError(database.SaveProcessObservation(policyID, observation.Process, observation.LastSeen))
+		write := observation
+		select {
+		case store.processPersistence <- struct{}{}:
+			go func() {
+				defer func() { <-store.processPersistence }()
+				store.recordStorageError(
+					database.SaveProcessObservation(
+						policyID, write.Process, write.LastSeen,
+					),
+				)
+			}()
+		default:
+			// Observations are refreshed by the periodic process scan. Do not
+			// block network policy on a saturated fallback persistence queue.
+		}
 	}
 	if observer != nil {
 		observer(merged)
@@ -2263,7 +2279,7 @@ func (store *Store) flushSessionPersistence() {
 	store.mu.RLock()
 	queue := store.sessionPersistence
 	store.mu.RUnlock()
-	queue.Flush()
+	queue.TryFlush()
 }
 
 func (store *Store) flushSessionPersistenceNow() {
@@ -2273,7 +2289,7 @@ func (store *Store) flushSessionPersistenceNow() {
 	store.mu.RLock()
 	queue := store.sessionPersistence
 	store.mu.RUnlock()
-	queue.FlushNow()
+	queue.TryFlushNow()
 }
 
 func (store *Store) dropSessionPersistence(ids []string) {
@@ -3460,7 +3476,7 @@ func (store *Store) UpdateResponseBytes(id string, responseBytes int64) {
 
 func (store *Store) Snapshot(resources ResourceSnapshot) Snapshot {
 	now := time.Now().UTC()
-	store.RecordResourceSample(resources, now)
+	store.tryRecordResourceSample(resources, now)
 	store.flushSessionPersistence()
 	store.mu.RLock()
 	database := store.persistence
@@ -3529,7 +3545,7 @@ func (store *Store) Snapshot(resources ResourceSnapshot) Snapshot {
 		Resources: resources,
 		Network:   store.networkIntercept,
 		LocalMITM: store.localMITM,
-		Sessions:  make([]Session, 0, len(store.sessions)),
+		Sessions:  make([]Session, 0, maxSnapshotSessions+maxSnapshotSecuritySessions),
 		Assets:    make([]AssetSummary, 0, len(store.assets)),
 		Domains:   make([]DomainSummary, 0),
 		AssetScan: AssetScanSnapshot{
@@ -3550,43 +3566,54 @@ func (store *Store) Snapshot(resources ResourceSnapshot) Snapshot {
 	if store.persistence != nil {
 		result.Guard.StoragePath = store.persistence.Path()
 	}
+	inMemory := make([]*Session, 0, len(store.sessions))
 	for _, session := range store.sessions {
-		copied := *session
-		// The dashboard polls this snapshot continuously but only uses these
-		// rows for session counts and target totals. Keep the bounded plaintext
-		// previews for compatibility, but leave the much larger role-aware
-		// structures on the explicitly requested session API. Repeating those
-		// structures here made the five-second poll serialize megabytes.
-		copied.AIContent = compactAIContentForSnapshot(session.AIContent)
-		copied.ClassificationEvidence = nil
-		result.Sessions = append(result.Sessions, copied)
+		inMemory = append(inMemory, session)
 		if session.State == "active" {
 			result.Guard.ActiveFlows++
 		}
 	}
+	sort.Slice(inMemory, func(left, right int) bool {
+		return inMemory[left].StartedAt.After(inMemory[right].StartedAt)
+	})
 	seenSessions := make(map[string]struct{}, len(result.Sessions)+len(recentAISessions))
-	for _, session := range result.Sessions {
+	addSnapshotSession := func(session *Session) {
+		if session == nil {
+			return
+		}
+		if _, exists := seenSessions[session.ID]; exists {
+			return
+		}
+		copied := *session
+		// The dashboard polls this snapshot continuously but only uses these
+		// rows for session counts and target totals. Keep the bounded plaintext
+		// previews for compatibility, but leave the much larger role-aware
+		// structures on the explicitly requested session API.
+		copied.AIContent = compactAIContentForSnapshot(session.AIContent)
+		copied.ClassificationEvidence = nil
+		result.Sessions = append(result.Sessions, copied)
 		seenSessions[session.ID] = struct{}{}
 	}
-	for _, session := range recentAISessions {
-		if _, exists := seenSessions[session.ID]; exists {
+	// Preserve currently active flows regardless of age, then fill the normal
+	// snapshot window from the newest in-memory sessions. Older security and
+	// substantive AI rows are supplied by their dedicated persisted caches.
+	for _, session := range inMemory {
+		if session.State != "active" || len(result.Sessions) >= maxSnapshotSessions {
 			continue
 		}
-		copied := session
-		copied.AIContent = compactAIContentForSnapshot(session.AIContent)
-		copied.ClassificationEvidence = nil
-		result.Sessions = append(result.Sessions, copied)
-		seenSessions[copied.ID] = struct{}{}
+		addSnapshotSession(session)
+	}
+	for _, session := range inMemory {
+		if len(result.Sessions) >= maxSnapshotSessions {
+			break
+		}
+		addSnapshotSession(session)
+	}
+	for _, session := range recentAISessions {
+		addSnapshotSession(&session)
 	}
 	for _, session := range securitySessions {
-		if _, exists := seenSessions[session.ID]; exists {
-			continue
-		}
-		copied := session
-		copied.AIContent = compactAIContentForSnapshot(session.AIContent)
-		copied.ClassificationEvidence = nil
-		result.Sessions = append(result.Sessions, copied)
-		seenSessions[copied.ID] = struct{}{}
+		addSnapshotSession(&session)
 	}
 	sort.Slice(result.Sessions, func(left, right int) bool {
 		return result.Sessions[left].StartedAt.After(result.Sessions[right].StartedAt)
@@ -3733,6 +3760,23 @@ func (store *Store) RecordResourceSample(resources ResourceSnapshot, sampledAt t
 	store.mu.RUnlock()
 	if database != nil && database.analytics != nil {
 		store.recordStorageError(database.analytics.RecordResources(resources, sampledAt))
+	}
+}
+
+func (store *Store) tryRecordResourceSample(
+	resources ResourceSnapshot,
+	sampledAt time.Time,
+) {
+	if store == nil {
+		return
+	}
+	store.mu.RLock()
+	database := store.persistence
+	store.mu.RUnlock()
+	if database != nil && database.analytics != nil {
+		store.recordStorageError(
+			database.analytics.TryRecordResources(resources, sampledAt),
+		)
 	}
 }
 
