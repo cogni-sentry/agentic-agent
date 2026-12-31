@@ -197,7 +197,7 @@ func TestNetworkWideTrafficAlwaysAttemptsInspectionBeforePolicyBypass(t *testing
 	}
 }
 
-func TestNetworkWideProbeRespectsUnselectedApplicationWithoutPolicy(t *testing.T) {
+func TestNetworkWideCaptureObservesUnselectedApplicationWithoutPolicy(t *testing.T) {
 	store := telemetry.NewStore(1, time.Now(), "gateway:8443", "gateway", "", "", nil)
 	proxy := &Proxy{
 		config:             Config{Telemetry: store, NetworkWideIntercept: true},
@@ -254,8 +254,8 @@ func TestNetworkWideProbeRespectsUnselectedApplicationWithoutPolicy(t *testing.T
 	if err := json.NewDecoder(recorder.Body).Decode(&decision); err != nil {
 		t.Fatal(err)
 	}
-	if decision.ProxyEnabled || decision.Block || decision.Managed {
-		t.Fatalf("PF decision = %#v; want native TLS passthrough", decision)
+	if !decision.ProxyEnabled || decision.Block || !decision.Managed {
+		t.Fatalf("PF decision = %#v; want bounded observation path", decision)
 	}
 
 	anonymous := telemetry.ProcessInfo{

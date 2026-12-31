@@ -107,6 +107,59 @@ func TestLocalMITMBlocksOrdinaryNetworkProcessAfterAgentBlock(t *testing.T) {
 	}
 }
 
+func TestLocalMITMObservesExternalRequestWithDisabledPolicy(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusNoContent)
+	}))
+	defer origin.Close()
+	transport := newLocalOriginTransport()
+	transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // controlled test origin
+	transport.DialTLSContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		raw, err := net.Dial("tcp", origin.Listener.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		conn := tls.Client(raw, &tls.Config{InsecureSkipVerify: true}) // controlled test origin
+		if err := conn.HandshakeContext(ctx); err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		return conn, nil
+	}
+	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
+	process := telemetry.ProcessInfo{Name: "curl", Executable: "/usr/bin/curl"}
+	proxy := &Proxy{
+		config:              Config{Telemetry: store},
+		directHTTPTransport: transport,
+	}
+	request := httptest.NewRequest(http.MethodGet, "https://example.com/v1/status?token=drop", nil)
+	request.Host = "example.com"
+	response, _, err := proxy.forwardLocalMITMRequest(
+		request, "https", localMITMConnection{
+			target: origin.Listener.Addr().String(), process: process,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("status=%d", response.StatusCode)
+	}
+	snapshot := store.ExternalAccessSnapshot()
+	if snapshot.Enabled || len(snapshot.Observations) != 1 {
+		t.Fatalf("disabled observe snapshot=%#v", snapshot)
+	}
+	observation := snapshot.Observations[0]
+	if observation.AgentID != "path:/usr/bin/curl" ||
+		observation.Host != "example.com" ||
+		observation.Method != http.MethodGet ||
+		observation.APIPath != "/v1/status" ||
+		observation.Action != proxypolicy.ExternalAccessObserve {
+		t.Fatalf("observation=%#v", observation)
+	}
+}
+
 func TestLocalExternalAccessAllowsApprovedAPIThroughControlledOrigin(t *testing.T) {
 	originBody := ""
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {

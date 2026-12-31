@@ -1210,9 +1210,16 @@ func (p *Proxy) handlePFProcessDecision(w http.ResponseWriter, request *http.Req
 		enabled = false
 		managed = false
 	}
-	// Network-wide interception routes sockets to the bridge for a bounded
-	// protocol/identity probe. It must not turn that probe into blanket TLS
-	// termination for applications whose protection policy is disabled.
+	// Network-wide interception owns the observation path independently from an
+	// application's enforcement policy. Unselected applications must still
+	// reach the bounded local inspection path so external-access observe mode
+	// can report what they contacted. Opaque, non-AI and certificate-incompatible
+	// transports fall back to their original path after the bounded probe;
+	// "unselected" must not skip observation itself.
+	if p.config.NetworkWideIntercept && p.config.Telemetry != nil && !managementPlane {
+		enabled = true
+		managed = true
+	}
 	if p.config.Telemetry != nil {
 		_, source := p.config.Telemetry.ProxyEnabledFor(process, host)
 		managed = managed || source == "agent"

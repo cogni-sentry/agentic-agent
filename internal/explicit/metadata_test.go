@@ -765,17 +765,17 @@ func TestNetworkWidePFDecisionAppliesExplicitAssetDefaultPolicy(t *testing.T) {
 		}
 		return decision.ProxyEnabled, decision.Managed, decision.Block
 	}
-	if enabled, managed, blocked := decide("unknown.example.com", "203.0.113.10:443"); !enabled || managed || blocked {
-		t.Fatalf("unknown decision enabled=%t managed=%t blocked=%t", enabled, managed, blocked)
+	if enabled, managed, blocked := decide("unknown.example.com", "203.0.113.10:443"); !enabled || !managed || blocked {
+		t.Fatalf("unknown observation decision enabled=%t managed=%t blocked=%t", enabled, managed, blocked)
 	}
-	if enabled, managed, blocked := decide("api.openai.com", "203.0.113.13:443"); !enabled || managed || blocked {
-		t.Fatalf("AI destination enabled=%t managed=%t blocked=%t", enabled, managed, blocked)
+	if enabled, managed, blocked := decide("api.openai.com", "203.0.113.13:443"); !enabled || !managed || blocked {
+		t.Fatalf("AI observation decision enabled=%t managed=%t blocked=%t", enabled, managed, blocked)
 	}
-	if enabled, managed, blocked := decide("updates.example.com", "203.0.113.11:443"); enabled || managed || blocked {
-		t.Fatalf("bypass-policy decision enabled=%t managed=%t blocked=%t", enabled, managed, blocked)
+	if enabled, managed, blocked := decide("updates.example.com", "203.0.113.11:443"); !enabled || !managed || blocked {
+		t.Fatalf("bypass observation decision enabled=%t managed=%t blocked=%t", enabled, managed, blocked)
 	}
-	if enabled, managed, blocked := decide("blocked.example.com", "203.0.113.12:443"); enabled || managed || blocked {
-		t.Fatalf("block-policy probe decision enabled=%t managed=%t blocked=%t", enabled, managed, blocked)
+	if enabled, managed, blocked := decide("blocked.example.com", "203.0.113.12:443"); !enabled || !managed || blocked {
+		t.Fatalf("block-policy observation decision enabled=%t managed=%t blocked=%t", enabled, managed, blocked)
 	}
 	if enabled, managed, blocked := decide("198.51.100.65:9443", "198.51.100.65:9443"); enabled || managed || blocked {
 		t.Fatalf("management decision enabled=%t managed=%t blocked=%t", enabled, managed, blocked)
