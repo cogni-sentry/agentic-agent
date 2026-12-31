@@ -278,6 +278,91 @@ func TestSyntheticLocalHistoryMessagesKeepSemanticMetadata(t *testing.T) {
 	}
 }
 
+func TestEmptyExplicitToolErrorsRemainVisible(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "OpenAI compatible message",
+			body: `{"messages":[{"role":"tool","event":"tool_result",` +
+				`"tool_call_id":"call-empty","tool_name":"exec_command",` +
+				`"content":"","is_error":true}]}`,
+		},
+		{
+			name: "Anthropic content block",
+			body: `{"messages":[{"role":"user","content":[` +
+				`{"type":"tool_result","tool_use_id":"call-empty",` +
+				`"content":"","is_error":true}]}]}`,
+		},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			result := analyzeJSONTest(t, testCase.body, "")
+			if len(result.Messages) != 1 {
+				t.Fatalf("messages = %#v", result.Messages)
+			}
+			message := result.Messages[0]
+			if message.Role != "tool" || message.Event != "tool_result" ||
+				message.ToolUseID != "call-empty" || !message.IsError {
+				t.Fatalf("empty error result = %#v", message)
+			}
+		})
+	}
+}
+
+func TestResponsesSnapshotPreservesProviderExecutedToolEvidence(t *testing.T) {
+	final := `{"type":"response.completed","response":{"id":"resp-tools",` +
+		`"status":"completed","output":[` +
+		`{"type":"mcp_call","id":"mcp-1","server_label":"files",` +
+		`"name":"read_file","arguments":{"path":"synthetic.txt"},` +
+		`"output":{"content":"synthetic result"}},` +
+		`{"type":"web_search_call","id":"web-1","status":"completed",` +
+		`"action":{"type":"search","query":"synthetic query"}},` +
+		`{"type":"computer_call","id":"computer-1","status":"completed",` +
+		`"action":{"type":"click","x":1,"y":2}},` +
+		`{"type":"mcp_call","id":"mcp-error","server_label":"files",` +
+		`"name":"read_file","arguments":{"path":"missing.txt"},` +
+		`"error":"synthetic failure"}]}}`
+	result := analyzeSSETest(
+		t, "",
+		"data: "+final+"\n\n",
+	)
+	seen := make(map[string]bool)
+	for _, message := range result.Messages {
+		if message.Event == "tool_use" {
+			seen[message.ToolUseID+":"+message.ToolName] = true
+		}
+		if message.ToolUseID == "mcp-error" &&
+			message.Event == "tool_result" &&
+			message.IsError {
+			seen["mcp-error:error-result"] = true
+		}
+	}
+	for _, key := range []string{
+		"mcp-1:mcp.files.read_file",
+		"web-1:web_search",
+		"computer-1:computer",
+		"mcp-error:mcp.files.read_file",
+		"mcp-error:error-result",
+	} {
+		if !seen[key] {
+			t.Fatalf("missing %s in messages %#v", key, result.Messages)
+		}
+	}
+
+	nonStreaming := analyzeJSONTest(t, "", `{"id":"resp-json-tools",`+
+		`"object":"response","output":[`+
+		`{"type":"web_search_call","id":"json-web-1","status":"completed",`+
+		`"action":{"type":"search","query":"synthetic query"}}]}`)
+	if len(nonStreaming.Messages) != 1 ||
+		nonStreaming.Messages[0].Event != "tool_use" ||
+		nonStreaming.Messages[0].ToolName != "web_search" ||
+		nonStreaming.Messages[0].ToolUseID != "json-web-1" {
+		t.Fatalf("non-stream provider tool = %#v", nonStreaming.Messages)
+	}
+}
+
 func TestResponsesFinalSnapshotPreservesEveryOrderedItemAndToolCall(t *testing.T) {
 	response := "" +
 		"data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"old reasoning\"}\n\n" +

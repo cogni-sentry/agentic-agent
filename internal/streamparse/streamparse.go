@@ -1081,6 +1081,102 @@ func responsesResponseSnapshotMessages(
 				ToolName:  firstNonEmptyValue(item["name"]),
 				ToolUseID: firstNonEmptyValue(item["call_id"], item["id"]),
 			})
+		default:
+			result = append(
+				result,
+				responsesServerToolMessages(item, "response", "sse")...,
+			)
+		}
+	}
+	return result
+}
+
+// responsesServerToolMessages keeps provider-executed tool evidence in the
+// normalized timeline. These items do not have an assistant role in the wire
+// response, but they are still the exact tool calls (and, when present, their
+// output/error) that shaped the model's visible answer.
+func responsesServerToolMessages(
+	item map[string]any,
+	direction string,
+	kind string,
+) []Message {
+	itemType := strings.ToLower(stringValue(item["type"]))
+	var name string
+	var arguments any
+	var output any
+	isError := false
+	switch itemType {
+	case "mcp_call":
+		label := stringValue(item["server_label"])
+		toolName := stringValue(item["name"])
+		switch {
+		case label != "" && toolName != "":
+			name = "mcp." + label + "." + toolName
+		case label != "":
+			name = "mcp." + label
+		case toolName != "":
+			name = toolName
+		default:
+			name = "mcp_call"
+		}
+		arguments = firstNonNilValue(item["arguments"], item["input"])
+		output = firstNonNilValue(item["output"], item["result"])
+		if value, exists := item["error"]; exists && value != nil {
+			output = value
+			isError = true
+		}
+	case "web_search_call":
+		name = "web_search"
+		arguments = firstNonNilValue(item["action"], item["query"], item["queries"])
+		output = firstNonNilValue(item["results"], item["output"])
+	case "file_search_call":
+		name = "file_search"
+		arguments = firstNonNilValue(item["queries"], item["query"])
+		output = firstNonNilValue(item["results"], item["output"])
+	case "computer_call":
+		name = "computer"
+		arguments = firstNonNilValue(item["action"], item["input"])
+		output = firstNonNilValue(item["output"], item["result"])
+	case "code_interpreter_call":
+		name = "code_interpreter"
+		arguments = firstNonNilValue(item["code"], item["action"], item["input"])
+		output = firstNonNilValue(item["outputs"], item["output"])
+	case "image_generation_call":
+		name = "image_generation"
+		arguments = firstNonNilValue(
+			item["revised_prompt"], item["prompt"], item["size"],
+		)
+		if status := stringValue(item["status"]); status != "" {
+			output = status
+		}
+	case "local_shell_call":
+		name = "local_shell"
+		arguments = firstNonNilValue(item["action"], item["input"])
+		output = firstNonNilValue(item["output"], item["result"])
+	default:
+		return nil
+	}
+	if name == "" {
+		name = itemType
+	}
+	callID := firstNonEmptyValue(item["call_id"], item["id"])
+	argumentText := prettyToolInput(fullJSONText(arguments))
+	result := []Message{{
+		Direction: direction, Role: "tool", Kind: kind,
+		Event: "tool_use", Text: argumentText, Bytes: len(argumentText),
+		ToolName: name, ToolUseID: callID,
+	}}
+	if output != nil {
+		outputText := fullContentText(output)
+		if outputText == "" {
+			outputText = fullJSONText(output)
+		}
+		if outputText != "" || isError {
+			result = append(result, Message{
+				Direction: direction, Role: "tool", Kind: kind,
+				Event: "tool_result", Text: outputText, Bytes: len(outputText),
+				ToolName: name, ToolUseID: callID, IsError: isError,
+			})
 		}
 	}
 	return result
@@ -1963,6 +2059,10 @@ func appendConversationList(messages []any, direction, kind string, result *[]Me
 				})
 			}
 		default:
+			if serverTools := responsesServerToolMessages(message, direction, kind); len(serverTools) > 0 {
+				*result = append(*result, serverTools...)
+				continue
+			}
 			appendConversationMessage(message, direction, kind, result)
 		}
 	}
@@ -2016,7 +2116,9 @@ func appendConversationMessage(message map[string]any, direction, kind string, r
 	if role == "tool" {
 		toolCallID := strings.TrimSpace(stringValue(message["tool_call_id"]))
 		if toolCallID != "" || explicitEvent == "tool_result" {
-			if text := fullContentText(content); text != "" {
+			text := fullContentText(content)
+			isError := boolValue(message["is_error"])
+			if text != "" || isError {
 				*result = append(*result, Message{
 					Direction: direction,
 					Role:      "tool",
@@ -2028,7 +2130,7 @@ func appendConversationMessage(message map[string]any, direction, kind string, r
 						message["tool_name"], message["name"],
 					),
 					ToolUseID: toolCallID,
-					IsError:   boolValue(message["is_error"]),
+					IsError:   isError,
 					Truncated: truncated,
 				})
 			}
@@ -2190,7 +2292,8 @@ func appendConversationMessage(message map[string]any, direction, kind string, r
 		case "tool_result":
 			flushText()
 			text := fullContentText(block["content"])
-			if text == "" {
+			isError := boolValue(block["is_error"])
+			if text == "" && !isError {
 				continue
 			}
 			*result = append(*result, Message{
@@ -2201,7 +2304,7 @@ func appendConversationMessage(message map[string]any, direction, kind string, r
 				Text:      text,
 				Bytes:     len(text),
 				ToolUseID: stringValue(block["tool_use_id"]),
-				IsError:   boolValue(block["is_error"]),
+				IsError:   isError,
 				Truncated: truncated,
 			})
 		case "function_result":
