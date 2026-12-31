@@ -442,6 +442,14 @@ if [[ -n "${GUARD_LOCAL_MITM_DIR:-}" ]]; then
     echo "AGENTICGUARD_POSTINSTALL_STAGE=local-mitm-ca-ready"
 fi
 
+# The standalone installer exits before the management-credential path below.
+# Configure both Node and Codex user-session CA environments here as soon as
+# the local MITM root exists; the later managed path refreshes the same bundle
+# with the transport root after credentials are installed.
+if [[ -r "${GUARD_MITM_CA:-}" ]]; then
+    agenticguard_install_node_extra_ca "$GUARD_MITM_CA"
+fi
+
 if [[ ! -r "$GUARD_TRANSPORT_CA" || ! -r "$GUARD_CLIENT_CERT" || ! -r "$GUARD_CLIENT_KEY" ]]; then
     install_sudoers
     if ! access_onboarding_complete; then

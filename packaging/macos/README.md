@@ -159,7 +159,8 @@ CA 在 Desktop 导入凭据时写入当前登录用户的受信任证书设置�
 `uninstall.sh` 使用随包 Uninstaller 删除 Guard 进程、配置、SQLite 数据、日志
 和所有 AgenticGuard 命名空间内的系统/登录钥匙串 CA，包括旧版共享根 CA、当前
 每终端本地 MITM CA 和名称形如 `AgenticGuard Local MITM CA <terminal>` 的历史
-残留。卸载还会恢复 `NODE_EXTRA_CA_CERTS`、移除系统 curl CA 中本产品标记区段、
+残留。卸载还会恢复 `NODE_EXTRA_CA_CERTS`、`CODEX_CA_CERTIFICATE`，移除系统
+curl CA 中本产品标记区段、
 LaunchAgent/LaunchDaemon、sudoers、安装回执，以及所有本地用户下列出的
 AgenticGuard Desktop 缓存、偏好、WebKit/HTTP 存储和旧状态目录；不会删除源码
 目录或名称仅偶然包含 AgenticGuard 的其他应用数据。
@@ -176,9 +177,11 @@ macOS 不会在 Finder/Launchpad 删除 App 时执行安装包脚本。因此安
 macOS 重启不会启动 Guard。安装包会部署一个低频网络安全守护：Guard 不健康时
 自动清空 PF 规则并恢复直连，防止此前被接管的应用被导向已停止的本地 Guard。
 
-Desktop 导入凭据时还会为当前登录用户配置 Node/Electron 的信任链：
+安装包生成每终端 MITM 根证书后，会为当前登录用户配置 Node/Electron 与 Codex 的信任链：
 `/usr/local/agenticguard/config/certs/node-extra-ca.pem` 保留原有
-`NODE_EXTRA_CA_CERTS` 内容并追加本产品 MITM CA。该值同时写入登录会话和
+`NODE_EXTRA_CA_CERTS`、`CODEX_CA_CERTIFICATE` 与 `SSL_CERT_FILE` 内容并追加本产品
+MITM CA。Node/Electron 与 Codex 使用各自的 CA 环境变量，避免继续依赖只覆盖
+System.keychain 的信任方式。这些值同时写入登录会话和
 `~/Library/LaunchAgents/com.agenticguard.node-extra-ca.plist`，因此重新登录后
 仍然生效；卸载时恢复安装前的值或清除。
 

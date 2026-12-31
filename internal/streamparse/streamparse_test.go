@@ -460,7 +460,8 @@ func TestAnalyzeQianwenCumulativeSSE(t *testing.T) {
 	)
 	if result.StreamType != "SSE" ||
 		result.Prompt != "请只回复：千问解析测试" ||
-		result.Response != "千问解析测试" {
+		result.Response != "千问解析测试" ||
+		!result.Complete {
 		t.Fatalf("result = %#v", result)
 	}
 	if len(result.Messages) != 2 ||

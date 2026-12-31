@@ -92,6 +92,16 @@ export function assetInventoryComplete(snapshot: Snapshot): boolean {
   return scan?.coverage?.complete === true && !scan.error?.trim();
 }
 
+// A bounded scan can finish with explicit coverage limitations. Those
+// limitations are durable, so treating them as an in-progress scan leaves the
+// UI permanently waiting even though no scan is running.
+export function assetInventoryScanSettled(snapshot: Snapshot): boolean {
+  const scan = snapshot.asset_scan;
+  return Boolean(scan?.last_scan?.trim()) &&
+    !scan.error?.trim() &&
+    !scan.sync_error?.trim();
+}
+
 export type BrowserAIUse = {
   id: string;
   browserAssetId: string;

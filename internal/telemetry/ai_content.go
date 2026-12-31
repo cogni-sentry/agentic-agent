@@ -13,6 +13,7 @@ import (
 
 	"agentic-agent/internal/aimatch"
 	"agentic-agent/internal/sessionproto"
+	"agentic-agent/internal/streamparse"
 )
 
 const (
@@ -1299,6 +1300,9 @@ func decodeResponseContent(body []byte) (content, format string, stream bool) {
 		}
 		return strings.Join(parts, "\n"), "sse", true
 	}
+	if content, ok := decodeQianwenResponseContent(trimmed); ok {
+		return content, "sse", true
+	}
 	preview := ""
 	var parts []string
 	format = "response"
@@ -1334,6 +1338,29 @@ func decodeResponseContent(body []byte) (content, format string, stream bool) {
 		preview = string(trimmed)
 	}
 	return preview, format, stream
+}
+
+func decodeQianwenResponseContent(body []byte) (string, bool) {
+	// Qianwen browser SSE mixes visible text snapshots with workflow and
+	// signal frames. The generic leaf collector cannot distinguish those
+	// envelopes, so use the protocol-aware stream parser.
+	if !bytes.HasPrefix(bytes.TrimSpace(body), []byte("data:")) ||
+		!bytes.Contains(body, []byte(`"mime_type"`)) ||
+		!bytes.Contains(body, []byte(`"messages"`)) {
+		return "", false
+	}
+	parsed := streamparse.Analyze(
+		nil,
+		body,
+		nil,
+		map[string][]string{"Content-Type": {"text/event-stream"}},
+		200,
+	)
+	content := strings.TrimSpace(parsed.Response)
+	if content == "" {
+		return "", false
+	}
+	return content, true
 }
 
 type deepSeekWebResponseState struct {
@@ -1501,8 +1528,13 @@ func responseFragmentText(raw []any) string {
 }
 
 func normalizeLegacyAIContent(session *Session) {
-	if session == nil || session.AIContent == nil ||
-		!strings.EqualFold(strings.TrimSpace(session.Host), "chat.deepseek.com") ||
+	if session == nil || session.AIContent == nil {
+		return
+	}
+	if normalizeQianwenAIContent(session) {
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(session.Host), "chat.deepseek.com") ||
 		!strings.HasSuffix(strings.ToLower(strings.TrimSpace(session.Path)), "/chat/completion") {
 		return
 	}
@@ -1530,6 +1562,32 @@ func normalizeLegacyAIContent(session *Session) {
 			Role: "assistant", Content: content,
 		}}),
 	}
+}
+
+func normalizeQianwenAIContent(session *Session) bool {
+	if session == nil || session.AIContent == nil ||
+		!strings.EqualFold(strings.TrimSpace(session.Host), "chat2.qianwen.com") ||
+		!strings.HasSuffix(strings.ToLower(strings.TrimSpace(session.Path)), "/api/v2/chat") {
+		return false
+	}
+	structure := session.AIContent.ResponseStructure
+	if structure == nil {
+		return false
+	}
+	parts := make([]string, 0, len(structure.Messages))
+	for _, message := range structure.Messages {
+		if !strings.EqualFold(strings.TrimSpace(message.Role), "assistant") {
+			continue
+		}
+		if content := strings.TrimSpace(message.Content); content != "" {
+			parts = append(parts, content)
+		}
+	}
+	if len(parts) == 0 {
+		return false
+	}
+	session.AIContent.ResponsePreview, _ = boundPreview(strings.Join(parts, "\n"), MaxAIContentChars)
+	return true
 }
 
 // normalizeCurrentAIRegexResult keeps persisted history intact while ensuring

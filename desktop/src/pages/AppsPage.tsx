@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { guardErrorMessage, guardRequest } from "../api";
+import { groupAppHistorySessions } from "../appHistory";
 import { parseSessionAIContent, type ParsedAIContent } from "../aiContent";
 import {
   assetInventoryComplete,
+  assetInventoryScanSettled,
   consumerApps,
   skillNeedsAttention,
   skillRiskLabel,
@@ -258,6 +260,9 @@ export function AppsPage({
 }) {
   const apps = useMemo(() => consumerApps(snapshot), [snapshot]);
   const inventoryIncomplete = !assetInventoryComplete(snapshot);
+  const inventorySettled = assetInventoryScanSettled(snapshot);
+  const inventoryError = snapshot.asset_scan.error?.trim() || snapshot.asset_scan.sync_error?.trim();
+  const inventoryScanning = !inventorySettled && !inventoryError;
   const [query, setQuery] = useState("");
   const [detailTab, setDetailTab] = useState<"overview" | "history">("overview");
   const [historyPage, setHistoryPage] = useState(1);
@@ -270,6 +275,7 @@ export function AppsPage({
   const selected = visible.find(app => app.id === selectedId) || apps.find(app => app.id === selectedId) || apps[0];
   const historyFilterKey = selected ? JSON.stringify(selected.historyFilters) : "";
   const historyItems = history?.items || [];
+  const historyGroups = groupAppHistorySessions(historyItems);
   const historyTotal = history?.total ?? 0;
   const historyPages = Math.max(1, history?.pages ?? 1);
   const scan = snapshot.skill_scan;
@@ -356,9 +362,9 @@ export function AppsPage({
       </header>
 
       <section className="app-overview-strip" aria-label="我的 AI 应用概览" data-testid="apps-overview">
-        <div><span>发现的 AI 应用</span><strong>{inventoryIncomplete && !apps.length ? "…" : apps.length}</strong><small>{inventoryIncomplete && !apps.length ? "本机完整清点尚未完成" : "包括本机应用和浏览器中的 AI 使用"}</small></div>
-        <div><span>正在使用</span><strong>{inventoryIncomplete && !apps.length ? "…" : runningCount}</strong><small>{inventoryIncomplete && !apps.length ? "等待清点结果" : `${protectedCount} 个应用正在受保护`}</small></div>
-        <div><span>用过的 AI 服务</span><strong>{inventoryIncomplete && !apps.length ? "…" : usedServices.length}</strong><small>{inventoryIncomplete && !apps.length ? "等待完整清点" : usedServices.slice(0, 4).join("、") || "等待应用联网后补充"}</small></div>
+        <div><span>发现的 AI 应用</span><strong>{inventoryScanning && !apps.length ? "…" : apps.length}</strong><small>{inventoryScanning && !apps.length ? "本机完整清点尚未完成" : "包括本机应用和浏览器中的 AI 使用"}</small></div>
+        <div><span>正在使用</span><strong>{inventoryScanning && !apps.length ? "…" : runningCount}</strong><small>{inventoryScanning && !apps.length ? "等待清点结果" : `${protectedCount} 个应用正在受保护`}</small></div>
+        <div><span>用过的 AI 服务</span><strong>{inventoryScanning && !apps.length ? "…" : usedServices.length}</strong><small>{inventoryScanning && !apps.length ? "等待完整清点" : usedServices.slice(0, 4).join("、") || "等待应用联网后补充"}</small></div>
         <div className={`app-overview-coverage ${unprotectedCount ? "warn" : "good"}`}>
           <div className="app-overview-metric-copy">
             <span>暂未保护</span>
@@ -447,8 +453,16 @@ export function AppsPage({
         <div className="apps-notice apps-notice-quiet">
           <span aria-hidden="true">i</span>
           <div>
-            <strong>本机完整清点尚未完成</strong>
-            <span>当前列表只包含已经确认的应用，后续可能继续补充；完成清点后会自动更新。</span>
+            <strong>{inventoryScanning
+              ? "本机完整清点尚未完成"
+              : inventoryError
+                ? "本机清点失败"
+                : "本机清点已完成，但有未覆盖位置"}</strong>
+            <span>{inventoryScanning
+              ? "当前列表只包含已经确认的应用，后续可能继续补充；完成清点后会自动更新。"
+              : inventoryError
+                ? "请打开诊断查看失败原因；当前列表仅保留上一次可用的清点结果。"
+                : "当前列表只包含已经确认的应用；扫描预算或目录深度未覆盖的内容已记为限制，可在诊断中查看。"}</span>
           </div>
         </div>
       ) : null}
@@ -730,27 +744,42 @@ export function AppsPage({
                   ) : historyItems.length ? (
                     <>
                       <div className="app-local-session-list">
-                        {historyItems.map(session => {
-                          const parsedContent = historySessionContent(session);
-                          const messages = parsedContent?.messages.length || 0;
-                          const captureLabel = historyCaptureLabel(session);
+                        {historyGroups.map(group => {
+                          const { latest, sessions } = group;
+                          const parsedTurns = sessions.map(session => ({
+                            session,
+                            content: historySessionContent(session),
+                          }));
+                          const messageCount = parsedTurns.reduce(
+                            (total, turn) => total + (turn.content?.messages.length || 0),
+                            0,
+                          );
+                          const captureLabel = historyCaptureLabel(latest);
                           const localFallback = captureLabel === "本地回退";
-                          const workspace = historyWorkspaceName(session.workspace);
+                          const workspace = historyWorkspaceName(latest.workspace);
+                          const multipleTurns = sessions.length > 1;
+                          const contentTurns = parsedTurns.filter(
+                            (turn): turn is { session: Session; content: ParsedAIContent } =>
+                              Boolean(turn.content),
+                          );
                           return (
-                            <div className="app-local-session-entry" key={session.id} data-testid="app-session-entry">
+                            <div className="app-local-session-entry" key={group.key} data-testid="app-session-entry">
                               <div className="app-local-session-row">
                                 <span className="skill-symbol" aria-hidden="true">{localFallback ? "LOG" : "NET"}</span>
                                 <div>
-                                  <strong title={session.id}>{historySessionTitle(selected, session)}</strong>
+                                  <strong title={latest.id}>{historySessionTitle(selected, latest)}</strong>
                                   <small>
-                                    {session.updated_at ? `最近活动 ${formatTime(session.updated_at)}` : "时间未知"}
+                                    {latest.updated_at ? `最近活动 ${formatTime(latest.updated_at)}` : "时间未知"}
                                     {" · "}
-                                    {sessionRouteLabel(session.route)} · {sessionStateLabel(session.state)}
+                                    {sessionRouteLabel(latest.route)} · {sessions.some(session => session.state === "active")
+                                      ? "进行中"
+                                      : sessionStateLabel(latest.state)}
                                     {" · "}
-                                    {messages ? `${messages} 条消息` : "没有可展示消息"}
+                                    {multipleTurns ? `${sessions.length} 轮 · ` : ""}
+                                    {messageCount ? `${messageCount} 条消息` : "没有可展示消息"}
                                   </small>
                                   <code>
-                                    {session.process.name || session.process.app_id || "进程身份尚未解析"}
+                                    {latest.process.name || latest.process.app_id || "进程身份尚未解析"}
                                     {workspace ? ` · ${workspace}` : ""}
                                   </code>
                                 </div>
@@ -758,17 +787,33 @@ export function AppsPage({
                                   {captureLabel}
                                 </span>
                               </div>
-                              {parsedContent ? (
+                              {contentTurns.length ? (
                                 <details className="app-local-session-content">
-                                  <summary data-testid={`app-session-summary-${session.id}`}>
-                                    查看规范化会话
-                                    <span>{parsedContent.messages.length} 条 · 网络与本机采集共用角色结构</span>
+                                  <summary data-testid={`app-session-summary-${latest.id}`}>
+                                    {multipleTurns ? "查看完整对话" : "查看规范化会话"}
+                                    <span>
+                                      {multipleTurns ? `${contentTurns.length} 轮 · ` : ""}
+                                      {messageCount} 条 · 网络与本机采集共用角色结构
+                                    </span>
                                   </summary>
-                                  {session.ai_content?.truncated ? <p className="cell-sub">内容已按终端本地存储上限截断。</p> : null}
-                                  <AIContentView
-                                    content={parsedContent}
-                                    testId={`app-session-content-${session.id}`}
-                                  />
+                                  {contentTurns.some(turn => turn.session.ai_content?.truncated) ? (
+                                    <p className="cell-sub">内容已按终端本地存储上限截断。</p>
+                                  ) : null}
+                                  {contentTurns.map((turn, index) => (
+                                    <section className="app-history-turn" key={turn.session.id} data-testid="app-history-turn">
+                                      {multipleTurns ? (
+                                        <div className="app-history-turn-head">
+                                          <strong>第 {index + 1} 轮</strong>
+                                          <span>{turn.session.started_at ? formatTime(turn.session.started_at) : "时间未知"}</span>
+                                        </div>
+                                      ) : null}
+                                      <AIContentView
+                                        content={turn.content}
+                                        defaultExpanded={messageCount <= 8}
+                                        testId={`app-session-content-${turn.session.id}`}
+                                      />
+                                    </section>
+                                  ))}
                                 </details>
                               ) : null}
                             </div>
@@ -807,9 +852,19 @@ export function AppsPage({
         </div>
       ) : (
         <div className="consumer-empty consumer-empty-card">
-          <strong>{inventoryIncomplete ? "本机 AI 应用正在清点" : "暂时没有找到可以管理的 AI 应用"}</strong>
-          <span>{inventoryIncomplete
+          <strong>{inventoryScanning
+            ? "本机 AI 应用正在清点"
+            : inventoryError
+              ? "本机 AI 应用清点失败"
+            : inventoryIncomplete
+              ? "本机清点已完成，但有未覆盖位置"
+              : "暂时没有找到可以管理的 AI 应用"}</strong>
+          <span>{inventoryScanning
             ? "完整清点尚未完成，当前显示 0 不代表本机没有 AI 应用。清点结束后结果会自动更新。"
+            : inventoryError
+              ? "请打开诊断查看失败原因；当前显示 0 不代表本机没有 AI 应用。"
+            : inventoryIncomplete
+              ? "已检查到的位置没有确认出可管理的 AI 应用；未覆盖位置已记录，可在诊断中查看。"
             : "标准位置已经检查完成。继续正常使用 AI 应用后，AgenticGuard 会在下一次清点时更新这里。"}</span>
           <button type="button" className="button button-primary" onClick={() => void onRefresh()}>再次查找</button>
         </div>

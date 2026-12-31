@@ -234,7 +234,6 @@ export default function App() {
     let fullPending = false;
     let watchCheckRunning = false;
     let previousWatchToken = "";
-    let lastFullCoverageComplete = false;
     const forcedScan = userScanRequest !== handledUserScanRequest.current;
     handledUserScanRequest.current = userScanRequest;
     let lastFullAttemptAt = forcedScan
@@ -273,7 +272,6 @@ export default function App() {
       }
       userScanRunning.current = true;
       watchPending = false;
-      if (kind === "full") lastFullCoverageComplete = false;
       let completed = false;
       try {
         // Full discovery already includes process discovery. The initial
@@ -294,9 +292,6 @@ export default function App() {
             });
           }
           await guardRequest("/api/assets/inventory", "POST", payload);
-          if (mode === "full" && payload.report?.coverage?.complete === true) {
-            lastFullCoverageComplete = true;
-          }
           if (active) await refresh();
         }
         completed = true;
@@ -338,9 +333,10 @@ export default function App() {
       const completed = await runScan("full");
       if (!active || !completed) return;
       lastFullAttemptAt = Date.now();
-      if (lastFullCoverageComplete) {
-        writeLastFullAssetScan(window.localStorage, lastFullAttemptAt);
-      }
+      // Bounded scans are valid completed attempts even when their report
+      // records coverage limits. Persist them so reopening Desktop does not
+      // immediately launch another full-home scan.
+      writeLastFullAssetScan(window.localStorage, lastFullAttemptAt);
       scheduleFullScan();
     };
 

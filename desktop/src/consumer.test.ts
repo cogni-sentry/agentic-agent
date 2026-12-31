@@ -6,6 +6,7 @@ import {
   aiTrafficSummary,
   aiTrafficTargets,
   assetInventoryComplete,
+  assetInventoryScanSettled,
   browserAIUsage,
   consumerApps,
   consumerProtectionState,
@@ -76,6 +77,25 @@ describe("consumer protection model", () => {
     expect(assetInventoryComplete(snapshot({
       asset_scan: { coverage: { complete: true }, error: "scan failed" },
     }))).toBe(false);
+  });
+
+  it("settles a submitted bounded scan without claiming complete coverage", () => {
+    const partialScan = snapshot({
+      asset_scan: {
+        last_scan: "2026-12-31T08:05:46Z",
+        coverage: {
+          complete: false,
+          issues: [{ status: "partial", reason: "file-count budget" }],
+        },
+      },
+    });
+
+    expect(assetInventoryScanSettled(partialScan)).toBe(true);
+    expect(assetInventoryComplete(partialScan)).toBe(false);
+    expect(assetInventoryScanSettled(snapshot({
+      asset_scan: { last_scan: "2026-12-31T08:05:46Z", sync_error: "sync failed" },
+    }))).toBe(false);
+    expect(assetInventoryScanSettled(snapshot({ asset_scan: { coverage: {} } }))).toBe(false);
   });
 
   it("recommends only a running app that was explicitly stopped", () => {

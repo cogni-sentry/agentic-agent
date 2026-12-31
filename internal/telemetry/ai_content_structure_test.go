@@ -187,6 +187,48 @@ func TestResponseStructureMergesStreamingDeltasIntoFinalMessages(t *testing.T) {
 	}
 }
 
+func TestQianwenPreviewAndStructureIgnoreWorkflowFrames(t *testing.T) {
+	body := []byte(
+		"data:{\"error_code\":0,\"data\":{\"messages\":[" +
+			"{\"mime_type\":\"signal/post\",\"content\":\"signal/post\",\"status\":\"complete\"}," +
+			"{\"mime_type\":\"bar/workflowprocessing\",\"content\":\"workflowprocessing\",\"status\":\"processing\"}]}}\n\n" +
+			"data:{\"error_code\":0,\"data\":{\"messages\":[{\"mime_type\":\"multi_load/iframe\",\"content\":\"第一段\",\"status\":\"processing\"}]}}\n\n" +
+			"data:{\"error_code\":0,\"data\":{\"messages\":[{\"mime_type\":\"multi_load/iframe\",\"content\":\"第一段完整回答\",\"status\":\"complete\"}]}}\n\n" +
+			"event:complete\n" +
+			"data:{\"error_code\":0,\"data\":{\"messages\":[{\"mime_type\":\"paa/iframe\",\"content\":\"paa/iframe\",\"status\":\"complete\"}]}}\n\n",
+	)
+	preview, format, stream := decodeResponseContent(body)
+	if preview != "第一段完整回答" || format != "sse" || !stream {
+		t.Fatalf("preview=%q format=%q stream=%t", preview, format, stream)
+	}
+	structure := ResponseStructure(body, "")
+	if structure == nil || len(structure.Messages) != 1 ||
+		structure.Messages[0].Content != preview {
+		t.Fatalf("structure=%#v preview=%q", structure, preview)
+	}
+}
+
+func TestNormalizeLegacyQianwenPreviewUsesCleanResponseStructure(t *testing.T) {
+	session := &Session{
+		Host: "chat2.qianwen.com",
+		Path: "/api/v2/chat",
+		AIContent: &AIContent{
+			ResponsePreview: "signal/postworkflowprocessing第一段第一段完整回答paa/iframe",
+			ResponseStructure: &AIContentStructure{
+				Format: "sse",
+				Stream: true,
+				Messages: []AIMessagePreview{{
+					Role: "assistant", Content: "第一段完整回答",
+				}},
+			},
+		},
+	}
+	normalizeLegacyAIContent(session)
+	if session.AIContent.ResponsePreview != "第一段完整回答" {
+		t.Fatalf("normalized preview=%q", session.AIContent.ResponsePreview)
+	}
+}
+
 func TestRequestStructureExtractsNestedQianwenInputMessages(t *testing.T) {
 	body := []byte(`{
 		"input":{"messages":[{"role":"user","content":"千问问题"}]},

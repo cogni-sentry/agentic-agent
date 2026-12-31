@@ -444,6 +444,13 @@ func analyzeSSE(requestBody, responseBody []byte) Result {
 			eventName = "message"
 			return
 		}
+		if json.Unmarshal([]byte(data), &event) == nil &&
+			qianwenSSEComplete(event) {
+			result.Complete = true
+			if result.CompletionEvent == "" {
+				result.CompletionEvent = "qianwen_complete"
+			}
+		}
 		if strings.EqualFold(eventName, "FULL_MSG_NOTIFY") {
 			if text := doubaoFullMessageText(event); text != "" &&
 				text != strings.TrimSpace(result.Prompt) {
@@ -599,7 +606,8 @@ func sseCompletionEvent(eventName, data string) string {
 	}
 	switch strings.ToLower(eventName) {
 	case "response.completed", "response.done", "response.failed",
-		"response.incomplete", "message_stop", "full_msg_notify", "sse_reply_end":
+		"response.incomplete", "message_stop", "full_msg_notify", "sse_reply_end",
+		"complete":
 		return strings.ToLower(eventName)
 	default:
 		return ""
@@ -1011,6 +1019,33 @@ func qianwenSSEText(event map[string]any) string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+func qianwenSSEComplete(event map[string]any) bool {
+	data, ok := event["data"].(map[string]any)
+	if !ok {
+		return false
+	}
+	messages, ok := data["messages"].([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range messages {
+		message, ok := item.(map[string]any)
+		if !ok || !strings.EqualFold(stringValue(message["status"]), "complete") {
+			continue
+		}
+		mimeType := strings.ToLower(stringValue(message["mime_type"]))
+		if mimeType != "" &&
+			!strings.HasPrefix(mimeType, "text/") &&
+			mimeType != "multi_load/iframe" {
+			continue
+		}
+		if strings.TrimSpace(fullContentText(message["content"])) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func deepseekSSEText(event map[string]any) string {

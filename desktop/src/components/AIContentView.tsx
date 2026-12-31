@@ -190,10 +190,12 @@ function ProtocolSummary({ content }: { content: ParsedAIContent }) {
 export function AIContentView({
   content,
   compact = false,
+  defaultExpanded = false,
   testId = "ai-content-view",
 }: {
   content: ParsedAIContent;
   compact?: boolean;
+  defaultExpanded?: boolean;
   testId?: string;
 }) {
   const message = primaryAIMessage(content);
@@ -243,6 +245,7 @@ export function AIContentView({
                 data-testid="ai-message-card"
                 data-message-kind={item.event || item.role}
                 key={`${item.event || item.role}-${item.tool_use_id || item.tool_call_details?.[0]?.id || index}`}
+                open={defaultExpanded || undefined}
               >
                 <summary data-testid="ai-message-toggle">
                   <Badge tone={kind.tone}>{kind.label}</Badge>

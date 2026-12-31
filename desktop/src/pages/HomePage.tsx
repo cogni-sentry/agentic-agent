@@ -3,6 +3,7 @@ import {
   aiNetworkEvents,
   aiTrafficSummary,
   assetInventoryComplete,
+  assetInventoryScanSettled,
   consumerApps,
   consumerProtectionState,
   groupAINetworkEvents,
@@ -95,6 +96,9 @@ export function HomePage({
   const events = aiNetworkEvents(snapshot);
   const apps = consumerApps(snapshot);
   const inventoryIncomplete = !assetInventoryComplete(snapshot);
+  const inventorySettled = assetInventoryScanSettled(snapshot);
+  const inventoryError = snapshot.asset_scan.error?.trim() || snapshot.asset_scan.sync_error?.trim();
+  const inventoryScanning = !inventorySettled && !inventoryError;
   const manageableApps = apps.filter(app => app.manageable);
   const protectedApps = manageableApps.filter(app => app.protected);
   const runningApps = apps.filter(app => app.running);
@@ -104,8 +108,10 @@ export function HomePage({
     : 0;
   const coverageDisplay = accessPending
     ? "待授权"
-    : inventoryIncomplete
+    : inventoryScanning
       ? "清点中"
+      : inventoryError
+        ? "待修复"
       : manageableApps.length
         ? `${coveragePercent}%`
         : "待发现";
@@ -186,11 +192,15 @@ export function HomePage({
               <svg
                 viewBox="0 0 88 88"
                 role="img"
-                aria-label={inventoryIncomplete
-                  ? accessPending
+                aria-label={accessPending
                     ? "需要完全磁盘访问授权后才能完成本机 AI 应用清点"
-                    : "本机 AI 应用完整清点尚未完成"
-                  : `${protectedApps.length} / ${manageableApps.length} 个可管理 AI 应用已开启连接检查`}
+                    : inventoryScanning
+                      ? "本机 AI 应用正在清点"
+                      : inventoryError
+                        ? `本机 AI 应用清点失败：${inventoryError}`
+                        : inventoryIncomplete
+                          ? `${protectedApps.length} / ${manageableApps.length} 个可管理 AI 应用已开启连接检查；部分位置超出扫描预算或深度`
+                          : `${protectedApps.length} / ${manageableApps.length} 个可管理 AI 应用已开启连接检查`}
               >
                 <circle className="home-coverage-track" cx="44" cy="44" r={coverageRadius} />
                 <circle
@@ -209,9 +219,9 @@ export function HomePage({
               </div>
             </div>
             <div className="home-coverage-facts">
-              <div><span><i className="coverage-dot coverage-dot-protected" aria-hidden="true" />已保护 AI 应用</span><strong>{inventoryIncomplete ? "…" : protectedApps.length}</strong></div>
+              <div><span><i className="coverage-dot coverage-dot-protected" aria-hidden="true" />已保护 AI 应用</span><strong>{inventoryScanning ? "…" : protectedApps.length}</strong></div>
               <div className={issues.length ? "warn" : ""}><span><i className="coverage-dot coverage-dot-pending" aria-hidden="true" />需要你确认</span><strong>{issues.length}</strong></div>
-              <div><span><i className="coverage-dot coverage-dot-active" aria-hidden="true" />正在运行的 AI</span><strong>{inventoryIncomplete ? "…" : runningApps.length}</strong></div>
+              <div><span><i className="coverage-dot coverage-dot-active" aria-hidden="true" />正在运行的 AI</span><strong>{inventoryScanning ? "…" : runningApps.length}</strong></div>
             </div>
             <div className="home-protection-live">
               <i aria-hidden="true" />

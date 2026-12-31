@@ -481,6 +481,7 @@ make_ca "$LOCAL_MITM_CA" "$WORK/local-mitm-source.key" "$MITM_NAME"
 : >"$SECURITY_LOG"
 : >"$GUARD_LOG"
 : >"$OPEN_LOG"
+: >"$NODE_CA_LOG"
 TMPDIR="$WORK/PKInstallSandbox.TEST/tmp" \
     PATH="$WORK/fakebin:$PATH" \
     AGENTICGUARD_SECURITY_BIN="$WORK/fakebin/security" \
@@ -491,6 +492,8 @@ grep -q '^add-trusted-cert .* -d .*' "$SECURITY_LOG" ||
     fail "clean standalone install did not attempt system CA trust"
 grep -q -- 'local-mitm init ' "$GUARD_LOG" ||
     fail "clean standalone install did not initialize the local MITM CA"
+[[ "$(cat "$NODE_CA_LOG")" == "$WORK/local-mitm/local-mitm-ca.crt" ]] ||
+    fail "clean standalone install did not configure the local Codex/Node CA environment"
 assert_no_leaked_temp_files
 cp -p "$WORK/install.env.saved" "$WORK/usr/local/agenticguard/config/install.env"
 
