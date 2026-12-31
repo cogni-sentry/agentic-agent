@@ -23,6 +23,7 @@ STARTUP_MARKER="${AGENTICGUARD_FENCE_STARTUP_MARKER:-/Library/Application Suppor
 REDIRECT_IP="${AGENTICGUARD_FENCE_REDIRECT_IP:-127.0.0.2}"
 UNHEALTHY_THRESHOLD="${AGENTICGUARD_FENCE_UNHEALTHY_THRESHOLD:-3}"
 UNRESPONSIVE_THRESHOLD="${AGENTICGUARD_FENCE_UNRESPONSIVE_THRESHOLD:-300}"
+NEW_GUARD_GRACE_SECONDS="${AGENTICGUARD_FENCE_NEW_GUARD_GRACE_SECONDS:-45}"
 
 log() {
     printf '%s agenticguard-network-fence: %s\n' "$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
@@ -80,6 +81,18 @@ startup_in_progress() {
     now="$(/bin/date +%s)"
     age=$((now - started))
     ((age >= 0 && age <= 45))
+}
+
+new_guard_in_startup_grace() {
+    local current_pid="$1" now age
+    [[ -n "$observed_guard_pid" &&
+        "$current_pid" == "$observed_guard_pid" &&
+        "$NEW_GUARD_GRACE_SECONDS" =~ ^[0-9]+$ &&
+        "$NEW_GUARD_GRACE_SECONDS" -gt 0 &&
+        "$observed_guard_started_at" =~ ^[0-9]+$ ]] || return 1
+    now="$(/bin/date +%s)"
+    age=$((now - observed_guard_started_at))
+    ((age >= 0 && age < NEW_GUARD_GRACE_SECONDS))
 }
 
 anchors_active() {
@@ -236,6 +249,7 @@ if [[ "${1:-}" == "--observe" ]]; then
     unhealthy_iterations=0
     saw_active_rules=false
     observed_guard_pid=""
+    observed_guard_started_at=0
     unresponsive_iterations=0
     max_iterations="${AGENTICGUARD_FENCE_MAX_ITERATIONS:-0}"
     while true; do
@@ -243,6 +257,7 @@ if [[ "${1:-}" == "--observe" ]]; then
             unhealthy_iterations=0
             saw_active_rules=false
             observed_guard_pid=""
+            observed_guard_started_at=0
             unresponsive_iterations=0
         else
             if startup_in_progress; then
@@ -271,7 +286,23 @@ if [[ "${1:-}" == "--observe" ]]; then
                 "$current_guard_pid" != "$observed_guard_pid" ]]; then
                 # A newly started Guard gets a fresh readiness grace period.
                 observed_guard_pid="$current_guard_pid"
+                observed_guard_started_at="$(/bin/date +%s)"
                 unresponsive_iterations=0
+            fi
+            if new_guard_in_startup_grace "$current_guard_pid"; then
+                # Manual Desktop restarts do not create the lifecycle
+                # controller's startup marker. The health listener can become
+                # available before traffic interception finishes activating;
+                # do not tear down that new process during the bounded grace
+                # window, regardless of whether PF rules are already visible.
+                iterations=$((iterations + 1))
+                if [[ "$max_iterations" =~ ^[0-9]+$ &&
+                    "$max_iterations" -gt 0 &&
+                    "$iterations" -ge "$max_iterations" ]]; then
+                    exit 0
+                fi
+                "$SLEEP" 1
+                continue
             fi
             if [[ -n "$observed_guard_pid" &&
                 "$current_guard_pid" == "$observed_guard_pid" &&
@@ -315,6 +346,7 @@ if [[ "${1:-}" == "--observe" ]]; then
                 cleanup_unhealthy_data_plane || true
                 restore_system_proxies
                 observed_guard_pid=""
+                observed_guard_started_at=0
                 unresponsive_iterations=0
                 saw_active_rules=false
             fi

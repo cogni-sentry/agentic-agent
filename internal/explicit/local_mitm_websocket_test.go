@@ -375,6 +375,61 @@ func TestLocalMITMWebSocketPassesNonAIMessageDirectAfterInspection(t *testing.T)
 	}
 }
 
+func TestLocalMITMWebSocketDynamicallyFallsBackAfterUpgradeWithoutUsefulData(t *testing.T) {
+	process := telemetry.ProcessInfo{
+		PID:        4242,
+		AppID:      "com.example.remote-terminal",
+		Name:       "Remote Terminal",
+		Executable: "/Applications/Remote Terminal.app/Contents/MacOS/Remote Terminal",
+	}
+	var incompatibilities []string
+	proxy := &Proxy{
+		config: Config{
+			OriginTransportIncompatibleHandler: func(
+				host string,
+				got telemetry.ProcessInfo,
+				class string,
+			) {
+				if got.AppID != process.AppID || class != string(aitraffic.ClassNonAI) {
+					t.Fatalf("incompatibility process=%#v class=%q", got, class)
+				}
+				incompatibilities = append(incompatibilities, host)
+			},
+		},
+		localMITMOriginRetries: newLocalMITMOriginRetryTracker(),
+	}
+	request, _ := http.NewRequest(http.MethodGet, "https://terminal.example.test/socket/control", nil)
+	response := &http.Response{Request: request}
+	meta := localMITMConnection{process: process}
+	forwarded := &localMITMForwardContext{
+		route:          "local_direct",
+		classification: aitraffic.Result{Class: aitraffic.ClassNonAI},
+	}
+	proxy.observeLocalMITMWebSocketOutcome(
+		response,
+		meta,
+		forwarded,
+		35*time.Second,
+		localMITMWebSocketFailureMaxBytes-1,
+	)
+	if len(incompatibilities) != 1 || incompatibilities[0] != "terminal.example.test" {
+		t.Fatalf("incompatibilities = %#v", incompatibilities)
+	}
+
+	// A connection carrying sufficient application data is not incompatibility
+	// evidence, regardless of how long it remained open.
+	proxy.observeLocalMITMWebSocketOutcome(
+		response,
+		meta,
+		forwarded,
+		time.Second,
+		localMITMWebSocketFailureMaxBytes,
+	)
+	if len(incompatibilities) != 1 {
+		t.Fatalf("healthy connection was treated as incompatible: %v", incompatibilities)
+	}
+}
+
 func TestLocalMITMWebSocketServerAIMessageDoesNotClassifyWithoutAIRequest(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)

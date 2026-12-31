@@ -60,12 +60,20 @@ const (
 	localMITMOriginFallbackRetryWindow = 5 * time.Second
 	localMITMOriginFallbackMaxEntries  = 1024
 	localMITMSuccessfulRetryThreshold  = 3
+	localMITMWebSocketFailureMaxBytes  = 64 << 10
+	localMITMWebSocketFailureThreshold = 1
 )
 
 type localMITMOriginRetryTracker struct {
-	mu        sync.Mutex
-	failures  map[string]time.Time
-	successes map[string]map[string]time.Time
+	mu               sync.Mutex
+	failures         map[string]time.Time
+	successes        map[string]map[string]time.Time
+	webSocketFailure map[string]localMITMWebSocketFailureState
+}
+
+type localMITMWebSocketFailureState struct {
+	count    int
+	lastSeen time.Time
 }
 
 type localMITMOriginFallbackAttempt struct {
@@ -75,8 +83,9 @@ type localMITMOriginFallbackAttempt struct {
 
 func newLocalMITMOriginRetryTracker() *localMITMOriginRetryTracker {
 	return &localMITMOriginRetryTracker{
-		failures:  make(map[string]time.Time),
-		successes: make(map[string]map[string]time.Time),
+		failures:         make(map[string]time.Time),
+		successes:        make(map[string]map[string]time.Time),
+		webSocketFailure: make(map[string]localMITMWebSocketFailureState),
 	}
 }
 
@@ -186,6 +195,50 @@ func (tracker *localMITMOriginRetryTracker) pruneLocked(now time.Time) {
 			delete(tracker.successes, key)
 		}
 	}
+}
+
+func (tracker *localMITMOriginRetryTracker) recordWebSocketFailure(
+	key string,
+	now time.Time,
+) bool {
+	if tracker == nil || key == "" {
+		return false
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if tracker.webSocketFailure == nil {
+		tracker.webSocketFailure = make(map[string]localMITMWebSocketFailureState)
+	}
+	tracker.pruneLocked(now)
+	if len(tracker.webSocketFailure) >= localMITMOriginFallbackMaxEntries {
+		oldestKey := ""
+		var oldest time.Time
+		for candidate, failure := range tracker.webSocketFailure {
+			if oldestKey == "" || failure.lastSeen.Before(oldest) {
+				oldestKey = candidate
+				oldest = failure.lastSeen
+			}
+		}
+		delete(tracker.webSocketFailure, oldestKey)
+	}
+	failure := tracker.webSocketFailure[key]
+	failure.count++
+	failure.lastSeen = now
+	if failure.count < localMITMWebSocketFailureThreshold {
+		tracker.webSocketFailure[key] = failure
+		return false
+	}
+	delete(tracker.webSocketFailure, key)
+	return true
+}
+
+func (tracker *localMITMOriginRetryTracker) clearWebSocketFailures(key string) {
+	if tracker == nil || key == "" {
+		return
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	delete(tracker.webSocketFailure, key)
 }
 
 // recordSuccessfulRetry detects clients that silently reject the local MITM
@@ -1900,7 +1953,7 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 			)
 		}
 		log.Printf(
-			"local MITM transport fallback: identical request retried after a protocol or response-integrity failure; dynamically switching subsequent client connections to raw transport for 2m host=%q method=%q path=%q process=%q",
+			"local MITM transport fallback: identical request retried after a protocol or response-integrity failure; dynamically keeping subsequent client connections on raw transport for this Guard process lifetime host=%q method=%q path=%q process=%q",
 			host,
 			request.Method,
 			request.URL.Path,
@@ -1930,6 +1983,21 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 			isLocalMITMOriginRetryEvidence(err) {
 			p.localMITMOriginRetries.recordFailure(
 				fallbackAttempt.key, time.Now(),
+			)
+		}
+		if !originTLSIncompatible && !clientRequestCanceled(request, err) {
+			if p.config.OriginTransportIncompatibleHandler != nil {
+				p.config.OriginTransportIncompatibleHandler(
+					host, meta.process, string(classification.Class),
+				)
+			}
+			log.Printf(
+				"local MITM dynamic transport fallback: origin request failed; keeping this app and target on raw transport for this Guard process lifetime host=%q method=%q path=%q process=%q error=%v",
+				host,
+				request.Method,
+				request.URL.Path,
+				meta.process.Executable,
+				err,
 			)
 		}
 		if route == "local_direct" &&
@@ -1975,7 +2043,7 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 			)
 		}
 		log.Printf(
-			"local MITM dynamic transport fallback: non-AI client repeatedly reconnected and received successful responses to the same request; switching subsequent connections to raw transport for 2m host=%q method=%q path=%q process=%q",
+			"local MITM dynamic transport fallback: non-AI client repeatedly reconnected and received successful responses to the same request; keeping subsequent connections on raw transport for this Guard process lifetime host=%q method=%q path=%q process=%q",
 			host,
 			request.Method,
 			request.URL.Path,
@@ -2432,15 +2500,29 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 			Latency:       time.Since(started),
 		})
 	}
-	if fallbackAttempt != nil &&
-		response != nil &&
+	if response != nil &&
 		response.Body != nil &&
-		response.Body != http.NoBody {
+		response.Body != http.NoBody &&
+		response.StatusCode != http.StatusSwitchingProtocols {
 		response.Body = &localMITMOriginFailureBody{
 			ReadCloser: response.Body,
 			observed: func() {
-				p.localMITMOriginRetries.recordFailure(
-					fallbackAttempt.key, time.Now(),
+				if fallbackAttempt != nil {
+					p.localMITMOriginRetries.recordFailure(
+						fallbackAttempt.key, time.Now(),
+					)
+				}
+				if p.config.OriginTransportIncompatibleHandler != nil {
+					p.config.OriginTransportIncompatibleHandler(
+						host, meta.process, string(classification.Class),
+					)
+				}
+				log.Printf(
+					"local MITM dynamic transport fallback: response integrity failure; keeping this app and target on raw transport for this Guard process lifetime host=%q method=%q path=%q process=%q",
+					host,
+					request.Method,
+					request.URL.Path,
+					meta.process.Executable,
 				)
 			},
 		}

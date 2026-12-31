@@ -670,12 +670,12 @@ func runDaemon(arguments []string) error {
 			)
 		},
 		OriginTransportIncompatibleHandler: func(target string, process telemetry.ProcessInfo, trafficClass string) {
-			certificateBypass.RecordDynamic(process, target, 2*time.Minute)
+			certificateBypass.RecordDynamic(process, target, 0)
 			recordOriginTransportIncompatible(
 				telemetryStore, target, process, trafficClass,
 			)
 			log.Printf(
-				"client retried an identical request after a proxied transport failure; dynamically switching this app and target to raw transport for subsequent connections target=%q process=%q lease=2m",
+				"proxied transport failure observed; dynamically keeping this app and target on raw transport for this Guard process lifetime target=%q process=%q",
 				target,
 				process.Executable,
 			)

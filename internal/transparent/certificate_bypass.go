@@ -187,17 +187,17 @@ func (bypass *CertificateBypass) Record(process telemetry.ProcessInfo, host stri
 	bypass.persist()
 }
 
-// RecordDynamic adds a runtime-only, scoped transport fallback after the
-// client repeats an identical non-idempotent request, proving that the
-// proxied response is incompatible. This is deliberately not persisted: the
-// entry is a short circuit-breaker lease, and after it expires the next
-// connection probes the normal MITM path again.
+// RecordDynamic adds a runtime-only, scoped transport fallback after Guard
+// observes a proxied transport failure. A zero TTL means the fallback remains
+// active for this Guard process lifetime; positive TTLs remain available to
+// focused callers and tests. Dynamic evidence is never persisted, so a Guard
+// restart performs a fresh compatibility attempt.
 func (bypass *CertificateBypass) RecordDynamic(
 	process telemetry.ProcessInfo,
 	host string,
 	ttl time.Duration,
 ) {
-	if bypass == nil || ttl <= 0 {
+	if bypass == nil || ttl < 0 {
 		return
 	}
 	key := certificateBypassKey(process, host)
@@ -205,8 +205,12 @@ func (bypass *CertificateBypass) RecordDynamic(
 	if key == "" || host == "" {
 		return
 	}
+	expires := time.Time{}
+	if ttl > 0 {
+		expires = bypass.now().Add(ttl)
+	}
 	bypass.mu.Lock()
-	bypass.dynamicEntries[key] = bypass.now().Add(ttl)
+	bypass.dynamicEntries[key] = expires
 	released := bypass.detachPendingHostLocked(host)
 	bypass.mu.Unlock()
 	closeCertificateBypassPending(released)
@@ -266,7 +270,7 @@ func (bypass *CertificateBypass) ShouldRetainSession(
 	if !ok {
 		return false
 	}
-	if now.Before(expires) {
+	if expires.IsZero() || now.Before(expires) {
 		return true
 	}
 	delete(bypass.dynamicEntries, key)
@@ -377,7 +381,7 @@ func (bypass *CertificateBypass) shouldBypassLocked(
 			delete(bypass.persistentEntries, key)
 		}
 		if expires, ok := bypass.dynamicEntries[key]; ok {
-			if now.Before(expires) {
+			if expires.IsZero() || now.Before(expires) {
 				return true
 			}
 			delete(bypass.dynamicEntries, key)

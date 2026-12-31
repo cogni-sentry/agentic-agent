@@ -291,7 +291,7 @@ func TestLocalMITMOriginFallbackCoversReplaySafeHTTPSMethods(t *testing.T) {
 	}
 }
 
-func TestLocalMITMRetriesOnlyAfterObservedProtocolFailure(t *testing.T) {
+func TestLocalMITMDegradesImmediatelyAfterObservedProtocolFailure(t *testing.T) {
 	for _, test := range []struct {
 		name          string
 		host          string
@@ -385,15 +385,18 @@ func TestLocalMITMRetriesOnlyAfterObservedProtocolFailure(t *testing.T) {
 			if response, err := run(); response != nil || err == nil {
 				t.Fatalf("first malformed origin response = %#v err=%v", response, err)
 			}
-			if handlerCalls != 0 {
-				t.Fatalf("first failed request triggered fallback before a retry")
+			if handlerCalls != 1 || handlerClass != test.expectedClass {
+				t.Fatalf(
+					"first failure fallback calls=%d class=%q, want 1/%q",
+					handlerCalls, handlerClass, test.expectedClass,
+				)
 			}
 			if response, _ := run(); response != nil {
 				t.Fatalf("retry unexpectedly returned %#v", response)
 			}
-			if handlerCalls != 1 || handlerClass != test.expectedClass {
+			if handlerCalls < 2 || handlerClass != test.expectedClass {
 				t.Fatalf(
-					"retry fallback calls=%d class=%q, want 1/%q",
+					"retry fallback calls=%d class=%q, want at least 2/%q",
 					handlerCalls, handlerClass, test.expectedClass,
 				)
 			}

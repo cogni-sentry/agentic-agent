@@ -79,6 +79,7 @@ export AGENTICGUARD_FENCE_SLEEP="$WORK/sleep"
 export AGENTICGUARD_FENCE_NETWORKSETUP="$WORK/networksetup"
 export AGENTICGUARD_FENCE_PGREP="$WORK/pgrep"
 export AGENTICGUARD_FENCE_KILL="$WORK/kill"
+export AGENTICGUARD_FENCE_NEW_GUARD_GRACE_SECONDS=0
 export AGENTICGUARD_FENCE_LOCK_DIR="$WORK/runtime/fence.lock"
 export AGENTICGUARD_FENCE_ANCHOR_FILE="$WORK/runtime/pf-anchor"
 export AGENTICGUARD_FENCE_SYSTEM_PROXY_STATE_FILE="$WORK/runtime/managed-system-proxy.tsv"
@@ -109,6 +110,20 @@ if grep -Fq -- "-a com.apple/agenticguard -F all" "$AGENTICGUARD_FAKE_FENCE_PF_L
 fi
 [[ ! -e "$AGENTICGUARD_FAKE_FENCE_ACTIVE" ]] ||
     { echo "unhealthy local Guard left PF anchors active" >&2; exit 1; }
+
+# A manually reopened Guard has no lifecycle-controller marker. Once the
+# observer sees a new PID, it must allow the bounded startup window even when
+# PF has already been installed, then still fail open after that window.
+: >"$AGENTICGUARD_FAKE_FENCE_PF_LOG"
+touch "$AGENTICGUARD_FAKE_FENCE_ACTIVE"
+AGENTICGUARD_FENCE_NEW_GUARD_GRACE_SECONDS=45 \
+    AGENTICGUARD_FENCE_MAX_ITERATIONS=1 \
+    AGENTICGUARD_FAKE_FENCE_HEALTHY=false "$FENCE" --observe
+if grep -Fq -- "-a com.apple/agenticguard-0123456789abcdef -F all" \
+    "$AGENTICGUARD_FAKE_FENCE_PF_LOG" ||
+    [[ ! -e "$AGENTICGUARD_FAKE_FENCE_ACTIVE" ]]; then
+    { echo "observer cleared PF during a newly started Guard grace window" >&2; exit 1; }
+fi
 
 # A partially cleared anchor can retain rdr while filter rules are empty.
 # The emergency fence must still detect and remove that redirection table.

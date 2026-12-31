@@ -32,6 +32,28 @@ type localMITMWebSocketFrameEvent struct {
 	err   error
 }
 
+type localMITMCountingReader struct {
+	reader io.Reader
+	bytes  int64
+}
+
+func (reader *localMITMCountingReader) Read(buffer []byte) (int, error) {
+	count, err := reader.reader.Read(buffer)
+	reader.bytes += int64(count)
+	return count, err
+}
+
+type localMITMCountingReadWriteCloser struct {
+	io.ReadWriteCloser
+	readBytes int64
+}
+
+func (connection *localMITMCountingReadWriteCloser) Read(buffer []byte) (int, error) {
+	count, err := connection.ReadWriteCloser.Read(buffer)
+	connection.readBytes += int64(count)
+	return count, err
+}
+
 // relayLocalMITMUpgrade preserves the ordinary bidirectional relay for
 // sessions already confirmed AI. For a WebSocket handshake without an AI
 // message in its HTTP request it
@@ -78,16 +100,86 @@ func (p *Proxy) relayLocalMITMUpgrade(
 		return
 	}
 	if !forwarded.inspectWebSocket || forwarded.route != "local_direct" {
-		relayBidirectional(client, clientReader, upstream)
+		started := time.Now()
+		clientInput := &localMITMCountingReader{reader: clientReader}
+		upstreamInput := &localMITMCountingReadWriteCloser{ReadWriteCloser: upstream}
+		relayBidirectional(client, clientInput, upstreamInput)
+		p.observeLocalMITMWebSocketOutcome(
+			response,
+			meta,
+			forwarded,
+			time.Since(started),
+			clientInput.bytes+upstreamInput.readBytes,
+		)
 		return
 	}
+	started := time.Now()
+	clientInput := &localMITMCountingReader{reader: clientReader}
+	upstreamInput := &localMITMCountingReadWriteCloser{ReadWriteCloser: upstream}
 	p.inspectUnknownLocalMITMWebSocket(
 		ctx,
 		client,
-		clientReader,
-		upstream,
+		clientInput,
+		upstreamInput,
 		meta,
 		forwarded,
+	)
+	p.observeLocalMITMWebSocketOutcome(
+		response,
+		meta,
+		forwarded,
+		time.Since(started),
+		clientInput.bytes+upstreamInput.readBytes,
+	)
+}
+
+func (p *Proxy) observeLocalMITMWebSocketOutcome(
+	response *http.Response,
+	meta localMITMConnection,
+	forwarded *localMITMForwardContext,
+	elapsed time.Duration,
+	bytes int64,
+) {
+	if p == nil || p.localMITMOriginRetries == nil ||
+		response == nil || response.Request == nil || response.Request.URL == nil ||
+		forwarded == nil ||
+		forwarded.route != "local_direct" ||
+		forwarded.classification.Class != aitraffic.ClassNonAI {
+		return
+	}
+	host := normalizeLocalMITMHost(response.Request.URL.Host)
+	key := localMITMOriginFallbackKey(
+		meta.process,
+		host,
+		response.Request.URL.Scheme,
+		response.Request.Method,
+		response.Request.URL.Path,
+	)
+	if key == "" {
+		return
+	}
+	withoutUsefulData := bytes < localMITMWebSocketFailureMaxBytes
+	if !withoutUsefulData {
+		p.localMITMOriginRetries.clearWebSocketFailures(key)
+		return
+	}
+	if !p.localMITMOriginRetries.recordWebSocketFailure(key, time.Now()) {
+		return
+	}
+	if p.config.OriginTransportIncompatibleHandler != nil {
+		p.config.OriginTransportIncompatibleHandler(
+			host,
+			meta.process,
+			string(aitraffic.ClassNonAI),
+		)
+	}
+	log.Printf(
+		"local MITM dynamic WebSocket transport fallback: non-AI upgrade closed without useful data; keeping this app and target on raw transport for this Guard process lifetime host=%q path=%q process=%q observed_for=%s bytes=%d",
+		host,
+		response.Request.URL.Path,
+		meta.process.Executable,
+		elapsed.Round(time.Millisecond),
+		bytes,
 	)
 }
 
@@ -416,7 +508,7 @@ func firstNonEmptyWebSocketValue(values ...string) string {
 func (p *Proxy) inspectUnknownLocalMITMWebSocket(
 	ctx context.Context,
 	client net.Conn,
-	clientReader *bufio.Reader,
+	clientReader io.Reader,
 	upstream io.ReadWriteCloser,
 	meta localMITMConnection,
 	forwarded *localMITMForwardContext,
@@ -771,7 +863,7 @@ func (p *Proxy) migrateLocalMITMWebSocket(
 	ctx context.Context,
 	client net.Conn,
 	direct io.ReadWriteCloser,
-	_ *bufio.Reader,
+	_ io.Reader,
 	clientFrames <-chan localMITMWebSocketFrameEvent,
 	directFrames <-chan localMITMWebSocketFrameEvent,
 	clientBuffered [][]byte,

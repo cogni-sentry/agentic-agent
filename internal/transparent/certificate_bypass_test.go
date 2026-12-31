@@ -71,6 +71,29 @@ func TestDynamicTransportFallbackIsRuntimeScopedAndRecovers(t *testing.T) {
 	}
 }
 
+func TestDynamicTransportFallbackWithoutTTLLastsForGuardProcessLifetime(t *testing.T) {
+	now := time.Unix(100, 0)
+	bypass := NewCertificateBypass(time.Hour)
+	bypass.now = func() time.Time { return now }
+	app := telemetry.ProcessInfo{AppID: "com.example.websocket", TeamID: "TEAM1"}
+
+	bypass.RecordDynamic(app, "socket.example.com", 0)
+	if !bypass.ShouldBypass(app, "socket.example.com:443") {
+		t.Fatal("zero-TTL dynamic fallback did not apply immediately")
+	}
+	if !bypass.ShouldRetainSession(app, "socket.example.com") {
+		t.Fatal("zero-TTL dynamic fallback did not retain its raw session")
+	}
+	now = now.Add(24 * time.Hour)
+	if !bypass.ShouldBypass(app, "socket.example.com:443") ||
+		!bypass.ShouldRetainSession(app, "socket.example.com") {
+		t.Fatal("zero-TTL fallback expired inside the Guard process")
+	}
+	if NewCertificateBypass(time.Hour).ShouldBypass(app, "socket.example.com") {
+		t.Fatal("runtime fallback persisted into a new Guard process")
+	}
+}
+
 func TestCertificateRejectionCoalescesConcurrentSDKConnections(t *testing.T) {
 	bypass := NewCertificateBypass(time.Minute)
 	process := telemetry.ProcessInfo{AppID: "com.example.meeting", TeamID: "TEAM1"}
