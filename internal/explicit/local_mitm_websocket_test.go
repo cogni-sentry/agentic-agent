@@ -689,15 +689,15 @@ func newWebSocketMITMTestClient(
 	return clientTransport
 }
 
-func TestLocalMITMWebSocketPersistsReconstructedPBBP2Conversation(t *testing.T) {
+func TestLocalMITMWebSocketPersistsReconstructedBlockConversation(t *testing.T) {
 	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
 	store.Begin(telemetry.BeginOptions{
 		ID: "pbbp2-flow", Mode: "local_mitm", Route: "local_ai_gateway",
-		Protocol: "websocket", Host: "wss100-normal.doubao.com", Path: "/ws/v2",
+		Protocol: "websocket", Host: "socket.example.test", Path: "/ws/v2",
 		Process: telemetry.ProcessInfo{Name: "msedge"},
 	})
 	store.SetClassification(
-		"pbbp2-flow", "ai", "confirmed", "registered provider", nil,
+		"pbbp2-flow", "ai", "confirmed", "block conversation schema", nil,
 		"local_ai_gateway",
 	)
 	proxy := &Proxy{config: Config{Telemetry: store}}

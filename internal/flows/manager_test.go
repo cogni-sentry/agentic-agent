@@ -144,7 +144,7 @@ func TestUnifiedFlowNetworkState(t *testing.T) {
 	}
 	manager.BeginNetwork(NetworkObservation{
 		NetworkSessionID: "network-1",
-		Target:           "www.doubao.com:443",
+		Target:           "api.example.test:443",
 		Protocol:         "CONNECT",
 		Metadata:         metadata,
 	})

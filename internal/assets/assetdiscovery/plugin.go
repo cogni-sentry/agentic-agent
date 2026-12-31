@@ -323,10 +323,10 @@ func localConversationRouting(appID, source string) (provider, host, protocol st
 	case strings.EqualFold(appID, workBuddyAppID) ||
 		strings.EqualFold(appID, workBuddyGenericAppID) ||
 		strings.Contains(strings.ToLower(source), "workbuddy"):
-		return "workbuddy", "www.workbuddy.cn", "local-workbuddy"
+		return "workbuddy", "workbuddy.local", "local-workbuddy"
 	case strings.EqualFold(appID, doubaoAppID) ||
 		strings.Contains(strings.ToLower(source), "doubao"):
-		return "doubao", "www.doubao.com", "local-doubao"
+		return "doubao", "doubao.local", "local-doubao"
 	default:
 		normalized := normalizedAssetName(source)
 		if normalized == "" {

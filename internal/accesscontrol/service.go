@@ -514,7 +514,7 @@ func classifyRequest(facts RequestFacts) (string, Resource) {
 			action = "rag.download_document"
 		}
 		detail = facts.RAGCollection
-	case isModelRequest(host, lowerPath):
+	case isModelRequest(lowerPath):
 		action, resourceType = "model.invoke", "model"
 		detail = facts.ModelDeployment
 	}
@@ -548,25 +548,12 @@ func mcpAction(method string) string {
 	}
 }
 
-func isModelRequest(host, lowerPath string) bool {
+func isModelRequest(lowerPath string) bool {
 	if strings.Contains(lowerPath, "/chat/completions") ||
 		strings.Contains(lowerPath, "/responses") ||
-		strings.Contains(lowerPath, "/embeddings") {
+		strings.Contains(lowerPath, "/embeddings") ||
+		strings.HasSuffix(strings.TrimRight(lowerPath, "/"), "/v1/messages") {
 		return true
-	}
-	if strings.Contains(lowerPath, "/messages") {
-		return strings.Contains(host, "anthropic.com")
-	}
-	for _, suffix := range []string{
-		"api.openai.com",
-		"api.anthropic.com",
-		"api.deepseek.com",
-		"generativelanguage.googleapis.com",
-		"openai.azure.com",
-	} {
-		if host == suffix || strings.HasSuffix(host, "."+suffix) {
-			return true
-		}
 	}
 	return false
 }

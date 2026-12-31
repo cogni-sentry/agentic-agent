@@ -477,7 +477,7 @@ func TestLocalConversationIngestionStatePersistsAcrossRestart(t *testing.T) {
 		Home: "/Users/test", Source: "doubao-indexeddb",
 		CaptureSource: "local-app-data", AppID: "com.bot.neotix.doubao",
 		AppName: "Doubao", Provider: "doubao",
-		TargetHost: "www.doubao.com", Protocol: "local-doubao",
+		TargetHost: "doubao.local", Protocol: "local-doubao",
 		SessionID: "doubao-local-session",
 		Messages: []telemetry.AIMessagePreview{
 			{Role: "user", Content: "remember WORKBUDDY-RESTART-MARKER"},

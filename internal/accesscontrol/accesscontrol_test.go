@@ -391,8 +391,8 @@ func TestBuildCatalogDoesNotCloneIncidentalDomainsIntoMCPResources(t *testing.T)
 		Details: map[string]string{"endpoint": "https://mcp.example"},
 		DomainObservations: []protocol.AgentDomainObservation{
 			{Host: "mcp.example", RequestCount: 3},
-			{Host: "api.deepseek.com", RequestCount: 20},
-			{Host: "ab.chatgpt.com", RequestCount: 4},
+			{Host: "model.example.test", RequestCount: 20},
+			{Host: "assets.example.test", RequestCount: 4},
 		},
 	}
 	catalog := BuildCatalog([]protocol.AgentInventory{{
@@ -406,11 +406,11 @@ func TestBuildCatalogDoesNotCloneIncidentalDomainsIntoMCPResources(t *testing.T)
 	if byHost["mcp.example"] != "mcp" {
 		t.Fatalf("mcp host type = %q resources=%#v", byHost["mcp.example"], catalog.Resources)
 	}
-	if byHost["api.deepseek.com"] != "model" {
-		t.Fatalf("deepseek host type = %q resources=%#v", byHost["api.deepseek.com"], catalog.Resources)
+	if byHost["model.example.test"] != "endpoint" {
+		t.Fatalf("unconfirmed model host type = %q resources=%#v", byHost["model.example.test"], catalog.Resources)
 	}
-	if byHost["ab.chatgpt.com"] != "endpoint" {
-		t.Fatalf("chatgpt helper host type = %q resources=%#v", byHost["ab.chatgpt.com"], catalog.Resources)
+	if byHost["assets.example.test"] != "endpoint" {
+		t.Fatalf("helper host type = %q resources=%#v", byHost["assets.example.test"], catalog.Resources)
 	}
 	for _, resource := range catalog.Resources {
 		if resource.CallerCount != 0 {
@@ -477,8 +477,8 @@ func TestClassifyRequestAvoidsGenericPathFalsePositives(t *testing.T) {
 	}{
 		{"ordinary search", RequestFacts{Host: "app.example", Path: "/search"}, "net.connect", "endpoint"},
 		{"ordinary messages", RequestFacts{Host: "app.example", Path: "/messages"}, "net.connect", "endpoint"},
-		{"anthropic messages", RequestFacts{Host: "api.anthropic.com", Path: "/v1/messages"}, "model.invoke", "model"},
-		{"openai responses", RequestFacts{Host: "api.openai.com", Path: "/v1/responses"}, "model.invoke", "model"},
+		{"model messages", RequestFacts{Host: "api.example.test", Path: "/v1/messages"}, "model.invoke", "model"},
+		{"model responses", RequestFacts{Host: "api.example.test", Path: "/v1/responses"}, "model.invoke", "model"},
 		{"rag retrieval", RequestFacts{Host: "kb.example", Path: "/v1/retrieval"}, "rag.search", "rag"},
 		{"mcp stream", RequestFacts{Host: "mcp.example", Path: "/mcp", MCPMethod: "tools/call", MCPTool: "search"}, "mcp.call_tool", "mcp"},
 		{"mcp list", RequestFacts{Host: "mcp.example", Path: "/mcp", MCPMethod: "tools/list"}, "mcp.list_tools", "mcp"},

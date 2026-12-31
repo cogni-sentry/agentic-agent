@@ -570,29 +570,10 @@ func observedResourceType(host, contextType, serviceHost string) string {
 	if host != "" && host == serviceHost && isResourceAsset(contextType) {
 		return contextType
 	}
-	if isKnownModelHost(host) {
-		return "model"
-	}
 	if contextType == "model" {
 		return "model"
 	}
 	return "endpoint"
-}
-
-func isKnownModelHost(host string) bool {
-	host = strings.ToLower(strings.TrimSpace(host))
-	for _, suffix := range []string{
-		"api.openai.com",
-		"api.anthropic.com",
-		"api.deepseek.com",
-		"generativelanguage.googleapis.com",
-		"openai.azure.com",
-	} {
-		if host == suffix || strings.HasSuffix(host, "."+suffix) {
-			return true
-		}
-	}
-	return false
 }
 
 func summarizeCatalog(catalog Catalog) CatalogSummary {

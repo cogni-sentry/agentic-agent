@@ -371,7 +371,7 @@ func (store *SQLiteDB) initialize() error {
 	if err := store.migrateBinaryTrafficClassification(); err != nil {
 		return err
 	}
-	if err := store.reclassifyDoubaoIMControlTraffic(); err != nil {
+	if err := store.reclassifyLegacyProviderWebSocketHeuristic(); err != nil {
 		return err
 	}
 	if err := store.removeSupersededLocalHistory(); err != nil {
@@ -447,14 +447,14 @@ func (store *SQLiteDB) migrateBinaryTrafficClassification() error {
 	return nil
 }
 
-// reclassifyDoubaoIMControlTraffic corrects rows written by the old
-// registered-provider WebSocket heuristic. Doubao's /ws/v2 channel is its IM
-// synchronization stream, not the model completion endpoint; its model turns
-// are captured from /chat/completion. The rows remain useful as non-AI network
-// history, so the migration changes their class and removes the retained AI
-// content instead of deleting the network evidence.
-func (store *SQLiteDB) reclassifyDoubaoIMControlTraffic() error {
-	const migration = "doubao_im_control_non_ai_v1"
+// reclassifyLegacyProviderWebSocketHeuristic retracts rows that were marked as
+// AI only because both a hostname and a WebSocket path matched a registry and
+// never acquired structured message evidence. Host-based ownership is not
+// model evidence. Such rows remain useful as non-AI network history, so the
+// migration removes the heuristic AI claim without deleting the network
+// evidence. Rows with parsed request or response messages remain intact.
+func (store *SQLiteDB) reclassifyLegacyProviderWebSocketHeuristic() error {
+	const migration = "legacy_provider_websocket_host_heuristic_non_ai_v1"
 	var state string
 	err := store.db.QueryRow(
 		`SELECT value FROM migration_state WHERE key=?`, migration,
@@ -463,11 +463,11 @@ func (store *SQLiteDB) reclassifyDoubaoIMControlTraffic() error {
 		return nil
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("read Doubao IM migration state: %w", err)
+		return fmt.Errorf("read legacy WebSocket migration state: %w", err)
 	}
 	transaction, err := store.db.Begin()
 	if err != nil {
-		return fmt.Errorf("begin Doubao IM migration: %w", err)
+		return fmt.Errorf("begin legacy WebSocket migration: %w", err)
 	}
 	defer transaction.Rollback()
 	result, err := transaction.Exec(`
@@ -477,18 +477,13 @@ func (store *SQLiteDB) reclassifyDoubaoIMControlTraffic() error {
 				json_object(
 					'traffic_class', 'non_ai',
 					'confidence', 'confirmed',
-					'reason', 'Doubao IM synchronization channel is not model traffic',
+					'reason', 'legacy host-based WebSocket heuristic is not model evidence',
 					'local_route', 'local_direct'
 				)
 			),
 			ai_content_json = '{}',
 			route = 'local_direct'
 		WHERE LOWER(TRIM(mode)) = 'local_mitm'
-		  AND (
-			LOWER(TRIM(host)) = 'wss100-normal.doubao.com'
-			OR LOWER(TRIM(host)) LIKE 'wss%.doubao.com'
-		  )
-		  AND LOWER(TRIM(COALESCE(path, ''))) = '/ws/v2'
 		  AND json_valid(classification_json)
 		  AND LOWER(COALESCE(
 			json_extract(classification_json, '$.traffic_class'), ''
@@ -496,13 +491,20 @@ func (store *SQLiteDB) reclassifyDoubaoIMControlTraffic() error {
 		  AND LOWER(COALESCE(
 			json_extract(classification_json, '$.reason'), ''
 		  )) = 'registered ai provider browser websocket'
+		  AND json_valid(ai_content_json)
+		  AND COALESCE(
+			json_array_length(ai_content_json, '$.request_structure.messages'), 0
+		  ) = 0
+		  AND COALESCE(
+			json_array_length(ai_content_json, '$.response_structure.messages'), 0
+		  ) = 0
 	`)
 	if err != nil {
-		return fmt.Errorf("reclassify Doubao IM control traffic: %w", err)
+		return fmt.Errorf("reclassify legacy WebSocket traffic: %w", err)
 	}
 	updated, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("count Doubao IM migration rows: %w", err)
+		return fmt.Errorf("count legacy WebSocket migration rows: %w", err)
 	}
 	if updated > 0 {
 		if err := markAnalyticsReconcileNeeded(transaction); err != nil {
@@ -513,10 +515,10 @@ func (store *SQLiteDB) reclassifyDoubaoIMControlTraffic() error {
 		INSERT INTO migration_state(key, value) VALUES(?, 'complete')
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value
 	`, migration); err != nil {
-		return fmt.Errorf("save Doubao IM migration state: %w", err)
+		return fmt.Errorf("save legacy WebSocket migration state: %w", err)
 	}
 	if err := transaction.Commit(); err != nil {
-		return fmt.Errorf("commit Doubao IM migration: %w", err)
+		return fmt.Errorf("commit legacy WebSocket migration: %w", err)
 	}
 	return nil
 }

@@ -334,7 +334,7 @@ func TestSQLiteSessionQueryCanExcludeConnectionOnlyAIClassification(t *testing.T
 	for _, session := range []*Session{
 		{
 			ID: "ai-websocket-only", Mode: "local_mitm", Route: "local_ai_gateway",
-			Protocol: "https", State: "closed", Host: "wss100-normal.doubao.com",
+			Protocol: "https", State: "closed", Host: "socket.example.test",
 			TrafficClass: "ai", ClassificationConfidence: "confirmed",
 			ClassificationReason: "registered AI provider browser WebSocket",
 			AIContent:            &AIContent{CapturedAt: now},
@@ -342,7 +342,7 @@ func TestSQLiteSessionQueryCanExcludeConnectionOnlyAIClassification(t *testing.T
 		},
 		{
 			ID: "ai-browser-request-envelope-only", Mode: "local_mitm", Route: "local_ai_fallback",
-			Protocol: "https", State: "closed", Host: "www.doubao.com",
+			Protocol: "https", State: "closed", Host: "api.example.test",
 			TrafficClass: "ai", ClassificationConfidence: "confirmed",
 			ClassificationReason: "registered AI provider browser conversation endpoint",
 			AIContent: &AIContent{

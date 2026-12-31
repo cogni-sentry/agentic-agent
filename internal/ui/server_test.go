@@ -898,7 +898,7 @@ func TestSessionAITimelineReturnsEmptyArrayInsteadOfNull(t *testing.T) {
 	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
 	store.Begin(telemetry.BeginOptions{
 		ID: "metadata-only", Mode: "local_mitm", Protocol: "https",
-		Host: "www.doubao.com", Destination: "www.doubao.com:443",
+		Host: "api.example.test", Destination: "api.example.test:443",
 		Path: "/chat/completion", Method: http.MethodPost,
 		Process: telemetry.ProcessInfo{Name: "Google Chrome Helper", AppID: "com.google.Chrome.helper"},
 	})
@@ -933,7 +933,7 @@ func TestSessionHistoryExcludesTransportOnlyWebSocketForSubstantiveView(t *testi
 	}
 	store.Begin(telemetry.BeginOptions{
 		ID: "http-turn", Mode: "local_mitm", Protocol: "https",
-		Host: "www.doubao.com", Destination: "www.doubao.com:443",
+		Host: "api.example.test", Destination: "api.example.test:443",
 		Path: "/chat/completion", Method: http.MethodPost, Process: process,
 	})
 	store.SetClassification("http-turn", "ai", "confirmed", "registered endpoint", nil, "local_ai_fallback")
@@ -952,7 +952,7 @@ func TestSessionHistoryExcludesTransportOnlyWebSocketForSubstantiveView(t *testi
 
 	store.Begin(telemetry.BeginOptions{
 		ID: "ws-handshake", Mode: "local_mitm", Protocol: "https",
-		Host: "wss100-normal.doubao.com", Destination: "wss100-normal.doubao.com:443",
+		Host: "socket.example.test", Destination: "socket.example.test:443",
 		Path: "/ws/v2", Method: http.MethodGet, Process: process,
 	})
 	store.SetClassification(
@@ -963,7 +963,7 @@ func TestSessionHistoryExcludesTransportOnlyWebSocketForSubstantiveView(t *testi
 	store.End("ws-handshake", telemetry.EndOptions{State: "closed", Route: "local_ai_fallback"})
 	store.Begin(telemetry.BeginOptions{
 		ID: "ws-only-handshake", Mode: "local_mitm", Protocol: "https",
-		Host: "wss100-normal.doubao.com", Destination: "wss100-normal.doubao.com:443",
+		Host: "socket.example.test", Destination: "socket.example.test:443",
 		Path: "/ws/v2", Method: http.MethodGet,
 		Process: telemetry.ProcessInfo{Name: "Safari", AppID: "com.apple.Safari"},
 	})

@@ -143,7 +143,7 @@ func TestDoubaoResponseStructureMergesNotifyAndPatchChunks(t *testing.T) {
 		structure.Messages[0].Content != "我是豆包。" {
 		t.Fatalf("structure = %#v preview=%q", structure, preview)
 	}
-	if got := DoubaoResponseSessionID(body); got != "38449934504210178" {
+	if got := ResponseSessionID(body); got != "38449934504210178" {
 		t.Fatalf("conversation ID = %q", got)
 	}
 	if got := ResponseModel(body); got != "doubao-pro-32k" {

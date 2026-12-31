@@ -20,13 +20,20 @@ import (
 	"agentic-agent/internal/telemetry"
 )
 
-func TestChromeDeepSeekCompletionIsStillCapturedAfterEarlierNonAIRequests(t *testing.T) {
+func TestCompletionIsStillCapturedAfterEarlierNonAIRequestsToSameHost(t *testing.T) {
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(
 		writer http.ResponseWriter,
 		request *http.Request,
 	) {
 		switch request.Host {
-		case "fe-static.deepseek.com":
+		case "chat.example.test":
+			writer.Header().Set("Content-Type", "application/json")
+			if request.URL.Path == "/api/v0/client/settings" {
+				_, _ = io.WriteString(writer, `{"status":"settings"}`)
+				return
+			}
+			_, _ = io.WriteString(writer, `{"status":"origin"}`)
+		case "static.example.test":
 			writer.Header().Set("Content-Type", "application/javascript")
 			_, _ = io.WriteString(writer, `window.__staticApp = true`)
 		default:
@@ -109,7 +116,7 @@ func TestChromeDeepSeekCompletionIsStillCapturedAfterEarlierNonAIRequests(t *tes
 	defer clientTransport.CloseIdleConnections()
 	client := &http.Client{Transport: clientTransport}
 
-	settings, err := client.Get("https://chat.deepseek.com/api/v0/client/settings")
+	settings, err := client.Get("https://chat.example.test/api/v0/client/settings")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +127,7 @@ func TestChromeDeepSeekCompletionIsStillCapturedAfterEarlierNonAIRequests(t *tes
 	}
 
 	response, err := client.Post(
-		"https://chat.deepseek.com/api/v0/chat/completion",
+		"https://chat.example.test/api/v0/chat/completion",
 		"application/json",
 		strings.NewReader(
 			`{"prompt":"hello","chat_session_id":"chrome-deepseek-session"}`,
@@ -135,12 +142,12 @@ func TestChromeDeepSeekCompletionIsStillCapturedAfterEarlierNonAIRequests(t *tes
 		t.Fatalf("AI response status=%d body=%q", response.StatusCode, body)
 	}
 	if gatewayCalls.Load() == 0 {
-		t.Fatal("DeepSeek conversation bypassed MITM after the earlier non-AI request")
+		t.Fatal("conversation bypassed MITM after the earlier non-AI request")
 	}
 	sessions := store.Snapshot(telemetry.ResourceSnapshot{}).Sessions
 	found := false
 	for _, session := range sessions {
-		if session.Host == "chat.deepseek.com" &&
+		if session.Host == "chat.example.test" &&
 			session.Path == "/api/v0/chat/completion" &&
 			session.TrafficClass == "ai" &&
 			session.ChatSessionID == "chrome-deepseek-session" {
@@ -149,6 +156,6 @@ func TestChromeDeepSeekCompletionIsStillCapturedAfterEarlierNonAIRequests(t *tes
 		}
 	}
 	if !found {
-		t.Fatalf("DeepSeek conversation was not stored as AI: %#v", store.Snapshot(telemetry.ResourceSnapshot{}).Sessions)
+		t.Fatalf("conversation was not stored as AI: %#v", store.Snapshot(telemetry.ResourceSnapshot{}).Sessions)
 	}
 }

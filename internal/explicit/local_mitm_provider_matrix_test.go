@@ -97,15 +97,15 @@ func TestLocalMITMParsesRepresentativeProviderProtocols(t *testing.T) {
 			wantResponseAPI: sessionproto.APIGeminiGenerate,
 		},
 		{
-			name: "Doubao proprietary stream",
-			host: "www.doubao.com", path: "/chat/completion", model: "doubao-pro-32k",
-			requestBody: `{"client_meta":{"conversation_id":"doubao-matrix"},"messages":[{"content_block":[{"block_type":10000,"content":{"text_block":{"text":"hello doubao"}}}]}],"option":{"model_config":{"model_item_key":"doubao-pro-32k"}}}`,
-			responseBody: "id: 1\nevent: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"doubao-matrix\"}}\n\n" +
+			name: "Block conversation proprietary stream",
+			host: "model-service.example.test", path: "/chat/completion", model: "model-example",
+			requestBody: `{"client_meta":{"conversation_id":"conversation-example"},"messages":[{"content_block":[{"block_type":10000,"content":{"text_block":{"text":"hello model"}}}]}],"option":{"model_config":{"model_item_key":"model-example"}}}`,
+			responseBody: "id: 1\nevent: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"conversation-example\"}}\n\n" +
 				"id: 4\nevent: STREAM_MSG_NOTIFY\ndata: {\"content\":{\"content_block\":[{\"content\":{\"text_block\":{\"text\":\"我是\"}}}]}}\n\n" +
-				"id: 6\nevent: STREAM_CHUNK\ndata: {\"patch_op\":[{\"patch_value\":{\"content_block\":[{\"content\":{\"text_block\":{\"text\":\"豆包。\"}}}]}}]}\n\n" +
-				"id: 8\nevent: SSE_REPLY_END\ndata: {\"model\":\"doubao-pro-32k\"}\n\n",
+				"id: 6\nevent: STREAM_CHUNK\ndata: {\"patch_op\":[{\"patch_value\":{\"content_block\":[{\"content\":{\"text_block\":{\"text\":\"模型。\"}}}]}}]}\n\n" +
+				"id: 8\nevent: SSE_REPLY_END\ndata: {\"model\":\"model-example\"}\n\n",
 			responseContentType: "text/event-stream",
-			wantRequestText:     "hello doubao", wantResponseText: "我是豆包。",
+			wantRequestText:     "hello model", wantResponseText: "我是模型。",
 		},
 	}
 

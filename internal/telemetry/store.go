@@ -3154,6 +3154,7 @@ func canonicalPreferredMITMAppID(value string) string {
 	// Doubao's shell bundle, browser bundle and Chromium network helper use
 	// different reverse-DNS families even though they own one conversation.
 	if value == "com.bot.neotix.doubao" ||
+		strings.HasPrefix(value, "com.bot.neotix.doubao.") ||
 		value == "com.bot.pc.doubao" ||
 		strings.HasPrefix(value, "com.bot.pc.doubao.") {
 		return "com.bot.pc.doubao"

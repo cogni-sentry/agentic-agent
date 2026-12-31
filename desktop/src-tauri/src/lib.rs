@@ -508,12 +508,12 @@ async fn local_conversation_watch_state() -> Result<String, String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| "HOME is unavailable for local conversation watch".to_string())?;
-    #[cfg(target_os = "macos")]
-    let include_protected_app_data = desktop_has_full_disk_access();
-    #[cfg(not(target_os = "macos"))]
-    let include_protected_app_data = true;
     tauri::async_runtime::spawn_blocking(move || {
-        local_conversation_watch_token_for_home_access(&home, include_protected_app_data)
+        // Attempt the protected-container walk unconditionally. Without Full
+        // Disk Access the read fails closed and contributes nothing; gating on
+        // a separate TCC probe made ad-hoc Desktop updates silently stop
+        // watching Doubao even when the scan helper itself could read it.
+        local_conversation_watch_token_for_home_access(&home, true)
     })
     .await
     .map_err(|error| format!("cannot join local conversation watch: {error}"))

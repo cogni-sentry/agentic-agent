@@ -134,7 +134,7 @@ func TestWorkBuddyJSONLAdapterDiscoversPlaintextAndSeparatesRedactedPreview(t *t
 	}
 	snapshots := plugin.LocalConversationSnapshots()
 	if len(snapshots) != 1 || snapshots[0].Provider != "workbuddy" ||
-		snapshots[0].TargetHost != "www.workbuddy.cn" ||
+		snapshots[0].TargetHost != "workbuddy.local" ||
 		snapshots[0].Protocol != "local-workbuddy" ||
 		len(snapshots[0].Messages) != 3 ||
 		!strings.Contains(snapshots[0].Messages[0].Content, secret) {

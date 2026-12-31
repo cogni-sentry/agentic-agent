@@ -1088,10 +1088,10 @@ func ResponseModel(body []byte) string {
 	return ""
 }
 
-// DoubaoResponseSessionID extracts the authoritative conversation identifier
-// carried by Doubao's SSE_ACK event. Client-side local_conversation_id values
-// are intentionally ignored because they change for every request.
-func DoubaoResponseSessionID(body []byte) string {
+// ResponseSessionID extracts an authoritative conversation identifier from a
+// structured response or SSE event. Client-side local conversation identifiers
+// are intentionally ignored because they can change for every request.
+func ResponseSessionID(body []byte) string {
 	if value := firstResponseJSONValue(body, func(object map[string]any) string {
 		return nestedConversationID(object, 0)
 	}); value != "" {
@@ -1531,13 +1531,6 @@ func normalizeLegacyAIContent(session *Session) {
 	if session == nil || session.AIContent == nil {
 		return
 	}
-	if normalizeQianwenAIContent(session) {
-		return
-	}
-	if !strings.EqualFold(strings.TrimSpace(session.Host), "chat.deepseek.com") ||
-		!strings.HasSuffix(strings.ToLower(strings.TrimSpace(session.Path)), "/chat/completion") {
-		return
-	}
 	raw := ""
 	if session.AIContent.ResponseStructure != nil {
 		for _, message := range session.AIContent.ResponseStructure.Messages {
@@ -1552,6 +1545,7 @@ func normalizeLegacyAIContent(session *Session) {
 	}
 	content, ok := decodeDeepSeekWebSSE([]byte(raw))
 	if !ok {
+		normalizeAssistantPreview(session)
 		return
 	}
 	session.AIContent.ResponsePreview, _ = boundPreview(content, MaxAIContentChars)
@@ -1564,10 +1558,8 @@ func normalizeLegacyAIContent(session *Session) {
 	}
 }
 
-func normalizeQianwenAIContent(session *Session) bool {
-	if session == nil || session.AIContent == nil ||
-		!strings.EqualFold(strings.TrimSpace(session.Host), "chat2.qianwen.com") ||
-		!strings.HasSuffix(strings.ToLower(strings.TrimSpace(session.Path)), "/api/v2/chat") {
+func normalizeAssistantPreview(session *Session) bool {
+	if session == nil || session.AIContent == nil {
 		return false
 	}
 	structure := session.AIContent.ResponseStructure

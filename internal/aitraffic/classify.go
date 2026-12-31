@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"net"
-	"path"
 	"strings"
 )
 
@@ -44,40 +43,11 @@ type Result struct {
 	Protocol   string
 }
 
-var staticExtensions = map[string]struct{}{
-	".css": {}, ".gif": {}, ".ico": {}, ".jpeg": {}, ".jpg": {}, ".js": {},
-	".map": {}, ".mjs": {}, ".png": {}, ".svg": {}, ".webp": {}, ".woff": {},
-	".woff2": {},
-}
-
 // Classify performs a bounded, terminal-local routing decision. It is binary:
-// decoded content matches a known LLM, MCP, or A2A schema, or a decrypted
-// browser request matches a registered AI provider's generic generation
-// operation. Provider ownership alone or an arbitrary model-like field is not
-// evidence.
+// decoded content matches a known LLM, MCP, or A2A schema. A hostname alone or
+// an arbitrary model-like field is not evidence.
 func Classify(request Request) Result {
 	if match := classifyAIBody(request); match.Found {
-		return Result{
-			Class: ClassAI, Confidence: ConfidenceConfirmed,
-			Reason: match.Reason, Evidence: []string{match.Evidence},
-			Provider: normalizeHost(request.Host), Protocol: match.Protocol,
-		}
-	}
-	if match := classifyWorkBuddyAIRequest(request); match.Found {
-		return Result{
-			Class: ClassAI, Confidence: ConfidenceConfirmed,
-			Reason: match.Reason, Evidence: []string{match.Evidence},
-			Provider: normalizeHost(request.Host), Protocol: match.Protocol,
-		}
-	}
-	if match := classifyDoubaoAIRequest(request); match.Found {
-		return Result{
-			Class: ClassAI, Confidence: ConfidenceConfirmed,
-			Reason: match.Reason, Evidence: []string{match.Evidence},
-			Provider: normalizeHost(request.Host), Protocol: match.Protocol,
-		}
-	}
-	if match := classifyBrowserAIRequest(request); match.Found {
 		return Result{
 			Class: ClassAI, Confidence: ConfidenceConfirmed,
 			Reason: match.Reason, Evidence: []string{match.Evidence},
@@ -291,6 +261,26 @@ func classifyJSON(value any, context aiClassifyContext) aiBodyMatch {
 		if messages, ok := lower["messages"].([]any); ok && hasLLMMessages(messages) {
 			return aiMessageMatch("LLM conversation message schema", "messages+role", "llm_http")
 		}
+		if _, prompt := nonEmptyString(lower["prompt"]); prompt {
+			for _, key := range []string{
+				"chat_session_id", "conversation_id", "session_id",
+			} {
+				if _, ok := nonEmptyString(lower[key]); ok {
+					return aiMessageMatch(
+						"LLM prompt conversation schema",
+						"prompt+"+key,
+						"llm_http",
+					)
+				}
+			}
+		}
+		if hasBlockConversationSchema(lower) {
+			return aiMessageMatch(
+				"block conversation schema",
+				"client_meta/model_item_key+messages[].content_block",
+				"llm_http",
+			)
+		}
 		if history, ok := lower["chat_history"].([]any); ok && hasCohereChatHistory(history) {
 			return aiMessageMatch("Cohere conversation message schema", "chat_history+role/message", "llm_http")
 		}
@@ -303,6 +293,15 @@ func classifyJSON(value any, context aiClassifyContext) aiBodyMatch {
 			}
 			if tools, ok := lower["tools"].([]any); ok && len(tools) > 0 {
 				return aiMessageMatch("LLM tool request schema", "model+tools", "llm_http")
+			}
+			if _, stream := lower["stream"].(bool); stream {
+				if _, messages := lower["messages"].([]any); messages {
+					return aiMessageMatch(
+						"LLM streaming request schema",
+						"model+messages+stream",
+						"llm_http",
+					)
+				}
 			}
 		}
 		if reason, evidence := responseEnvelopeEvidence(lower); reason != "" {
@@ -327,6 +326,43 @@ func classifyJSON(value any, context aiClassifyContext) aiBodyMatch {
 		}
 	}
 	return aiBodyMatch{}
+}
+
+func hasBlockConversationSchema(value map[string]any) bool {
+	messages, ok := value["messages"].([]any)
+	if !ok || len(messages) == 0 {
+		return false
+	}
+	hasContentBlocks := false
+	for _, item := range messages {
+		message, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if blocks, ok := message["content_block"].([]any); ok && len(blocks) > 0 {
+			hasContentBlocks = true
+			break
+		}
+	}
+	if !hasContentBlocks {
+		return false
+	}
+	if _, ok := value["client_meta"].(map[string]any); ok {
+		return true
+	}
+	if option, ok := value["option"].(map[string]any); ok {
+		if modelConfig, ok := option["model_config"].(map[string]any); ok {
+			if model, _ := nonEmptyString(modelConfig["model_item_key"]); model != "" {
+				return true
+			}
+		}
+	}
+	if aggregate, ok := value["aggregate_params"].(map[string]any); ok {
+		if model, _ := nonEmptyString(aggregate["model_item_key"]); model != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func lowerJSONMap(value map[string]any) map[string]any {
@@ -757,24 +793,6 @@ func hasOpenAIStreamDelta(delta map[string]any) bool {
 	return false
 }
 
-func isStaticAsset(value string) bool {
-	cleaned := strings.ToLower(path.Clean("/" + strings.TrimSpace(value)))
-	if cleaned == "/" {
-		return false
-	}
-	extension := strings.ToLower(path.Ext(cleaned))
-	if _, ok := staticExtensions[extension]; ok {
-		return true
-	}
-	for _, marker := range []string{
-		"/_next/static/", "/assets/", "/static/", "/cdn-cgi/",
-	} {
-		if strings.HasPrefix(cleaned, marker) {
-			return true
-		}
-	}
-	return false
-}
 
 func normalizeHost(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))

@@ -3310,9 +3310,6 @@ func (p *Proxy) destinationRequiresAuditByDefault(
 		return true
 	}
 	hostName, portNumber := learnedFlowIdentity(host, target)
-	if proxypolicy.LikelyAIServiceHost(hostName) {
-		return true
-	}
 	if learned, confidence, _, ok := p.config.Telemetry.LearnedTrafficDecisionForTarget(
 		process, hostName, target, portNumber,
 	); ok && confidence == "confirmed" {

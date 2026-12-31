@@ -151,7 +151,8 @@ export default function App() {
   const [macOSAccessBusy, setMacOSAccessBusy] = useState(false);
   const [macOSAccessError, setMacOSAccessError] = useState("");
   const [userScanRequest, setUserScanRequest] = useState(0);
-  const userScanRunning = useRef(false);
+  const fullScanRunning = useRef(false);
+  const watchScanRunning = useRef(false);
   const handledUserScanRequest = useRef(0);
   const contentRef = useRef<HTMLDivElement>(null);
   const visibleSnapshot = useMemo(
@@ -250,7 +251,7 @@ export default function App() {
 
     const runWatchedScan = async () => {
       if (!active) return;
-      if (userScanRunning.current) {
+      if (watchScanRunning.current) {
         watchPending = true;
         return;
       }
@@ -266,12 +267,13 @@ export default function App() {
 
     const runScan = async (kind: "full" | "watch"): Promise<boolean> => {
       if (!active) return false;
-      if (userScanRunning.current) {
-        watchPending = true;
+      const running = kind === "full" ? fullScanRunning : watchScanRunning;
+      if (running.current) {
+        if (kind === "watch") watchPending = true;
         return false;
       }
-      userScanRunning.current = true;
-      watchPending = false;
+      running.current = true;
+      if (kind === "watch") watchPending = false;
       let completed = false;
       try {
         // Full discovery already includes process discovery. The initial
@@ -309,9 +311,9 @@ export default function App() {
           retryDelay = Math.min(retryDelay * 2, 5 * 60_000);
         }
       } finally {
-        userScanRunning.current = false;
+        running.current = false;
         lastScanCompletedAt = Date.now();
-        if (watchPending && active) {
+        if (watchPending && active && !watchScanRunning.current) {
           watchPending = false;
           scheduleWatchScan();
         }
@@ -326,7 +328,7 @@ export default function App() {
         fullPending = true;
         return;
       }
-      if (userScanRunning.current) {
+      if (fullScanRunning.current) {
         fullTimer = window.setTimeout(() => void runScheduledFullScan(), 1_000);
         return;
       }

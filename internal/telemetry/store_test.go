@@ -75,13 +75,13 @@ func TestRecordAIResponsePreservesUpstreamApplicationError(t *testing.T) {
 	store := NewStore(42, time.Now(), "", "", "", "", nil)
 	store.BeginWithOptions("flow-rate-limit", BeginOptions{
 		Mode: "local_mitm", Route: "local_ai_gateway",
-		Method: "POST", Host: "www.doubao.com", Path: "/chat/completion",
+		Method: "POST", Host: "api.example.test", Path: "/chat/completion",
 	})
 	store.SetClassification(
 		"flow-rate-limit",
 		"ai",
 		"confirmed",
-		"registered AI provider browser conversation endpoint",
+		"block conversation schema",
 		nil,
 		"local_ai_gateway",
 	)

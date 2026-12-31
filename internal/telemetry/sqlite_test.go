@@ -447,7 +447,7 @@ func TestSQLiteInitializationBackfillsLegacyMITMCaptureProvenance(t *testing.T) 
 	}
 }
 
-func TestDoubaoIMMigrationPreservesChatAndReclassifiesControlWebSocket(t *testing.T) {
+func TestLegacyProviderHostMigrationPreservesContentBasedAISession(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "guard.db")
 	database, err := OpenSQLite(path, SQLiteOptions{})
 	if err != nil {
@@ -457,8 +457,8 @@ func TestDoubaoIMMigrationPreservesChatAndReclassifiesControlWebSocket(t *testin
 	now := time.Now().UTC()
 	sessions := []*Session{
 		{
-			ID: "doubao-im", Mode: "local_mitm", Route: "local_ai_gateway",
-			Protocol: "https", State: "closed", Host: "wss100-normal.doubao.com",
+			ID: "legacy-websocket", Mode: "local_mitm", Route: "local_ai_gateway",
+			Protocol: "https", State: "closed", Host: "socket.example.test",
 			Path: "/ws/v2", TrafficClass: "ai",
 			ClassificationConfidence: "confirmed",
 			ClassificationReason:     "registered AI provider browser WebSocket",
@@ -466,50 +466,77 @@ func TestDoubaoIMMigrationPreservesChatAndReclassifiesControlWebSocket(t *testin
 			StartedAt:                now, UpdatedAt: now,
 		},
 		{
-			ID: "doubao-chat", Mode: "local_mitm", Route: "local_ai_gateway",
-			Protocol: "https", State: "closed", Host: "www.doubao.com",
+			ID: "content-ai", Mode: "local_mitm", Route: "local_ai_gateway",
+			Protocol: "https", State: "closed", Host: "api.example.test",
 			Path: "/chat/completion", TrafficClass: "ai",
 			ClassificationConfidence: "confirmed",
 			ClassificationReason:     "registered AI provider browser conversation endpoint",
 			AIContent:                &AIContent{RequestPreview: "model question"},
 			StartedAt:                now, UpdatedAt: now,
 		},
+		{
+			ID: "legacy-websocket-with-messages", Mode: "local_mitm", Route: "local_ai_gateway",
+			Protocol: "websocket", State: "closed", Host: "socket.example.test",
+			Path: "/ws/v2", TrafficClass: "ai",
+			ClassificationConfidence: "confirmed",
+			ClassificationReason:     "registered AI provider browser WebSocket",
+			AIContent: &AIContent{
+				ResponseStructure: &AIContentStructure{
+					Format: "messages",
+					Messages: []AIMessagePreview{{
+						Role: "assistant", Content: "persisted answer",
+					}},
+				},
+			},
+			StartedAt: now, UpdatedAt: now,
+		},
 	}
 	if err := database.SaveSessions(sessions); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.db.Exec(
-		`DELETE FROM migration_state WHERE key='doubao_im_control_non_ai_v1'`,
+		`DELETE FROM migration_state WHERE key='legacy_provider_websocket_host_heuristic_non_ai_v1'`,
 	); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.reclassifyDoubaoIMControlTraffic(); err != nil {
+	if err := database.reclassifyLegacyProviderWebSocketHeuristic(); err != nil {
 		t.Fatal(err)
 	}
-	control, err := database.SessionByID("doubao-im")
+	control, err := database.SessionByID("legacy-websocket")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if control.TrafficClass != "non_ai" ||
 		control.Route != "local_direct" ||
 		control.AIContent != nil ||
-		control.ClassificationReason != "Doubao IM synchronization channel is not model traffic" {
-		t.Fatalf("reclassified Doubao IM control session = %#v", control)
+		control.ClassificationReason != "legacy host-based WebSocket heuristic is not model evidence" {
+		t.Fatalf("reclassified legacy WebSocket session = %#v", control)
 	}
-	chat, err := database.SessionByID("doubao-chat")
+	chat, err := database.SessionByID("content-ai")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if chat.TrafficClass != "ai" ||
 		chat.AIContent == nil ||
 		chat.AIContent.RequestPreview != "model question" {
-		t.Fatalf("real Doubao model session changed = %#v", chat)
+		t.Fatalf("content-based AI session changed = %#v", chat)
+	}
+	websocket, err := database.SessionByID("legacy-websocket-with-messages")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if websocket.TrafficClass != "ai" ||
+		websocket.AIContent == nil ||
+		websocket.AIContent.ResponseStructure == nil ||
+		len(websocket.AIContent.ResponseStructure.Messages) != 1 ||
+		websocket.AIContent.ResponseStructure.Messages[0].Content != "persisted answer" {
+		t.Fatalf("structured WebSocket AI session changed = %#v", websocket)
 	}
 }
 
 func TestMITMHistorySupersedesButKeepsTrueFallback(t *testing.T) {
 	if !preferredMITMAppCompatible(
-		"com.bot.pc.doubao.browser.helper",
+		"com.bot.neotix.doubao.browser.helper",
 		"com.bot.neotix.doubao",
 	) {
 		t.Fatal("Doubao helper and main application identities did not match")
@@ -537,7 +564,7 @@ func TestMITMHistorySupersedesButKeepsTrueFallback(t *testing.T) {
 			SourceSessionID: "38461842897992450",
 			Process: ProcessInfo{
 				Name:  "Doubao Browser Helper",
-				AppID: "com.bot.pc.doubao.browser.helper",
+				AppID: "com.bot.neotix.doubao.browser.helper",
 			},
 			StartedAt: now, UpdatedAt: now,
 		},

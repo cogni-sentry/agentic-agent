@@ -256,28 +256,8 @@ function normalized(value?: string): string {
   return (value || "").trim().toLocaleLowerCase();
 }
 
-const KNOWN_AI_SERVICE_DOMAINS: Array<{ suffix: string; name: string }> = [
-  { suffix: "deepseek.com", name: "DeepSeek" },
-  { suffix: "doubao.com", name: "豆包" },
-  { suffix: "qianwen.com", name: "千问" },
-  { suffix: "qwen.ai", name: "千问" },
-  { suffix: "openai.com", name: "OpenAI" },
-  { suffix: "chatgpt.com", name: "ChatGPT" },
-  { suffix: "anthropic.com", name: "Claude" },
-  { suffix: "claude.ai", name: "Claude" },
-  { suffix: "perplexity.ai", name: "Perplexity" },
-  { suffix: "gemini.google.com", name: "Gemini" },
-  { suffix: "aistudio.google.com", name: "Google AI Studio" },
-  { suffix: "copilot.microsoft.com", name: "Copilot" },
-];
-
 function cleanHost(host: string): string {
   return hostFromDestination(host);
-}
-
-function knownServiceName(host: string): string | undefined {
-  const value = cleanHost(host);
-  return KNOWN_AI_SERVICE_DOMAINS.find(item => value === item.suffix || value.endsWith(`.${item.suffix}`))?.name;
 }
 
 function confirmedAIServiceAsset(asset: Asset): boolean {
@@ -300,18 +280,16 @@ function confirmedServiceNameForHost(snapshot: Snapshot, host: string): string |
     && selectedAssetDomains(asset).some(domain => cleanHost(domain) === target),
   );
   if (!serviceAsset) return undefined;
-  // A known provider domain improves the display name only after exact-host
-  // traffic evidence has already confirmed that the content is AI traffic.
-  // The domain itself is never classification evidence.
-  return knownServiceName(host) || serviceAsset.display_name || serviceAsset.name || target;
+  // Use labels produced by confirmed traffic, application evidence, or
+  // inventory. Hostnames are fallback identifiers only, never static AI hints.
+  return serviceAsset.display_name || serviceAsset.name || target;
 }
 
 // Direct AI applications and sessions have already been classified from
-// traffic content. Their domains may use a known provider name for display.
-// Browser clues use confirmedServiceNameForHost so a domain alone can never
-// create an AI application or usage record.
+// traffic content. Browser clues must find the same confirmed service evidence
+// so a domain alone can never create an AI application or usage record.
 function serviceNameForHost(snapshot: Snapshot, host: string): string | undefined {
-  return knownServiceName(host) || confirmedServiceNameForHost(snapshot, host);
+  return confirmedServiceNameForHost(snapshot, host);
 }
 
 function isBrowserAsset(asset: Asset): boolean {
@@ -397,7 +375,7 @@ export function browserAIUsage(snapshot: Snapshot): BrowserAIUse[] {
       }
     }
     for (const [host, source] of serviceByHost) {
-      const serviceName = confirmedServiceNameForHost(snapshot, host) || knownServiceName(host);
+      const serviceName = confirmedServiceNameForHost(snapshot, host);
       if (!serviceName) continue;
       const key = `${asset.id}\u0000${serviceName}`;
       const browserObservation = asset.domain_observations?.find(item => cleanHost(item.host) === host);
@@ -893,11 +871,15 @@ export function consumerApps(snapshot: Snapshot): ConsumerApp[] {
         ? confirmedHosts
         : group.flatMap(selectedAssetDomains));
     const browserProtected = isBrowser && group.some(candidate => candidate.proxy_enabled === true);
+    const applicationServiceName = friendlyApplicationName(
+      asset.display_name || asset.process_name || asset.name || "AI 应用",
+    );
     const domains = Array.from(hosts).sort().map(host => {
       const rule = domainRuleFor(snapshot.domains || [], host);
       return {
         host,
-        service: serviceNameForHost(snapshot, host),
+        service: serviceNameForHost(snapshot, host)
+          || (!isBrowser ? applicationServiceName : undefined),
         protected: rule ? rule.proxy_enabled : isBrowser ? browserProtected : null,
         rule: rule?.pattern,
       };

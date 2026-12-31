@@ -2342,14 +2342,12 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 							truncated,
 							telemetry.AIUpstreamError(body),
 						)
-						if strings.Contains(strings.ToLower(host), "doubao.com") {
-							responseSessionID := telemetry.DoubaoResponseSessionID(body)
-							if responseSessionID != "" &&
-								(chatSessionID == "" || strings.HasPrefix(chatSessionID, "ai-session-")) {
-								chatSessionID = responseSessionID
-								request.Header.Set(protocol.HeaderChatSessionID, responseSessionID)
-								p.config.Telemetry.SetChatSessionID(flowID, responseSessionID)
-							}
+						responseSessionID := telemetry.ResponseSessionID(body)
+						if responseSessionID != "" &&
+							(chatSessionID == "" || strings.HasPrefix(chatSessionID, "ai-session-")) {
+							chatSessionID = responseSessionID
+							request.Header.Set(protocol.HeaderChatSessionID, responseSessionID)
+							p.config.Telemetry.SetChatSessionID(flowID, responseSessionID)
 						}
 						if model := telemetry.ResponseModel(body); model != "" {
 							p.config.Telemetry.SetAIContent(flowID, telemetry.AIContent{

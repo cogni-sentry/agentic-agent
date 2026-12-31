@@ -250,11 +250,11 @@ func TestNetworkWideCaptureIdentityDoesNotShareCertificateBypass(t *testing.T) {
 		AppID:      protocol.NetworkWideAppID,
 	}
 
-	bypass.Record(doubao, "www.doubao.com")
-	if !bypass.ShouldBypass(doubao, "www.doubao.com") {
+	bypass.Record(doubao, "api.example.test")
+	if !bypass.ShouldBypass(doubao, "api.example.test") {
 		t.Fatal("the rejecting application was not bypassed")
 	}
-	if bypass.ShouldBypass(chrome, "www.doubao.com") {
+	if bypass.ShouldBypass(chrome, "api.example.test") {
 		t.Fatal("certificate rejection leaked through the network-wide capture identity")
 	}
 }
@@ -265,8 +265,8 @@ func TestKnownApplicationRejectionDoesNotCreateHostWideFallback(t *testing.T) {
 		Name:       "Doubao.exe",
 		Executable: `C:\Program Files\Doubao\Doubao.exe`,
 		AppID:      protocol.NetworkWideAppID,
-	}, "www.doubao.com")
-	if bypass.ShouldBypass(telemetry.ProcessInfo{}, "www.doubao.com") {
+	}, "api.example.test")
+	if bypass.ShouldBypass(telemetry.ProcessInfo{}, "api.example.test") {
 		t.Fatal("an identified application rejection leaked to an unidentified process")
 	}
 }
@@ -277,7 +277,7 @@ func TestLegacyNetworkWideBypassEntriesAreDroppedAndRewritten(t *testing.T) {
 	state := certificateBypassState{
 		AuthorityFingerprint: "authority",
 		Entries: map[string]time.Time{
-			protocol.NetworkWideAppID + "\x00www.doubao.com":        now.Add(time.Hour),
+		protocol.NetworkWideAppID + "\x00api.example.test":        now.Add(time.Hour),
 			`c:\program files\chrome\chrome.exe` + "\x00github.com": now.Add(time.Hour),
 		},
 	}
@@ -290,7 +290,7 @@ func TestLegacyNetworkWideBypassEntriesAreDroppedAndRewritten(t *testing.T) {
 	}
 
 	bypass := LoadCertificateBypassForAuthority(time.Hour, path, "authority")
-	if got := bypass.ShouldBypass(telemetry.ProcessInfo{}, "www.doubao.com"); got {
+	if got := bypass.ShouldBypass(telemetry.ProcessInfo{}, "api.example.test"); got {
 		t.Fatal("legacy network-wide bypass survived reload")
 	}
 	reloaded, err := os.ReadFile(path)

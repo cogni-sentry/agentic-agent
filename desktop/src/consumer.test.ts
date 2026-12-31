@@ -762,7 +762,7 @@ describe("consumer app projection", () => {
     const apps = consumerApps(value);
     expect(apps).toHaveLength(1);
     expect(apps[0]).toMatchObject({ name: "Cursor", protected: true, manageable: true, policyId: "app-cursor" });
-    expect(apps[0].domains).toEqual([{ host: "api.anthropic.com", service: "Claude", protected: true, rule: "*.anthropic.com" }]);
+    expect(apps[0].domains).toEqual([{ host: "api.anthropic.com", service: "Cursor", protected: true, rule: "*.anthropic.com" }]);
   });
 
   it("shows an installed non-running agent when it has a concrete identity and manageable policy", () => {
@@ -896,8 +896,8 @@ describe("consumer app projection", () => {
         protocol: "https",
         state: "closed",
         source: "127.0.0.1:50000",
-        destination: "www.doubao.com:443",
-        host: "www.doubao.com",
+        destination: "chat.example.test:443",
+        host: "chat.example.test",
         path: "/chat/completion",
         traffic_class: "ai",
         process: {
@@ -996,7 +996,7 @@ describe("consumer app projection", () => {
     expect(qianwen).toMatchObject({
       name: "通义千问",
       networkRequests: 1,
-      services: ["千问"],
+      services: ["通义千问"],
     });
     expect(qianwen?.historyFilters.appIds).toEqual(
       expect.arrayContaining([mainAppID, helperAppID]),
@@ -1039,8 +1039,8 @@ describe("consumer app projection", () => {
     });
     const deepseekService = app({
       id: "network-ai:fe-static.deepseek.com",
-      name: "fe-static.deepseek.com",
-      display_name: "fe-static.deepseek.com",
+      name: "DeepSeek",
+      display_name: "DeepSeek",
       asset_type: "network_session",
       category: "ai_service",
       asset_class: "network_service",
@@ -1111,8 +1111,8 @@ describe("consumer app projection", () => {
     });
     const deepseekService = app({
       id: "network-ai:chat.deepseek.com",
-      name: "chat.deepseek.com",
-      display_name: "chat.deepseek.com",
+      name: "DeepSeek",
+      display_name: "DeepSeek",
       confidence: "confirmed",
       asset_type: "network_session",
       category: "ai_service",
@@ -1217,8 +1217,8 @@ describe("consumer app projection", () => {
     });
     const confirmedDeepSeek = app({
       id: "network-ai:chat.deepseek.com",
-      name: "chat.deepseek.com",
-      display_name: "chat.deepseek.com",
+      name: "DeepSeek",
+      display_name: "DeepSeek",
       confidence: "confirmed",
       asset_type: "network_session",
       category: "ai_service",
