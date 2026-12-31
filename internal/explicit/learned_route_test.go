@@ -17,7 +17,7 @@ import (
 	"agentic-agent/internal/telemetry"
 )
 
-func TestPFDecisionKeepsLearnedDirectBehindLocalMITM(t *testing.T) {
+func TestPFDecisionDoesNotForceUnproxiedProcessIntoMITM(t *testing.T) {
 	store := learnedPlainStore(t, "browser", "www.baidu.com", "203.0.113.10", 443)
 	decision, confidence, _, ok := store.LearnedTrafficDecision(
 		telemetry.ProcessInfo{
@@ -49,13 +49,13 @@ func TestPFDecisionKeepsLearnedDirectBehindLocalMITM(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("PF decision status = %d: %s", recorder.Code, recorder.Body.String())
 	}
-	if !strings.Contains(recorder.Body.String(), `"proxy_enabled":true`) ||
-		!strings.Contains(recorder.Body.String(), `"managed":true`) {
+	if !strings.Contains(recorder.Body.String(), `"proxy_enabled":false`) ||
+		!strings.Contains(recorder.Body.String(), `"managed":false`) {
 		t.Fatalf("PF decision = %s", recorder.Body.String())
 	}
 }
 
-func TestManualDomainRuleCannotDisableNetworkWideMitmDiscovery(t *testing.T) {
+func TestManualDomainRuleCannotForceUnproxiedApplicationIntoMitm(t *testing.T) {
 	now := time.Now().UTC()
 	store := telemetry.NewStore(1, now, "", "", "", "", nil)
 	if err := store.RecordConfirmedNonAIDirectTarget(
@@ -86,20 +86,20 @@ func TestManualDomainRuleCannotDisableNetworkWideMitmDiscovery(t *testing.T) {
 		}
 		return recorder.Body.String()
 	}
-	if decision := decide(); !strings.Contains(decision, `"proxy_enabled":true`) {
+	if decision := decide(); !strings.Contains(decision, `"proxy_enabled":false`) {
 		t.Fatalf("learned direct decision = %s", decision)
 	}
 	if _, err := store.SetDomainProxy("ai.internal.example", true); err != nil {
 		t.Fatal(err)
 	}
-	if decision := decide(); !strings.Contains(decision, `"proxy_enabled":true`) {
-		t.Fatalf("manual proxy rule did not outrank learned direct state: %s", decision)
+	if decision := decide(); !strings.Contains(decision, `"proxy_enabled":false`) {
+		t.Fatalf("manual proxy rule forced an unproxied process into MITM: %s", decision)
 	}
 	if _, err := store.SetDomainProxy("ai.internal.example", false); err != nil {
 		t.Fatal(err)
 	}
-	if decision := decide(); !strings.Contains(decision, `"proxy_enabled":true`) {
-		t.Fatalf("manual direct rule skipped full-TCP discovery: %s", decision)
+	if decision := decide(); !strings.Contains(decision, `"proxy_enabled":false`) {
+		t.Fatalf("manual direct rule still forced MITM: %s", decision)
 	}
 }
 

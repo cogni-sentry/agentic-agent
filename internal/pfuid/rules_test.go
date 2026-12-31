@@ -52,9 +52,10 @@ func TestRenderRulesInterceptsNonLoopbackTCPAndExemptsRecursion(t *testing.T) {
 		"pass out quick route-to lo0 inet proto tcp from any to any port 1:65535",
 		"rdr pass on lo0 inet6 proto tcp from any to any port 1:65535",
 		"pass out quick route-to (lo0 ::1) inet6 proto tcp from any to any port 1:65535",
+		"proto udp",
 	} {
 		if strings.Contains(rules, forbidden) {
-			t.Fatalf("rules contain an unscoped catch-all %q:\n%s", forbidden, rules)
+			t.Fatalf("rules contain forbidden default rule %q:\n%s", forbidden, rules)
 		}
 	}
 }

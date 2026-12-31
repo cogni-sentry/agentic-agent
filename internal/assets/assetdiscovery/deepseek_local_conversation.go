@@ -43,9 +43,15 @@ func (deepSeekHarnessLocalConversationAdapter) DiscoverWithIssues(
 		collector.issues = append(collector.issues, issues...)
 		for _, parsed := range parsedResults {
 			records = append(records, localConversationRecord{
-				Home:       home,
-				AppID:      deepSeekAppID,
-				AssetNames: []string{"deepseek-harness", "DeepSeek Harness"},
+				Home:                home,
+				AppID:               deepSeekAppID,
+				AssetNames:          []string{"deepseek-harness", "DeepSeek Harness"},
+				ApplicationCategory: "desktop_app",
+				// On Linux the package inventory can only prove that a DeepSeek
+				// Harness profile/workspace exists. Confirmed local transcripts
+				// are application evidence and must promote that fallback to
+				// the canonical application identity.
+				FallbackAssetNames: []string{"deepseek-harness-workspace"},
 				Evidence: telemetry.AssetEvidence{
 					Channel:    "local_app_data",
 					Source:     deepSeekSessionSource,

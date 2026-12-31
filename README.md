@@ -39,13 +39,12 @@ Installation requires administrator or root privileges and configures system
 network interception, local certificate trust, services, and lifecycle controls.
 Read the [cross-platform installation flow and authorization boundaries](docs/installer-flow.md)
 before installing. The current system-level network scope covers compatible
-HTTP/TLS AI traffic. Guard does not inspect QUIC/HTTP3, DNS, or UDP other than
-port 443. By default, the platform network layer answers outbound UDP/443 with
-ICMP Port Unreachable so clients that support fallback reconnect over
-inspectable TCP/TLS; this QUIC downgrade can be disabled from the terminal or
-management policy, after which UDP/443 follows its original path. Non-AI or
-unrecognized connections and capture failures follow the documented
-pass-through or fail-open behavior. AgenticGuard does not replace OS isolation,
+HTTP/TLS AI traffic. Guard does not inspect QUIC/HTTP3, DNS, or UDP. UDP/443
+follows its original path by default. An optional QUIC downgrade can be enabled
+from the terminal or management policy only when the affected clients are known
+to retry over inspectable TCP/TLS. Non-AI, unproxied, or unrecognized
+connections and capture failures follow the documented pass-through or
+fail-open behavior. AgenticGuard does not replace OS isolation,
 least-privilege access, scoped short-lived credentials, or approval gates for
 consequential actions.
 

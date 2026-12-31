@@ -548,6 +548,9 @@ func (plugin *Plugin) Scan(ctx context.Context, mode assets.ScanMode) ([]telemet
 		}
 		summaries = append(summaries, summary)
 	}
+	summaries = promoteSessionBackedLocalConversationAssets(
+		summaries, localConversations,
+	)
 	if mode == assets.ScanFull {
 		plugin.pruneSkillFileMetadata(refreshedSkillFiles)
 	}
@@ -612,6 +615,138 @@ func promoteApplicationLiveness(summary *telemetry.AssetSummary) {
 	if executableCandidate(summary.Executable) {
 		summary.Liveness = "installed"
 	}
+}
+
+// promoteSessionBackedLocalConversationAssets closes the gap between a
+// confirmed transcript and a package-only fallback asset. A Linux client can
+// have an Agent profile and local conversations without a desktop package, so
+// the scanner only emits a possible workspace artifact. A confirmed transcript
+// is stronger application evidence and promotes that one fallback in place to
+// the same canonical identity used by installed/running application discovery.
+func promoteSessionBackedLocalConversationAssets(
+	summaries []telemetry.AssetSummary,
+	recordsByHome map[string][]localConversationRecord,
+) []telemetry.AssetSummary {
+	for home, records := range recordsByHome {
+		for _, record := range records {
+			if !strings.EqualFold(
+				strings.TrimSpace(record.Evidence.Confidence), "confirmed",
+			) || strings.TrimSpace(record.Session.ID) == "" ||
+				len(record.AssetNames) == 0 ||
+				len(record.FallbackAssetNames) == 0 {
+				continue
+			}
+			canonicalName, displayName := localConversationApplicationNames(record)
+			if canonicalName == "" ||
+				localConversationHasApplicationAsset(summaries, record) {
+				continue
+			}
+			index := -1
+			for candidate := range summaries {
+				if localConversationHomeForSummary(
+					summaries[candidate], recordsByHome,
+				) != home ||
+					!localConversationFallbackMatches(
+						summaries[candidate], record.FallbackAssetNames,
+					) {
+					continue
+				}
+				index = candidate
+				break
+			}
+			if index < 0 {
+				continue
+			}
+			summary := &summaries[index]
+			category := strings.TrimSpace(record.ApplicationCategory)
+			if category == "" {
+				category = "ai_application"
+			}
+			summary.ID = canonicalName
+			summary.Name = canonicalName
+			summary.DisplayName = displayName
+			summary.AssetType = "application"
+			summary.Category = category
+			summary.AssetClass = protocol.DeriveAssetClass(
+				category, summary.AssetType,
+			)
+			summary.Confidence = "confirmed"
+			summary.ConfidenceScore = 90
+			summary.ConfidenceReason =
+				"confirmed local conversation history owned by the application"
+			summary.AppID = strings.TrimSpace(record.AppID)
+			summary.Identity = canonicalName
+			if summary.AppID != "" {
+				summary.Identity = "application:local_history|" +
+					strings.ToLower(summary.AppID)
+			}
+			summary.Liveness = "observed"
+			if summary.Details == nil {
+				summary.Details = make(map[string]string, 1)
+			}
+			summary.Details["discovery_method"] = "local_history"
+			attachLocalConversationHistory(summary, home, recordsByHome)
+		}
+	}
+	return summaries
+}
+
+func localConversationHasApplicationAsset(
+	summaries []telemetry.AssetSummary,
+	record localConversationRecord,
+) bool {
+	canonicalName, _ := localConversationApplicationNames(record)
+	for index := range summaries {
+		summary := &summaries[index]
+		if canonicalName != "" &&
+			(normalizedAssetName(summary.Name) == canonicalName ||
+				normalizedAssetName(summary.ID) == canonicalName) {
+			return true
+		}
+		if record.AppID != "" &&
+			strings.EqualFold(strings.TrimSpace(summary.AppID), record.AppID) {
+			return true
+		}
+	}
+	return false
+}
+
+func localConversationFallbackMatches(
+	summary telemetry.AssetSummary,
+	fallbacks []string,
+) bool {
+	for _, fallback := range fallbacks {
+		fallback = normalizedAssetName(fallback)
+		if fallback != "" &&
+			(normalizedAssetName(summary.Name) == fallback ||
+				normalizedAssetName(summary.ID) == fallback) {
+			return true
+		}
+	}
+	return false
+}
+
+func localConversationApplicationNames(
+	record localConversationRecord,
+) (canonical, display string) {
+	for _, name := range record.AssetNames {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		canonical = normalizedAssetName(name)
+		display = name
+		break
+	}
+	if canonical == "" {
+		return "", ""
+	}
+	for _, name := range record.AssetNames[1:] {
+		if name = strings.TrimSpace(name); name != "" {
+			display = name
+		}
+	}
+	return canonical, display
 }
 
 func (plugin *Plugin) skillFileMetadata(path string, refresh bool) []telemetry.AssetSkillFile {

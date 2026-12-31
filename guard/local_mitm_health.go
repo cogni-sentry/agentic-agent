@@ -34,6 +34,7 @@ func newLocalMITMTrustMonitor(
 			CertificateTrusted: probe == nil,
 			State:              localMITMTrustStateUnsupported,
 			Message:            "当前平台不使用系统根证书信任检查",
+			CheckedAt:          time.Now().UTC(),
 		},
 		probe:    probe,
 		update:   update,
@@ -46,7 +47,11 @@ func (monitor *localMITMTrustMonitor) Refresh(ctx context.Context) telemetry.Loc
 		return telemetry.LocalMITMHealthSnapshot{}
 	}
 	if monitor.probe == nil {
-		return monitor.Current()
+		snapshot := monitor.Current()
+		if monitor.update != nil {
+			monitor.update(snapshot)
+		}
+		return snapshot
 	}
 	next := monitor.probe(ctx)
 	monitor.mu.Lock()

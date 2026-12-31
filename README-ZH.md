@@ -31,10 +31,10 @@ AgenticGuard 目前处于早期未签名预览阶段。macOS、Linux 和 Windows
 本预览版用于评估，不应作为生产环境的安全边界。安装需要管理员或 root 权限，并会配置
 系统级网络接管、本地证书信任、服务和生命周期控制。请在安装前阅读
 [跨平台安装流程与授权边界](docs/installer-flow.md)。当前系统级网络检查范围覆盖兼容的
-HTTP/TLS AI 流量；Guard 不检查 QUIC/HTTP3 明文、DNS 或 UDP/443 以外的 UDP。默认情况下，
-平台网络层对出站 UDP/443 返回 ICMP Port Unreachable，促使支持回退的客户端改用可检查的
-TCP/TLS；该 QUIC 降级可在终端或管理策略中关闭，关闭后 UDP/443 恢复原始路径。非 AI
-或无法识别的连接，以及捕获后端故障，均按文档中的回源或 fail-open 规则处理。
+HTTP/TLS AI 流量；Guard 不检查 QUIC/HTTP3 明文、DNS 或 UDP。UDP/443 默认保持原始
+路径。只有在确认相关客户端会回退到 TCP/TLS 时，才应在终端或管理策略中显式开启 QUIC
+降级。非 AI、未开启保护的应用或无法识别的连接，以及捕获后端故障，均按文档中的原路
+透传或 fail-open 规则处理。
 AgenticGuard 不能替代操作系统隔离、最小权限、短期最小范围凭据，或重要操作前的人工审批。
 
 ## 项目价值

@@ -740,6 +740,225 @@ func TestPartialMetadataScanPreservesQuickAssets(t *testing.T) {
 	}
 }
 
+func TestPartialScanReplacesPersistedWorkspaceFallbackWithConfirmedApplication(t *testing.T) {
+	profilePath := "/home/example/.dsh/profiles/web/package.json"
+	transcriptPath := "/home/example/.dsh/sessions/workspace/session-1/session.v4.jsonl.zstd"
+	fallback := sessionBackedWorkspaceFallback("deepseek-harness-workspace", profilePath)
+	unrelated := sessionBackedWorkspaceFallback(
+		"independent-ai-workspace",
+		"/home/example/.other/profiles/web/package.json",
+	)
+	application := sessionBackedPromotedApplication(profilePath, transcriptPath)
+
+	merged := mergePlatformAssets(
+		[]telemetry.AssetSummary{application, unrelated},
+		[]telemetry.AssetSummary{fallback, unrelated},
+		true,
+	)
+	byID := make(map[string]telemetry.AssetSummary, len(merged))
+	for _, asset := range merged {
+		byID[asset.ID] = asset
+	}
+	if _, found := byID[fallback.ID]; found {
+		t.Fatalf("partial scan kept superseded workspace fallback: %#v", merged)
+	}
+	if got := byID[application.ID]; got.Confidence != "confirmed" ||
+		got.AssetClass != "ai_application" {
+		t.Fatalf("confirmed application was not retained: %#v", got)
+	}
+	if _, found := byID[unrelated.ID]; !found {
+		t.Fatalf("partial scan removed unrelated workspace: %#v", merged)
+	}
+}
+
+func TestPartialScanKeepsWorkspaceFallbackWithoutConfirmedLocalEvidence(t *testing.T) {
+	profilePath := "/home/example/.dsh/profiles/web/package.json"
+	fallback := sessionBackedWorkspaceFallback("deepseek-harness-workspace", profilePath)
+	installed := telemetry.AssetSummary{
+		ID:         "deepseek-harness",
+		Name:       "deepseek-harness",
+		AssetType:  "application",
+		Category:   "desktop_app",
+		AssetClass: "ai_application",
+		Confidence: "confirmed",
+		EvidenceDetails: []telemetry.AssetEvidence{{
+			Channel:    "filesystem",
+			Source:     "deepseek-harness-workspace",
+			Path:       profilePath,
+			Confidence: "possible",
+		}},
+	}
+	merged := mergePlatformAssets(
+		[]telemetry.AssetSummary{installed},
+		[]telemetry.AssetSummary{fallback},
+		true,
+	)
+	if len(merged) != 2 {
+		t.Fatalf("workspace without a confirmed transcript was retired: %#v", merged)
+	}
+}
+
+func TestManagerPartialScanRetiresFallbackAndDoesNotRecreateIt(t *testing.T) {
+	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
+	profilePath := "/home/example/.dsh/profiles/web/package.json"
+	fallback := sessionBackedWorkspaceFallback("deepseek-harness-workspace", profilePath)
+	application := sessionBackedPromotedApplication(
+		profilePath,
+		"/home/example/.dsh/sessions/workspace/session-1/session.v4.jsonl.zstd",
+	)
+	report := Report{Coverage: telemetry.AssetCoverage{
+		Complete: false,
+		Issues: []telemetry.AssetScanIssue{{
+			Surface: "codex-local-session",
+			Status:  "partial",
+			Reason:  "file exceeds readable size",
+		}},
+	}, ReviewQueue: []telemetry.AssetReviewItem{
+		{Name: fallback.DisplayName, Path: profilePath, Score: 40},
+		{Name: "Independent Workspace", Path: "/home/example/.other/package.json"},
+	}}
+	scanner := &reportScanner{
+		assets: []telemetry.AssetSummary{fallback},
+		report: report,
+	}
+	manager := NewManager(scanner, store, nil, time.Minute, time.Hour, time.Minute)
+
+	manager.Refresh(context.Background(), ScanFull)
+	if !assetSummaryPresent(store.Snapshot(telemetry.ResourceSnapshot{}).Assets, fallback.ID) {
+		t.Fatal("initial old-version workspace fallback was not persisted")
+	}
+
+	scanner.assets = []telemetry.AssetSummary{application}
+	manager.Refresh(context.Background(), ScanFull)
+	if assetSummaryPresent(store.Snapshot(telemetry.ResourceSnapshot{}).Assets, fallback.ID) {
+		t.Fatal("partial full scan re-added the superseded workspace fallback")
+	}
+	if !assetSummaryPresent(store.Snapshot(telemetry.ResourceSnapshot{}).Assets, application.ID) {
+		t.Fatal("partial full scan dropped the promoted application")
+	}
+	_, review := store.AssetReport()
+	if assetReviewPresent(review, fallback.DisplayName, profilePath) {
+		t.Fatalf("partial full scan kept stale fallback review item: %#v", review)
+	}
+	if !assetReviewPresent(review, "Independent Workspace", "/home/example/.other/package.json") {
+		t.Fatalf("partial full scan removed unrelated review item: %#v", review)
+	}
+
+	manager.Refresh(context.Background(), ScanProcesses)
+	if assetSummaryPresent(store.Snapshot(telemetry.ResourceSnapshot{}).Assets, fallback.ID) {
+		t.Fatal("subsequent process refresh recreated the retired workspace fallback")
+	}
+	_, review = store.AssetReport()
+	if assetReviewPresent(review, fallback.DisplayName, profilePath) {
+		t.Fatalf("process refresh recreated stale fallback review item: %#v", review)
+	}
+}
+
+func TestManagerLoadRetiresPersistedFallbackDuplicate(t *testing.T) {
+	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
+	profilePath := "/home/example/.dsh/profiles/web/package.json"
+	fallback := sessionBackedWorkspaceFallback("deepseek-harness-workspace", profilePath)
+	application := sessionBackedPromotedApplication(
+		profilePath,
+		"/home/example/.dsh/sessions/workspace/session-1/session.v4.jsonl.zstd",
+	)
+	store.ReplaceAssets(
+		[]telemetry.AssetSummary{fallback, application},
+		time.Now().UTC(),
+	)
+	store.SetAssetReport(telemetry.AssetCoverage{}, []telemetry.AssetReviewItem{
+		{Name: fallback.DisplayName, Path: profilePath},
+		{Name: "Unrelated Workspace", Path: "/home/example/.other/package.json"},
+	})
+
+	NewManager(fakeScanner{}, store, nil, time.Minute, time.Hour, time.Minute)
+
+	assets := store.Snapshot(telemetry.ResourceSnapshot{}).Assets
+	if assetSummaryPresent(assets, fallback.ID) {
+		t.Fatalf("manager load kept persisted fallback duplicate: %#v", assets)
+	}
+	if !assetSummaryPresent(assets, application.ID) {
+		t.Fatalf("manager load dropped canonical application: %#v", assets)
+	}
+	_, review := store.AssetReport()
+	if assetReviewPresent(review, fallback.DisplayName, profilePath) {
+		t.Fatalf("manager load kept stale fallback review item: %#v", review)
+	}
+	if !assetReviewPresent(review, "Unrelated Workspace", "/home/example/.other/package.json") {
+		t.Fatalf("manager load removed unrelated review item: %#v", review)
+	}
+}
+
+func sessionBackedPromotedApplication(profilePath, transcriptPath string) telemetry.AssetSummary {
+	return telemetry.AssetSummary{
+		ID:          "deepseek-harness",
+		Name:        "deepseek-harness",
+		DisplayName: "DeepSeek Harness",
+		AssetType:   "application",
+		Category:    "desktop_app",
+		AssetClass:  "ai_application",
+		Confidence:  "confirmed",
+		AppID:       "com.deepseek.dsh",
+		EvidenceDetails: []telemetry.AssetEvidence{
+			{
+				Channel:    "filesystem",
+				Source:     "deepseek-harness-workspace",
+				Path:       profilePath,
+				Proof:      "filesystem match",
+				Confidence: "possible",
+			},
+			{
+				Channel:    "local_app_data",
+				Source:     "deepseek-harness-local",
+				Path:       transcriptPath,
+				Proof:      "confirmed local conversation",
+				Confidence: "confirmed",
+			},
+		},
+	}
+}
+
+func sessionBackedWorkspaceFallback(id, evidencePath string) telemetry.AssetSummary {
+	displayName := id
+	if id == "deepseek-harness-workspace" {
+		displayName = "DeepSeek Harness Workspace"
+	}
+	return telemetry.AssetSummary{
+		ID:          id,
+		Name:        id,
+		DisplayName: displayName,
+		AssetType:   "file",
+		Category:    "ai_workspace",
+		AssetClass:  "ai_artifact",
+		Confidence:  "possible",
+		EvidenceDetails: []telemetry.AssetEvidence{{
+			Channel:    "filesystem",
+			Source:     id,
+			Path:       evidencePath,
+			Proof:      "filesystem match",
+			Confidence: "possible",
+		}},
+	}
+}
+
+func assetSummaryPresent(items []telemetry.AssetSummary, id string) bool {
+	for _, item := range items {
+		if item.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func assetReviewPresent(items []telemetry.AssetReviewItem, name, path string) bool {
+	for _, item := range items {
+		if item.Name == name && item.Path == path {
+			return true
+		}
+	}
+	return false
+}
+
 func TestAssetMergeCollapsesProcessAndFileEvidence(t *testing.T) {
 	process := telemetry.AssetSummary{
 		ID: "google-chrome", Name: "google-chrome", DisplayName: "Google Chrome",

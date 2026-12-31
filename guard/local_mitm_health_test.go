@@ -74,3 +74,31 @@ func TestLocalMITMTrustMonitorAllowsActivationAfterRepair(t *testing.T) {
 		t.Fatalf("repaired monitor still reported issue %q, %q", state, message)
 	}
 }
+
+func TestLocalMITMTrustMonitorPublishesPlatformReadySnapshotWithoutProbe(
+	t *testing.T,
+) {
+	updates := make(chan telemetry.LocalMITMHealthSnapshot, 1)
+	monitor := newLocalMITMTrustMonitor(
+		time.Minute,
+		nil,
+		func(snapshot telemetry.LocalMITMHealthSnapshot) {
+			updates <- snapshot
+		},
+	)
+	snapshot := monitor.Refresh(context.Background())
+	if snapshot.Supported || !snapshot.Ready ||
+		!snapshot.CertificateTrusted ||
+		snapshot.State != localMITMTrustStateUnsupported ||
+		snapshot.CheckedAt.IsZero() {
+		t.Fatalf("platform-ready MITM snapshot = %#v", snapshot)
+	}
+	select {
+	case update := <-updates:
+		if update != snapshot {
+			t.Fatalf("published snapshot = %#v, want %#v", update, snapshot)
+		}
+	default:
+		t.Fatal("platform-ready MITM snapshot was not published at startup")
+	}
+}

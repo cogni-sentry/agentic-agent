@@ -631,7 +631,7 @@ func NewStore(pid int, startedAt time.Time, gateway, serverName, listen, bridgeS
 		pid:                   pid,
 		startedAt:             startedAt,
 		proxyEnabled:          true,
-		quicDowngradeEnabled:  true,
+		quicDowngradeEnabled:  false,
 		listen:                listen,
 		bridge:                bridgeSocket,
 		gateway:               gateway,

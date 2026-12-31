@@ -34,7 +34,7 @@
   资产、会话、SQLite 与 Desktop 不依赖管理平台，凭据错误不能被当作继续使用不完整
   mTLS 配置的理由。
 - 终端内部故障触发 fail-open，立即清理 PF/nftables/WinDivert，优先恢复业务网络。
-- Guard 不接收 UDP、不解密 QUIC。QUIC 降级默认开启，三个平台对 UDP/443 返回
+- Guard 不接收 UDP、不解密 QUIC。UDP/443 默认保持原始路径；显式开启 QUIC 降级后，三个平台才对 UDP/443 返回
   ICMP Port Unreachable，等待支持回退的客户端自行改用 TCP/TLS；关闭开关后
   UDP/443 恢复原始路径。该机制不是 QUIC 内容检查，也不能覆盖仅支持 QUIC 的客户端。
 - PF 透明金丝雀失败后保持直连；2 秒网络守护采用 60 秒起、逐次翻倍且最多 30 分钟

@@ -186,8 +186,9 @@ type Config struct {
 	// loses client traffic before routing. Guard uses it to remove the capture
 	// profile and preserve direct connectivity.
 	NetworkFailureHandler func(reason string)
-	// NetworkWideIntercept marks the PF all-user bridge. Unknown destinations
-	// are sent to the gateway until a policy explicitly marks them non-AI.
+	// NetworkWideIntercept marks the PF all-user bridge. The bridge performs a
+	// bounded protocol/identity probe, then preserves raw transport for
+	// applications whose protection policy is disabled.
 	NetworkWideIntercept bool
 	// PassThroughTCPPorts lists destination ports that are conventionally
 	// unrelated to LLM APIs. An explicit asset policy still takes precedence.
@@ -555,7 +556,7 @@ func NewProxy(config Config) (*Proxy, error) {
 		}
 	}
 	proxy.enabled.Store(true)
-	proxy.quicDowngradeEnabled.Store(true)
+	proxy.quicDowngradeEnabled.Store(false)
 	if config.Telemetry != nil {
 		proxy.quicDowngradeEnabled.Store(
 			config.Telemetry.QUICDowngradeEnabled(),
@@ -1209,16 +1210,9 @@ func (p *Proxy) handlePFProcessDecision(w http.ResponseWriter, request *http.Req
 		enabled = false
 		managed = false
 	}
-	if p.config.NetworkWideIntercept && p.config.Telemetry != nil {
-		if !managementPlane {
-			// Full-TCP capture is independent from an application's protection or
-			// asset-routing decision. Every non-exempt socket must reach the
-			// bounded protocol probe and MITM attempt first. Direct, audit and
-			// block policy are applied only after classification.
-			enabled = true
-			managed = true
-		}
-	}
+	// Network-wide interception routes sockets to the bridge for a bounded
+	// protocol/identity probe. It must not turn that probe into blanket TLS
+	// termination for applications whose protection policy is disabled.
 	if p.config.Telemetry != nil {
 		_, source := p.config.Telemetry.ProxyEnabledFor(process, host)
 		managed = managed || source == "agent"

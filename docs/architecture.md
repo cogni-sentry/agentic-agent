@@ -43,10 +43,10 @@ Windows Sysmon 的采集实现由管理平台代码负责，终端安装包不�
 - Windows 使用 WinDivert 和 TCP owner-PID 归属。
 - 显式 HTTP 代理保留给开发、自动化与隔离测试。
 
-Guard 不接收 UDP 或处理 QUIC/HTTP3。QUIC 降级默认开启：三个平台都在内核或
-WinDivert 层对 UDP/443 返回 ICMP Port Unreachable，由客户端自行回退到 TCP/TLS，
-再进入本地 MITM。该开关可关闭并热更新；关闭时 UDP/443 恢复原始路径，Guard 不会
-声称已经检查 QUIC 明文。
+Guard 不接收 UDP 或处理 QUIC/HTTP3。UDP/443 默认沿原始路径传输。只有显式开启
+QUIC 降级时，三个平台才在内核或 WinDivert 层对 UDP/443 返回 ICMP Port
+Unreachable，由客户端自行回退到 TCP/TLS。该开关可热更新；关闭后 UDP/443 恢复
+原始路径，Guard 不会声称已经检查 QUIC 明文。
 
 网络接管、本地回源和故障清理由终端独立完成。详见[网络接管](network-interception.md)。
 

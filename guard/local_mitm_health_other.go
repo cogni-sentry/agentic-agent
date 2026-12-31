@@ -7,7 +7,7 @@ import "agentic-agent/internal/telemetry"
 func newPlatformLocalMITMTrustMonitor(
 	_ string,
 	_ string,
-	_ func(telemetry.LocalMITMHealthSnapshot),
+	update func(telemetry.LocalMITMHealthSnapshot),
 ) *localMITMTrustMonitor {
-	return newLocalMITMTrustMonitor(localMITMTrustCheckInterval, nil, nil)
+	return newLocalMITMTrustMonitor(localMITMTrustCheckInterval, nil, update)
 }

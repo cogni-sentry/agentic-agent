@@ -29,7 +29,7 @@ func TestSQLitePersistsSessionsPoliciesAndRuntimeState(t *testing.T) {
 	}
 	store.ConfigureProcessPolicy([]string{"/Applications/Test.app/"}, nil, true)
 	store.SetProxyEnabled(false)
-	store.SetQUICDowngradeEnabled(false)
+	store.SetQUICDowngradeEnabled(true)
 	if _, err := store.SetLocalNonAIBypassRules([]proxypolicy.NonAIBypassRule{{
 		AppID: "com.example.agent", Host: "telemetry.example.com",
 		Port: 443, Enabled: true,
@@ -90,7 +90,7 @@ func TestSQLitePersistsSessionsPoliciesAndRuntimeState(t *testing.T) {
 	if snapshot.Guard.ProxyEnabled {
 		t.Fatal("runtime proxy state was not restored")
 	}
-	if snapshot.Guard.QUICDowngradeEnabled {
+	if !snapshot.Guard.QUICDowngradeEnabled {
 		t.Fatal("runtime QUIC downgrade state was not restored")
 	}
 	if !restored.NonAIBypassAllowed(

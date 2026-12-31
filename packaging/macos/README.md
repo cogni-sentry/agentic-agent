@@ -8,9 +8,10 @@ macOS 使用系统 PF 和 `guard run` 作为唯一网络数据面：
 - 独立 `network-safety` 与 `network-fence`：Guard 消失、卡死或数据路径验证失败
   时清理当前终端 PF anchor，并恢复原始系统代理，保证原生直连。
 
-PF 默认接管业务 TCP，并对 UDP/443 使用 ICMP Port Unreachable 促使支持回退的
-客户端转入 TCP/TLS。QUIC 降级默认开启，可在桌面保护策略或管理平台策略中热更新；
-关闭后 UDP/443 恢复原始路径。Guard 不建立 UDP 监听，也不解析 QUIC/HTTP3 明文。
+PF 对业务 TCP 执行有界的身份和协议探测；未开启保护的应用在 TLS 终止前恢复原始
+连接。UDP/443 默认保持原始路径。只有用户或管理策略显式开启 QUIC 降级后，才会
+使用 ICMP Port Unreachable 促使支持回退的客户端转入 TCP/TLS，该设置可热更新。
+Guard 不建立 UDP 监听，也不解析 QUIC/HTTP3 明文。
 
 启用 PF 前必须验证根 CA 信任、显式代理数据路径、透明路径、本地回源路径和独立
 安全看门狗；管理平台凭据和 Gateway 可达性不是局部数据面的启用前置条件。终止、

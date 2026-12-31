@@ -91,9 +91,11 @@ type Policy struct {
 }
 
 // QUICDowngradeEnabled keeps missing legacy policy fields compatible with the
-// product default: force compatible clients from QUIC to TCP/TLS.
+// availability-first default. TCP interception may still probe applications,
+// but it must not globally disable HTTP/3 for clients outside the selected
+// protection policy.
 func (policy Policy) QUICDowngradeEnabled() bool {
-	return policy.DowngradeQUIC == nil || *policy.DowngradeQUIC
+	return policy.DowngradeQUIC != nil && *policy.DowngradeQUIC
 }
 
 func Normalize(policy Policy, now time.Time) (Policy, error) {
@@ -121,7 +123,7 @@ func Normalize(policy Policy, now time.Time) (Policy, error) {
 		return Policy{}, errors.New("proxy policy exceeds the 1000-rule limit")
 	}
 	if policy.DowngradeQUIC == nil {
-		enabled := true
+		enabled := false
 		policy.DowngradeQUIC = &enabled
 	}
 	domains := make(map[string]DomainRule, len(policy.Domains))

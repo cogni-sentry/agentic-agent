@@ -141,10 +141,10 @@ MITM 不兼容证据。显式对象或域名 `block` 仍会在 CONNECT 阶段、
 时，应对不可检查应用显式设置域名阻断，或由平台禁用相应应用。
 
 显式对象、域名和精确 API 阻断作用于 Guard 能看到的 TCP/TLS 请求；Guard 不会把
-QUIC/HTTP3 载荷伪装成可检查的明文。QUIC 降级默认开启时，三个平台都会在 UDP/443
-返回 ICMP Port Unreachable，支持回退的客户端改走 TCP/TLS，因此域名阻断仍会在后续
-CONNECT/TLS 路径执行；只支持 QUIC 的服务会不可用，而不是被判定为已审计。管理员
-关闭降级后，UDP/443 恢复原始路径，TCP 域名阻断无法约束该 QUIC 会话。验收策略阻断时
+QUIC/HTTP3 载荷伪装成可检查的明文。UDP/443 默认保持原始路径，因此 TCP 域名阻断
+无法约束其中的 QUIC 会话。管理员显式开启 QUIC 降级后，三个平台才会在 UDP/443
+返回 ICMP Port Unreachable，支持回退的客户端改走 TCP/TLS；只支持 QUIC 的服务会
+不可用，而不是被判定为已审计。验收策略阻断时
 应确认降级开关已开启并实际观察到客户端回退，或选择可确认使用 TCP 的测试地址。
 该限制不影响 certificate-bypass 之前的显式 TCP 阻断：客户端拒绝本地 MITM 证书
 不能绕过已配置规则。

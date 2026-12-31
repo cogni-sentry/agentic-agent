@@ -33,6 +33,12 @@ const (
 	// but coalesces bursts so nftables cannot turn a cold cache into a /proc
 	// scan storm or a proxy loop.
 	defaultLinuxTransparentRefreshInterval = 250 * time.Millisecond
+	// Explicit/system proxy connections can create a new client socket after
+	// an ordinary process snapshot was just refreshed. An exact connection
+	// miss may force one bounded refresh so newly created sockets retain their
+	// application identity; progress is rate-limited and failure backoff still
+	// prevents /proc scan storms.
+	defaultLinuxConnectionMissRefreshInterval = 250 * time.Millisecond
 
 	netlinkInetDiag = unix.SOCK_DIAG_BY_FAMILY
 	// inet_diag's state mask uses bit position TCP_ESTABLISHED (not
@@ -86,6 +92,7 @@ type CachedNetlinkResolver struct {
 	retryAfter   time.Time
 	lastProcScan time.Time
 	byEndpoint   map[string]cachedEndpointProcess
+	byConnection map[string]cachedEndpointProcess
 	inodeOwners  map[uint32]cachedSocketOwner
 	socketPIDs   map[int]time.Time
 }
@@ -102,6 +109,7 @@ func NewCachedNetlinkResolver(ttl time.Duration) *CachedNetlinkResolver {
 		InodeCacheTTL:    defaultLinuxInodeCacheTTL,
 		ProcRoot:         "/proc",
 		byEndpoint:       make(map[string]cachedEndpointProcess),
+		byConnection:     make(map[string]cachedEndpointProcess),
 		inodeOwners:      make(map[uint32]cachedSocketOwner),
 		socketPIDs:       make(map[int]time.Time),
 	}
@@ -123,11 +131,38 @@ func (resolver *CachedNetlinkResolver) Lookup(
 	return resolver.lookupSnapshotLocked(ctx, endpoint)
 }
 
+// LookupConnection resolves the process that owns the exact local-to-remote
+// TCP connection. The explicit and system proxy paths know both endpoints, so
+// the full tuple prevents a reused local port from inheriting another
+// application's identity.
+func (resolver *CachedNetlinkResolver) LookupConnection(
+	ctx context.Context,
+	sourceEndpoint string,
+	destinationEndpoint string,
+) (ProcessInfo, error) {
+	if resolver == nil {
+		return ProcessInfo{}, errors.New("Linux process resolver is unavailable")
+	}
+	source := normalizeLinuxSocketEndpoint(sourceEndpoint)
+	destination := normalizeLinuxSocketEndpoint(destinationEndpoint)
+	if source == "" || destination == "" {
+		return ProcessInfo{}, errors.New("source and destination endpoints are unavailable")
+	}
+	resolver.mu.Lock()
+	defer resolver.mu.Unlock()
+	return resolver.lookupSnapshotLockedFor(
+		ctx,
+		socketConnectionKey(source, destination),
+		true,
+		defaultLinuxConnectionMissRefreshInterval,
+	)
+}
+
 func (resolver *CachedNetlinkResolver) lookupSnapshotLocked(
 	ctx context.Context,
 	endpoint string,
 ) (ProcessInfo, error) {
-	return resolver.lookupSnapshotLockedWithInterval(ctx, endpoint, 0)
+	return resolver.lookupSnapshotLockedFor(ctx, endpoint, false, 0)
 }
 
 func (resolver *CachedNetlinkResolver) lookupSnapshotLockedWithInterval(
@@ -135,8 +170,30 @@ func (resolver *CachedNetlinkResolver) lookupSnapshotLockedWithInterval(
 	endpoint string,
 	refreshOverride time.Duration,
 ) (ProcessInfo, error) {
+	return resolver.lookupSnapshotLockedFor(
+		ctx,
+		endpoint,
+		false,
+		refreshOverride,
+	)
+}
+
+func (resolver *CachedNetlinkResolver) lookupSnapshotLockedFor(
+	ctx context.Context,
+	key string,
+	exactConnection bool,
+	refreshOverride time.Duration,
+) (ProcessInfo, error) {
+	cachedLookup := func() (cachedEndpointProcess, bool) {
+		if exactConnection {
+			cached, ok := resolver.byConnection[key]
+			return cached, ok
+		}
+		cached, ok := resolver.byEndpoint[key]
+		return cached, ok
+	}
 	now := time.Now()
-	if cached, ok := resolver.byEndpoint[endpoint]; ok && now.Before(cached.Expires) {
+	if cached, ok := cachedLookup(); ok && now.Before(cached.Expires) {
 		return cached.Process, nil
 	}
 	if now.Before(resolver.retryAfter) {
@@ -165,11 +222,11 @@ func (resolver *CachedNetlinkResolver) lookupSnapshotLockedWithInterval(
 			backoff = defaultLinuxProcessFailureBackoff
 		}
 		resolver.retryAfter = now.Add(backoff)
-		if len(resolver.byEndpoint) == 0 {
+		if len(resolver.byEndpoint) == 0 && len(resolver.byConnection) == 0 {
 			return ProcessInfo{}, err
 		}
 	}
-	if cached, ok := resolver.byEndpoint[endpoint]; ok && time.Now().Before(cached.Expires) {
+	if cached, ok := cachedLookup(); ok && time.Now().Before(cached.Expires) {
 		return cached.Process, nil
 	}
 	return ProcessInfo{}, ErrProcessLookupPending
@@ -410,7 +467,9 @@ func (resolver *CachedNetlinkResolver) refreshLockedWithInterval(
 
 	processes := make(map[int]ProcessInfo)
 	byEndpoint := make(map[string]cachedEndpointProcess, len(sockets)*2)
+	byConnection := make(map[string]cachedEndpointProcess, len(sockets))
 	ambiguous := make(map[string]struct{})
+	ambiguousConnections := make(map[string]struct{})
 	expires := now.Add(resolver.TTL)
 	addEndpoint := func(endpoint string, process ProcessInfo) {
 		if endpoint == "" || endpoint == "@" || process.PID <= 0 {
@@ -429,6 +488,25 @@ func (resolver *CachedNetlinkResolver) refreshLockedWithInterval(
 			Expires: expires,
 		}
 	}
+	addConnection := func(local, remote string, process ProcessInfo) {
+		if local == "" || remote == "" || process.PID <= 0 {
+			return
+		}
+		key := socketConnectionKey(local, remote)
+		if _, conflict := ambiguousConnections[key]; conflict {
+			return
+		}
+		if previous, exists := byConnection[key]; exists &&
+			previous.Process.PID != process.PID {
+			delete(byConnection, key)
+			ambiguousConnections[key] = struct{}{}
+			return
+		}
+		byConnection[key] = cachedEndpointProcess{
+			Process: process,
+			Expires: expires,
+		}
+	}
 	for _, socket := range sockets {
 		owner, ok := resolver.inodeOwners[socket.inode]
 		if !ok || owner.pid <= 0 {
@@ -441,12 +519,21 @@ func (resolver *CachedNetlinkResolver) refreshLockedWithInterval(
 			enrichResponsibleProcess(ctx, &process)
 			processes[owner.pid] = process
 		}
+		addConnection(socket.local, socket.remote, process)
+		// A socket's local endpoint belongs to its owner. The remote endpoint
+		// is the peer and must not be attributed to this process: doing so on a
+		// loopback proxy connection makes the client and Guard sockets claim
+		// each other's endpoints and erases both identities as ambiguous.
 		addEndpoint(socket.local, process)
-		addEndpoint(socket.remote, process)
 	}
 	resolver.byEndpoint = byEndpoint
+	resolver.byConnection = byConnection
 	resolver.pruneCachesLocked(now)
 	return nil
+}
+
+func socketConnectionKey(local, remote string) string {
+	return local + "->" + remote
 }
 
 func (resolver *CachedNetlinkResolver) readSocketSnapshot(

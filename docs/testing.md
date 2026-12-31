@@ -148,9 +148,9 @@ cd desktop && npm run test && npm run build
   E2E 必须显示“系统级保护未就绪”。
 - PF 透明路径金丝雀失败后立即回退直连；冷却期结束后后台守护仍不得自动重装，显式
   启动成功后才重新启用。
-- QUIC 降级规则必须分别验证默认开启、关闭后恢复原始路径、热更新无需重启 Guard，
+- QUIC 降级规则必须分别验证默认关闭、显式开启后的 ICMP 拒绝、关闭后恢复原始路径、热更新无需重启 Guard，
   以及 ICMP 拒绝不会被伪装成已解析的 AI 会话；Guard 不得新增 UDP 数据面监听。
-- Linux nftables E2E 必须从普通用户发起实际 UDP/443 探测：默认被内核拒绝
+- Linux nftables E2E 必须从普通用户发起实际 UDP/443 探测：显式开启后被内核拒绝
   （本地 socket 可能表现为 `EPERM` 或 `ECONNREFUSED`），通过认证控制 API 关闭后应
   投递到受控 UDP/443 监听器，再开启后重新被拒绝，且 Guard PID 不变化。
 - macOS 安装态可显式运行真实 PF 端口不可达与 TLS 回退用例：

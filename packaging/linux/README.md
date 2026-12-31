@@ -42,10 +42,9 @@ Linux 构建阶段，`.dockerignore` 排除本机 `node_modules`、Rust `target`
 
 Linux 使用 nftables；`auto` 与显式 `nftables` 选择同一后端，已移除的 `ebpf`
 参数会被拒绝。nftables 不按 UID 过滤，会捕获整机所有进程主动发起且平台支持的
-IPv4/IPv6 TCP，并在独立 chain
-对 UDP/443 执行默认开启的 ICMP 降级。只有目标端口 `22`、`3389`、管理平台地址、
-无法透明代理的特殊网络，以及经握手确认 MITM 不兼容的连接保持直通；不能按已选
-应用、UID 或业务子 cgroup 缩小生产捕获范围。
+IPv4/IPv6 TCP。UDP/443 默认保持原始路径；用户或管理策略显式开启后，独立 chain
+才会返回 ICMP Port Unreachable。只有目标端口 `22`、`3389`、管理平台地址、
+无法透明代理的特殊网络，以及经握手确认 MITM 不兼容的连接保持直通。
 
 `.run` 是单文件可执行自解压安装器，内部携带压缩 payload。安装：
 
@@ -140,7 +139,8 @@ sudo "$PACKAGE" --uninstall --yes
 凭据或连通性不是网络捕获的启用条件。平台不可达时 Guard 继续本地自治，确认的
 AI 流量在终端回源；只有本地数据面启动失败才自动清理原生规则并以直连模式重试。
 
-Linux 包默认启用网络级 TCP 捕获，并对 UDP/443 执行可关闭的 QUIC 降级。Guard
+Linux 包默认启用网络级 TCP 捕获；UDP/443 默认保持原始路径，可由用户显式开启
+QUIC 降级。Guard
 不接收 UDP 或解析 QUIC 明文；只有客户端收到 ICMP Port Unreachable 后改用 TCP/TLS，
 才进入本地 MITM。终端确认的 AI 请求始终由终端本机回源并将响应交付应用；平台可用
 时，终端另通过 mTLS 上送明文请求和响应用于审计及可选的 `allow/block` 决策。

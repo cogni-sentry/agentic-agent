@@ -3,19 +3,25 @@
 package telemetry
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+const linuxNetlinkLoopbackFixturePrefix = "AGENTICGUARD_NETLINK_LOOPBACK_ENDPOINT="
 
 func TestCachedNetlinkResolverFindsCurrentProcessWithoutExternalCommand(t *testing.T) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -66,6 +72,249 @@ func TestCachedNetlinkResolverFindsCurrentProcessWithoutExternalCommand(t *testi
 	}
 	if process.Executable == "" {
 		t.Fatalf("socket owner executable is empty: %#v", process)
+	}
+}
+
+func TestCachedNetlinkResolverDistinguishesCrossProcessLoopbackEndpoints(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		connection, acceptErr := listener.Accept()
+		if acceptErr == nil {
+			accepted <- connection
+		}
+	}()
+
+	command := exec.Command(
+		os.Args[0],
+		"-test.run=^TestCachedNetlinkResolverLoopbackClientHelper$",
+	)
+	command.Env = append(
+		os.Environ(),
+		"AGENTICGUARD_NETLINK_LOOPBACK_TARGET="+listener.Addr().String(),
+	)
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdin, err := command.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command.Stderr = os.Stderr
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = command.Wait()
+	})
+
+	endpointLines := make(chan string, 1)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if endpoint, ok := strings.CutPrefix(
+				line,
+				linuxNetlinkLoopbackFixturePrefix,
+			); ok {
+				endpointLines <- strings.TrimSpace(endpoint)
+				return
+			}
+		}
+	}()
+	var clientEndpoint string
+	select {
+	case clientEndpoint = <-endpointLines:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cross-process loopback client did not report its local endpoint")
+	}
+	if clientEndpoint == "" {
+		t.Fatal("cross-process loopback client reported an empty local endpoint")
+	}
+	var server net.Conn
+	select {
+	case server = <-accepted:
+		defer server.Close()
+	case <-time.After(5 * time.Second):
+		t.Fatal("parent did not accept the cross-process loopback client")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	endpointResolver := NewCachedNetlinkResolver(10 * time.Second)
+	endpointProcess, err := endpointResolver.Lookup(ctx, clientEndpoint)
+	if err != nil {
+		t.Fatalf("resolve cross-process client endpoint: %v", err)
+	}
+	if endpointProcess.PID != command.Process.Pid {
+		t.Fatalf(
+			"client endpoint PID = %d, want child client PID %d",
+			endpointProcess.PID,
+			command.Process.Pid,
+		)
+	}
+	serverProcess, err := endpointResolver.Lookup(ctx, listener.Addr().String())
+	if err != nil {
+		t.Fatalf("resolve parent server endpoint: %v", err)
+	}
+	if serverProcess.PID != os.Getpid() {
+		t.Fatalf(
+			"server endpoint PID = %d, want parent PID %d",
+			serverProcess.PID,
+			os.Getpid(),
+		)
+	}
+
+	connectionResolver := NewCachedNetlinkResolver(10 * time.Second)
+	connectionProcess, err := connectionResolver.LookupConnection(
+		ctx,
+		clientEndpoint,
+		listener.Addr().String(),
+	)
+	if err != nil {
+		t.Fatalf("resolve cross-process connection tuple: %v", err)
+	}
+	if connectionProcess.PID != command.Process.Pid {
+		t.Fatalf(
+			"connection tuple PID = %d, want child client PID %d",
+			connectionProcess.PID,
+			command.Process.Pid,
+		)
+	}
+}
+
+func TestCachedNetlinkResolverLoopbackClientHelper(t *testing.T) {
+	target := strings.TrimSpace(
+		os.Getenv("AGENTICGUARD_NETLINK_LOOPBACK_TARGET"),
+	)
+	if target == "" {
+		return
+	}
+	connection, err := net.Dial("tcp4", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	fmt.Printf(
+		"%s%s\n",
+		linuxNetlinkLoopbackFixturePrefix,
+		connection.LocalAddr().String(),
+	)
+	var release [1]byte
+	_, _ = os.Stdin.Read(release[:])
+}
+
+func TestCachedNetlinkResolverRefreshesNewExactConnectionWithinInterval(
+	t *testing.T,
+) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	tcpListener := listener.(*net.TCPListener)
+	if err := tcpListener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	dial := func() (net.Conn, net.Conn) {
+		t.Helper()
+		client, dialErr := net.Dial("tcp4", listener.Addr().String())
+		if dialErr != nil {
+			t.Fatalf("dial loopback listener: %v", dialErr)
+		}
+		server, acceptErr := tcpListener.Accept()
+		if acceptErr != nil {
+			_ = client.Close()
+			t.Fatalf("accept loopback connection: %v", acceptErr)
+		}
+		t.Cleanup(func() {
+			_ = client.Close()
+			_ = server.Close()
+		})
+		return client, server
+	}
+
+	first, _ := dial()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resolver := NewCachedNetlinkResolver(10 * time.Second)
+	if process, lookupErr := resolver.LookupConnection(
+		ctx,
+		first.LocalAddr().String(),
+		first.RemoteAddr().String(),
+	); lookupErr != nil || process.PID != os.Getpid() {
+		t.Fatalf(
+			"resolve first exact connection = PID %d err %v, want PID %d",
+			process.PID,
+			lookupErr,
+			os.Getpid(),
+		)
+	}
+
+	// The first lookup just refreshed the ordinary process snapshot. A new
+	// client socket created before RefreshInterval expires must still receive
+	// a bounded miss refresh rather than being classified as anonymous.
+	second, _ := dial()
+	started := time.Now()
+	process, lookupErr := resolver.LookupConnection(
+		ctx,
+		second.LocalAddr().String(),
+		second.RemoteAddr().String(),
+	)
+	if lookupErr != nil {
+		t.Fatalf("resolve immediate new exact connection: %v", lookupErr)
+	}
+	if process.PID != os.Getpid() {
+		t.Fatalf(
+			"new exact connection PID = %d, want current process %d",
+			process.PID,
+			os.Getpid(),
+		)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("bounded exact connection refresh took %s", elapsed)
+	}
+}
+
+func TestCachedNetlinkResolverBoundsExactConnectionMissRefresh(
+	t *testing.T,
+) {
+	var calls atomic.Int32
+	resolver := NewCachedNetlinkResolver(time.Minute)
+	resolver.RefreshInterval = time.Hour
+	resolver.FailureBackoff = time.Hour
+	resolver.socketSnapshot = func(context.Context) ([]linuxSocketRecord, error) {
+		calls.Add(1)
+		return nil, nil
+	}
+	resolver.lastAttempt = time.Now()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	started := time.Now()
+	if _, err := resolver.LookupConnection(
+		ctx,
+		"127.0.0.1:41000",
+		"127.0.0.1:443",
+	); !errors.Is(err, ErrProcessLookupPending) {
+		t.Fatalf("recent exact connection miss error = %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("exact connection miss snapshots = %d, want 1", got)
+	}
+	if elapsed := time.Since(started); elapsed+20*time.Millisecond <
+		defaultLinuxConnectionMissRefreshInterval {
+		t.Fatalf(
+			"exact connection miss refreshed in %s, want bounded waiting of at least %s",
+			elapsed,
+			defaultLinuxConnectionMissRefreshInterval,
+		)
 	}
 }
 

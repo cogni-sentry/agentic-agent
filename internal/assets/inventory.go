@@ -52,6 +52,12 @@ func (manager *Manager) Ingest(ctx context.Context, submission InventorySubmissi
 	duration := time.Duration(submission.DurationMS) * time.Millisecond
 	assets := stripAssetConversationCopies(normalizeAssetCatalogIDs(submission.Assets))
 	report := cloneReport(submission.Report)
+	retired := retiredSessionBackedFallbacksForReview(
+		submission.Assets, manager.previousAssets,
+	)
+	report.ReviewQueue = retireSupersededSessionBackedReviewItems(
+		report.ReviewQueue, retired,
+	)
 	processOnly := submission.Mode == ScanProcesses
 	if processOnly {
 		// Desktop publishes this bounded liveness refresh first so installed AI

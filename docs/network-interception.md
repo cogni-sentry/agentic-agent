@@ -6,17 +6,18 @@ Agentic Guard 使用操作系统原生网络接管后端，不依赖第三方网
 
 1. 操作系统网络接管后端只把符合条件的 TCP 连接送到 Guard。QUIC 降级开启时，
    内核在 UDP/443 出站路径直接返回 ICMP Port Unreachable；Guard 不接收或回源 UDP。
-2. Guard 把连接归属到进程或 AI 资产。
-3. Guard 完成本地 TLS 终止、HTTP/1.1 或 HTTP/2 解析和 `ai` / `non_ai`
-   二态识别。AI 分类只看客户端请求方向：
+2. Guard 把连接归属到进程或 AI 资产，并读取进程保护策略。未开启保护的应用在
+   TLS 终止前恢复原始 TLS/TCP 字节流，不会因为全量接管而进入 MITM。
+3. 对开启保护的进程，Guard 完成本地 TLS 终止、HTTP/1.1 或 HTTP/2 解析和
+   `ai` / `non_ai` 二态识别。AI 分类只看客户端请求方向：
    标准 `system`、`developer`、`user`、`assistant`、`model`、`tool`、`function`
    消息、等价的 OpenAI/Anthropic/Gemini/Responses/MCP/A2A 调用结构，或第一方浏览器
    AI provider 目录中的域名与已解密通用生成操作同时匹配。静态资源、登录、设置、
    心跳、遥测、非生成 API 和相似域名不能仅凭 Provider 归属进入 AI 路径。
 4. 请求侧消息必须在去压缩、还原分片等处理后参与分类；服务器响应不得反向确认 AI
-   会话。首个参与检查的请求确认不是 AI 消息后，该请求及后续内容直接走 `local_direct`
-   透传，不再继续读取或分类。单个请求最多检查 8 MiB；超过预算且未命中标准消息时
-   按 `non_ai` 处理。
+   会话。首个参与检查的请求确认不是 AI 消息后，该请求及后续内容走 `local_direct`，
+   不再继续读取或分类；同进程同目标连续出现传输不兼容时，后续连接恢复原始
+   TLS/TCP。单个请求最多检查 8 MiB；超过预算且未命中标准消息时按 `non_ai` 处理。
 5. `non_ai` 由终端沿原网络链路本地回源，不上报请求/响应正文，也不进入 Gateway
    的 AI 消息审计处理链。
 6. 只有由请求确认的 `ai` 在平台可用时使用终端 mTLS 向管理平台上报明文请求和响应。
@@ -107,11 +108,11 @@ Guard 不终止或回源 QUIC，而是采用内核级降级方案，让应用主
 - Windows WinDivert 丢弃匹配的出站 UDP/443，并构造带原始报文引用的 IPv4 ICMP
   Destination Unreachable 或 IPv6 ICMPv6 Destination Unreachable 回送本机发送端。
 
-支持回退的客户端会立即把该 HTTPS 操作切换到 TCP/TLS，随后由现有 TLS MITM 检查。
-Guard 不打开 UDP 监听、不保存 QUIC 状态、不做 HTTP/3 终止或独立 QUIC 回源。QUIC
-降级默认开启，可在终端“高级 → 保护策略”或管理平台的代理策略中关闭；关闭后 UDP/443 恢复
-原始路径且不再返回 ICMP。管理平台下发新策略和终端修改都会持久化并热更新规则，无需
-重启 Guard。
+支持回退的客户端会立即把该 HTTPS 操作切换到 TCP/TLS，随后由对应用户开启保护的
+进程进入本地 MITM。Guard 不打开 UDP 监听、不保存 QUIC 状态、不做 HTTP/3 终止或
+独立 QUIC 回源。QUIC 降级默认关闭，可在终端“高级 → 保护策略”或管理平台的代理策略
+中显式开启；关闭后 UDP/443 恢复原始路径且不再返回 ICMP。管理平台下发新策略和终端
+修改都会持久化并热更新规则，无需重启 Guard。
 
 该方案要求客户端支持从 QUIC 回退到 TCP/TLS。只提供 HTTP/3、WebTransport 或私有
 QUIC 的服务会在降级开启时不可用；可通过开关关闭。UDP/443 以外的 UDP 和 DNS 不在

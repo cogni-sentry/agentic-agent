@@ -88,7 +88,7 @@ Guard 以 SYSTEM/Highest 运行，WinDivert 捕获非回环 TCP，特殊放行�
 上报明文审计并接收可选 `allow/block` 决策，Gateway 不代理或回注模型消息；
 `non_ai` 不上报正文。
 
-WinDivert 还读取出站 UDP/443。QUIC 降级默认开启时，Guard 丢弃匹配报文并注入
+WinDivert 还读取出站 UDP/443。QUIC 降级默认关闭；显式开启后，Guard 丢弃匹配报文并注入
 ICMPv4/ICMPv6 Port Unreachable，使支持回退的客户端改用 TCP/TLS；关闭后 UDP/443
 原样回注。该开关由桌面保护策略和管理平台策略热更新，Guard 不建立 UDP 监听，也不
 解析 QUIC/HTTP3 明文。旧预览版写入浏览器的 `QuicAllowed=0` 机器策略会在升级时

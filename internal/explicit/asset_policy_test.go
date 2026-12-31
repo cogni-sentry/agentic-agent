@@ -197,17 +197,8 @@ func TestNetworkWideTrafficAlwaysAttemptsInspectionBeforePolicyBypass(t *testing
 	}
 }
 
-func TestNetworkWideCaptureAttemptsForUnselectedApplicationBeforePolicy(t *testing.T) {
+func TestNetworkWideProbeRespectsUnselectedApplicationWithoutPolicy(t *testing.T) {
 	store := telemetry.NewStore(1, time.Now(), "gateway:8443", "gateway", "", "", nil)
-	policy, err := proxypolicy.Normalize(proxypolicy.Policy{
-		Configured:         true,
-		TrafficEnabled:     true,
-		AssetDefaultAction: proxypolicy.AssetAuditRequired,
-	}, time.Now().UTC())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store.ApplyGatewayPolicy(policy)
 	proxy := &Proxy{
 		config:             Config{Telemetry: store, NetworkWideIntercept: true},
 		gatewayFailureMode: GatewayFailureModeFailClosed,
@@ -229,14 +220,6 @@ func TestNetworkWideCaptureAttemptsForUnselectedApplicationBeforePolicy(t *testi
 	if !ok || route != pfuRouteGateway {
 		t.Fatalf("unselected application capture route = %q, ok=%v; want inspection attempt", route, ok)
 	}
-	if !proxy.assetAuditRequired(
-		unselected,
-		"i.work.weixin.qq.com:443",
-		"203.0.113.59:443",
-	) {
-		t.Fatal("network-wide default audit was not applied before classification")
-	}
-
 	request := httptest.NewRequest(http.MethodConnect, "https://i.work.weixin.qq.com:443", nil)
 	request.Host = "i.work.weixin.qq.com:443"
 	request.Header.Set(protocol.HeaderTrustedBridge, "1")
@@ -271,8 +254,8 @@ func TestNetworkWideCaptureAttemptsForUnselectedApplicationBeforePolicy(t *testi
 	if err := json.NewDecoder(recorder.Body).Decode(&decision); err != nil {
 		t.Fatal(err)
 	}
-	if !decision.ProxyEnabled || decision.Block || !decision.Managed {
-		t.Fatalf("PF decision = %#v; want managed MITM attempt", decision)
+	if decision.ProxyEnabled || decision.Block || decision.Managed {
+		t.Fatalf("PF decision = %#v; want native TLS passthrough", decision)
 	}
 
 	anonymous := telemetry.ProcessInfo{

@@ -43,13 +43,15 @@ type localConversationAdapter interface {
 }
 
 type localConversationRecord struct {
-	Home          string
-	AppID         string
-	AssetNames    []string
-	Evidence      telemetry.AssetEvidence
-	Session       telemetry.AssetLocalSession
-	Analysis      []telemetry.AIMessagePreview
-	AnalysisTrunc bool
+	Home                string
+	AppID               string
+	AssetNames          []string
+	ApplicationCategory string
+	FallbackAssetNames  []string
+	Evidence            telemetry.AssetEvidence
+	Session             telemetry.AssetLocalSession
+	Analysis            []telemetry.AIMessagePreview
+	AnalysisTrunc       bool
 }
 
 type localConversationIssue struct {

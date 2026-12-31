@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -158,6 +159,9 @@ func NewManager(scanner Scanner, store *telemetry.Store, publisher Publisher, in
 		if len(assets) > 0 {
 			// Reconcile identities and review metadata already persisted by an
 			// older release before the next periodic scan completes.
+			retired := retiredSessionBackedFallbacksForReview(assets, nil)
+			assets = retireSupersededSessionBackedFallbacks(assets)
+			review = retireSupersededSessionBackedReviewItems(review, retired)
 			store.ReplaceAssets(assets, store.AssetScanTime())
 			review = ensureAssetReviewQueue(review, assets)
 			store.SetAssetReport(coverage, review)
@@ -511,10 +515,20 @@ func (manager *Manager) Refresh(parent context.Context, mode ScanMode) {
 			// scan. Preserve that authoritative report and replace only its
 			// process coverage with diagnostics from this refresh.
 			report = mergeProcessScanReport(manager.lastReport, report)
-			manager.lastReport = cloneReport(report)
-		} else if mode == ScanFull {
+		}
+		manager.mu.Unlock()
+		retired := retiredSessionBackedFallbacksForReview(
+			discovered, manager.previousAssets,
+		)
+		report.ReviewQueue = retireSupersededSessionBackedReviewItems(
+			report.ReviewQueue, retired,
+		)
+		manager.mu.Lock()
+		if mode == ScanFull {
 			manager.lastReport = cloneReport(report)
 			manager.hasLastReport = true
+		} else if mode == ScanProcesses && manager.hasLastReport {
+			manager.lastReport = cloneReport(report)
 		}
 		manager.mu.Unlock()
 		manager.store.SetAssetReport(report.Coverage, report.ReviewQueue)
@@ -801,6 +815,7 @@ func (manager *Manager) budgetDelay(duration time.Duration, cpuPercent, budget f
 // partial full scans. A complete full scan replaces the catalog authoritatively
 // and therefore allows genuinely removed assets to disappear.
 func mergePlatformAssets(discovered, previous []telemetry.AssetSummary, hasPrevious bool) []telemetry.AssetSummary {
+	discovered = retireSupersededSessionBackedFallbacks(discovered)
 	merged := make([]telemetry.AssetSummary, 0, len(discovered)+len(previous))
 	byID := make(map[string]int, len(discovered)+len(previous))
 	byIdentity := make(map[string]int, len(discovered)+len(previous))
@@ -843,9 +858,169 @@ func mergePlatformAssets(discovered, previous []telemetry.AssetSummary, hasPrevi
 		return merged
 	}
 	for _, asset := range previous {
+		if previousAssetSupersededBySessionBackedApplication(asset, discovered) {
+			continue
+		}
 		add(asset)
 	}
 	return merged
+}
+
+func retireSupersededSessionBackedFallbacks(
+	assets []telemetry.AssetSummary,
+) []telemetry.AssetSummary {
+	if len(assets) < 2 {
+		return assets
+	}
+	retired := make(map[int]struct{})
+	for index := range assets {
+		if previousAssetSupersededBySessionBackedApplication(assets[index], assets) {
+			retired[index] = struct{}{}
+		}
+	}
+	if len(retired) == 0 {
+		return assets
+	}
+	result := make([]telemetry.AssetSummary, 0, len(assets)-len(retired))
+	for index := range assets {
+		if _, found := retired[index]; !found {
+			result = append(result, assets[index])
+		}
+	}
+	return result
+}
+
+func retiredSessionBackedFallbacksForReview(
+	discovered, previous []telemetry.AssetSummary,
+) []telemetry.AssetSummary {
+	retired := make([]telemetry.AssetSummary, 0)
+	for index := range discovered {
+		if previousAssetSupersededBySessionBackedApplication(
+			discovered[index], discovered,
+		) {
+			retired = append(retired, discovered[index])
+		}
+	}
+	for index := range previous {
+		if previousAssetSupersededBySessionBackedApplication(
+			previous[index], discovered,
+		) {
+			retired = append(retired, previous[index])
+		}
+	}
+	return retired
+}
+
+func retireSupersededSessionBackedReviewItems(
+	items []telemetry.AssetReviewItem,
+	retired []telemetry.AssetSummary,
+) []telemetry.AssetReviewItem {
+	if len(items) == 0 || len(retired) == 0 {
+		return items
+	}
+	pathsByName := make(map[string]map[string]bool, len(retired)*2)
+	for index := range retired {
+		asset := &retired[index]
+		paths := make(map[string]bool)
+		if strings.TrimSpace(asset.InstallPath) != "" {
+			paths[filepath.Clean(strings.TrimSpace(asset.InstallPath))] = true
+		}
+		for _, evidence := range asset.EvidenceDetails {
+			if strings.TrimSpace(evidence.Path) != "" {
+				paths[filepath.Clean(strings.TrimSpace(evidence.Path))] = true
+			}
+		}
+		for _, name := range []string{asset.Name, asset.DisplayName} {
+			name = strings.ToLower(strings.TrimSpace(name))
+			if name == "" {
+				continue
+			}
+			if pathsByName[name] == nil {
+				pathsByName[name] = make(map[string]bool)
+			}
+			for path := range paths {
+				pathsByName[name][path] = true
+			}
+		}
+	}
+
+	result := make([]telemetry.AssetReviewItem, 0, len(items))
+	for _, item := range items {
+		paths, found := pathsByName[strings.ToLower(strings.TrimSpace(item.Name))]
+		drop := false
+		if found {
+			itemPath := strings.TrimSpace(item.Path)
+			if itemPath == "" {
+				drop = true
+			} else {
+				drop = paths[filepath.Clean(itemPath)]
+			}
+		}
+		if !drop {
+			result = append(result, item)
+		}
+	}
+	return result
+}
+
+// A partial scan intentionally retains the previous catalog so unrelated
+// files, Skills and platform exports are not lost. A package-only workspace
+// fallback is different: once a confirmed local transcript promotes the same
+// filesystem evidence to a canonical application, re-adding the previous
+// fallback would recreate the duplicate the promotion just removed. Match the
+// exact filesystem evidence instead of names so only the asset backed by the
+// same profile and transcript is superseded.
+func previousAssetSupersededBySessionBackedApplication(
+	previous telemetry.AssetSummary,
+	discovered []telemetry.AssetSummary,
+) bool {
+	if !strings.EqualFold(strings.TrimSpace(previous.Confidence), "possible") ||
+		!strings.EqualFold(strings.TrimSpace(previous.AssetType), "file") ||
+		!strings.EqualFold(strings.TrimSpace(previous.Category), "ai_workspace") ||
+		!strings.EqualFold(strings.TrimSpace(previous.AssetClass), "ai_artifact") {
+		return false
+	}
+	for index := range discovered {
+		candidate := &discovered[index]
+		if !strings.EqualFold(strings.TrimSpace(candidate.Confidence), "confirmed") ||
+			!strings.EqualFold(strings.TrimSpace(candidate.AssetType), "application") ||
+			!strings.EqualFold(strings.TrimSpace(candidate.AssetClass), "ai_application") ||
+			!hasConfirmedLocalConversationEvidence(*candidate) {
+			continue
+		}
+		for _, fallbackEvidence := range previous.EvidenceDetails {
+			if !strings.EqualFold(strings.TrimSpace(fallbackEvidence.Channel), "filesystem") ||
+				strings.TrimSpace(fallbackEvidence.Path) == "" ||
+				strings.TrimSpace(fallbackEvidence.Source) == "" {
+				continue
+			}
+			fallbackPath := filepath.Clean(strings.TrimSpace(fallbackEvidence.Path))
+			for _, candidateEvidence := range candidate.EvidenceDetails {
+				if !strings.EqualFold(strings.TrimSpace(candidateEvidence.Channel), "filesystem") ||
+					strings.TrimSpace(candidateEvidence.Path) == "" ||
+					!strings.EqualFold(
+						strings.TrimSpace(candidateEvidence.Source),
+						strings.TrimSpace(fallbackEvidence.Source),
+					) {
+					continue
+				}
+				if filepath.Clean(strings.TrimSpace(candidateEvidence.Path)) == fallbackPath {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func hasConfirmedLocalConversationEvidence(asset telemetry.AssetSummary) bool {
+	for _, evidence := range asset.EvidenceDetails {
+		if strings.EqualFold(strings.TrimSpace(evidence.Channel), "local_app_data") &&
+			strings.EqualFold(strings.TrimSpace(evidence.Confidence), "confirmed") {
+			return true
+		}
+	}
+	return false
 }
 
 func assetNameIdentity(asset telemetry.AssetSummary) string {

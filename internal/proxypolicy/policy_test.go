@@ -23,9 +23,9 @@ func TestNormalizeAndDecideProxyPolicy(t *testing.T) {
 	if policy.Revision == "" || len(policy.Domains) != 2 || len(policy.Processes) != 2 {
 		t.Fatalf("policy = %#v", policy)
 	}
-	if !policy.QUICDowngradeEnabled() ||
-		policy.DowngradeQUIC == nil || !*policy.DowngradeQUIC {
-		t.Fatalf("QUIC downgrade did not default on: %#v", policy.DowngradeQUIC)
+	if policy.QUICDowngradeEnabled() ||
+		policy.DowngradeQUIC == nil || *policy.DowngradeQUIC {
+		t.Fatalf("QUIC downgrade did not default off: %#v", policy.DowngradeQUIC)
 	}
 	if enabled, matched := ProcessDecision(&policy, "/Applications/Agent.app/Contents/MacOS/agent", "agent", "app"); !matched || !enabled {
 		t.Fatalf("process decision = enabled %v matched %v", enabled, matched)
@@ -50,6 +50,21 @@ func TestNormalizePreservesExplicitQUICDowngradeDisable(t *testing.T) {
 	if policy.QUICDowngradeEnabled() || policy.DowngradeQUIC == nil ||
 		*policy.DowngradeQUIC {
 		t.Fatalf("explicit QUIC downgrade disable was lost: %#v", policy.DowngradeQUIC)
+	}
+}
+
+func TestNormalizePreservesExplicitQUICDowngradeEnable(t *testing.T) {
+	enabled := true
+	policy, err := Normalize(Policy{
+		Configured: true, TrafficEnabled: true,
+		DowngradeQUIC: &enabled,
+	}, time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !policy.QUICDowngradeEnabled() || policy.DowngradeQUIC == nil ||
+		!*policy.DowngradeQUIC {
+		t.Fatalf("explicit QUIC downgrade enable was lost: %#v", policy.DowngradeQUIC)
 	}
 }
 
