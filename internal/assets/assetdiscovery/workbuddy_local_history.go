@@ -485,25 +485,9 @@ func parseWorkBuddySessionFileWithIssues(
 		if message.Content == "" && len(message.ToolCalls) == 0 {
 			continue
 		}
-		if len(analysisMessages) > 0 {
-			previous := analysisMessages[len(analysisMessages)-1]
-			if previous.Role == message.Role &&
-				previous.Event == message.Event &&
-				previous.Content == message.Content {
-				continue
-			}
-		}
 		analysisMessages = append(analysisMessages, message)
 		if !item.visible {
 			continue
-		}
-		if len(normalized) > 0 {
-			previous := normalized[len(normalized)-1]
-			if previous.Role == message.Role &&
-				previous.Event == message.Event &&
-				previous.Content == message.Content {
-				continue
-			}
 		}
 		normalized = append(normalized, message)
 		switch message.Role {

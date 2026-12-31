@@ -1,6 +1,10 @@
 package protocol
 
-import "agentic-agent/internal/aimatch"
+import (
+	"time"
+
+	"agentic-agent/internal/aimatch"
+)
 
 const (
 	PathAIAudit      = "/internal/guard/ai-audit"
@@ -31,6 +35,10 @@ type AIAuditReport struct {
 	RequestID           string              `json:"request_id"`
 	FlowID              string              `json:"flow_id,omitempty"`
 	ChatSessionID       string              `json:"chat_session_id,omitempty"`
+	SupersedesSessionID string              `json:"supersedes_session_id,omitempty"`
+	ProviderSessionID   string              `json:"provider_session_id,omitempty"`
+	CaptureSource       string              `json:"capture_source,omitempty"`
+	ObservedAt          time.Time           `json:"observed_at,omitempty"`
 	TargetScheme        string              `json:"target_scheme,omitempty"`
 	TargetHost          string              `json:"target_host"`
 	Destination         string              `json:"destination,omitempty"`
@@ -51,9 +59,13 @@ type AIAuditReport struct {
 	ResponseBody        []byte              `json:"response_body,omitempty"`
 	ResponseBodyBytes   int64               `json:"response_body_bytes"`
 	ResponseTruncated   bool                `json:"response_truncated,omitempty"`
-	ResponseMessageIDs  []string            `json:"response_message_ids,omitempty"`
-	ResponseCaptureID   string              `json:"response_capture_id,omitempty"`
-	AIRegexResults      []aimatch.Result    `json:"ai_regex_results,omitempty"`
+	// ResponseSemanticIncomplete distinguishes a byte-complete capture whose
+	// event stream lacks a provider completion signal from ordinary preview or
+	// transport truncation. Platform coverage and regex reuse must honor both.
+	ResponseSemanticIncomplete bool             `json:"response_semantic_incomplete,omitempty"`
+	ResponseMessageIDs         []string         `json:"response_message_ids,omitempty"`
+	ResponseCaptureID          string           `json:"response_capture_id,omitempty"`
+	AIRegexResults             []aimatch.Result `json:"ai_regex_results,omitempty"`
 
 	// CaptureFile is populated only inside Guard. The full body is uploaded
 	// as a verified capture before this report references its ID.

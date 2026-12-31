@@ -3,12 +3,17 @@ import {
   aggregateSessionState,
   aiFormatLabel,
   aiProtocolBlockLabel,
+  aiRoleLabel,
   aiTransportLabel,
   parseAIContentPreview,
   primaryAIMessage,
 } from "./aiContent";
 
 describe("structured AI content", () => {
+  it("shows developer-role messages as system messages", () => {
+    expect(aiRoleLabel("developer")).toBe("系统");
+  });
+
   it("uses backend role messages instead of rendering raw JSON", () => {
     const parsed = parseAIContentPreview({
       format: "responses",

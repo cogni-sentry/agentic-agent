@@ -54,6 +54,88 @@ func TestResponsesReasoningAndOutputRemainLogicalMessages(t *testing.T) {
 	}
 }
 
+func TestReasoningDoneSnapshotsReplacePriorDeltas(t *testing.T) {
+	for _, event := range []string{
+		"response.reasoning_text.done",
+		"response.reasoning_summary_text.done",
+	} {
+		t.Run(event, func(t *testing.T) {
+			messages := CanonicalStreamMessages([]streamparse.Message{
+				{
+					Direction: "response", Role: "assistant", Kind: "sse",
+					Event: "response.reasoning_text.delta",
+					Text:  "synthetic draft prefix",
+				},
+				{
+					Direction: "response", Role: "assistant", Kind: "sse",
+					Event: event, Text: "final synthetic reasoning",
+				},
+			}, "response")
+			if len(messages) != 1 ||
+				messages[0].Event != "reasoning" ||
+				messages[0].Text != "final synthetic reasoning" {
+				t.Fatalf("canonical reasoning snapshot = %#v", messages)
+			}
+		})
+	}
+}
+
+func TestCanonicalMessagesPreserveRepeatedDiscreteText(t *testing.T) {
+	messages := CanonicalStreamMessages([]streamparse.Message{
+		{
+			Direction: "request", Role: "user", Kind: "http",
+			Event: "message", Text: "继续",
+		},
+		{
+			Direction: "request", Role: "user", Kind: "http",
+			Event: "message", Text: "继续",
+		},
+		{
+			Direction: "response", Role: "assistant", Kind: "http",
+			Event: "message", Text: "已继续",
+		},
+		{
+			Direction: "response", Role: "assistant", Kind: "http",
+			Event: "message", Text: "已继续",
+		},
+	}, "request")
+	if len(messages) != 2 || messages[0].Text != "继续" ||
+		messages[1].Text != "继续" {
+		t.Fatalf("repeated request messages = %#v", messages)
+	}
+	responses := CanonicalStreamMessages([]streamparse.Message{
+		{
+			Direction: "response", Role: "assistant", Kind: "http",
+			Event: "message", Text: "已继续",
+		},
+		{
+			Direction: "response", Role: "assistant", Kind: "http",
+			Event: "message", Text: "已继续",
+		},
+	}, "response")
+	if len(responses) != 2 {
+		t.Fatalf("repeated discrete responses were merged: %#v", responses)
+	}
+}
+
+func TestCanonicalMessagesPropagatePerMessageTruncation(t *testing.T) {
+	body := []byte(`{"messages":[
+		{"role":"assistant","event":"reasoning","content":"synthetic prefix","truncated":true},
+		{"role":"user","content":"synthetic question"}
+	]}`)
+	parsed := streamparse.Analyze(
+		body, nil,
+		map[string][]string{"Content-Type": {"application/json"}}, nil, 200,
+	)
+	result := FromStream(
+		"local-history-request", aimatch.DirectionRequest, parsed,
+		true, "",
+	)
+	if result.Status != aimatch.CoverageIncomplete {
+		t.Fatalf("truncated message remained complete: %#v", result)
+	}
+}
+
 func TestSSEWithoutCompletionCannotBecomeClean(t *testing.T) {
 	body := []byte(
 		"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"visible prefix\"}}]}\n\n",
@@ -115,5 +197,46 @@ func TestSSECompletedSnapshotReplacesDeltasWithoutDuplicateMatch(t *testing.T) {
 		result.Matches[0].StartByte != len("complete ") ||
 		result.Matches[0].EndByte != len("complete ")+len("sk-proj-abcdefghijklmnop1234") {
 		t.Fatalf("snapshot handling failed: parsed=%#v result=%#v", parsed, result)
+	}
+}
+
+func TestCanonicalStreamMessagesPreservesMultipleFinalSnapshotItems(t *testing.T) {
+	messages := CanonicalStreamMessages([]streamparse.Message{
+		{Direction: "response", Role: "assistant", Kind: "sse",
+			Event: "response.reasoning_text.delta", Text: "old reasoning"},
+		{Direction: "response", Role: "assistant", Kind: "sse",
+			Event: "response.output_text.delta", Text: "old answer"},
+		{Direction: "response", Role: "assistant", Kind: "sse",
+			Event: "response.reasoning_text.done", Text: "first reasoning"},
+		{Direction: "response", Role: "assistant", Kind: "sse",
+			Event: "response.completed", Text: "first answer"},
+		{Direction: "response", Role: "tool", Kind: "sse",
+			Event: "tool_use", ToolName: "read_file", ToolUseID: "call-a", Text: `{"path":"a.txt"}`},
+		{Direction: "response", Role: "assistant", Kind: "sse",
+			Event: "response.reasoning_text.done", Text: "second reasoning"},
+		{Direction: "response", Role: "assistant", Kind: "sse",
+			Event: "response.completed", Text: "second answer"},
+		{Direction: "response", Role: "tool", Kind: "sse",
+			Event: "tool_use", ToolName: "apply_patch", ToolUseID: "call-b", Text: "synthetic patch"},
+	}, "response")
+	if len(messages) != 6 {
+		t.Fatalf("messages = %#v", messages)
+	}
+	want := []struct {
+		event, text, id string
+	}{
+		{"reasoning", "first reasoning", ""},
+		{"message", "first answer", ""},
+		{"tool_use", `{"path":"a.txt"}`, "call-a"},
+		{"reasoning", "second reasoning", ""},
+		{"message", "second answer", ""},
+		{"tool_use", "synthetic patch", "call-b"},
+	}
+	for index, expected := range want {
+		got := messages[index]
+		if got.Event != expected.event || got.Text != expected.text ||
+			got.ToolUseID != expected.id {
+			t.Fatalf("message[%d] = %#v, want %#v", index, got, expected)
+		}
 	}
 }

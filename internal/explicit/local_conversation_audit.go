@@ -22,7 +22,7 @@ const (
 	localConversationMode          = "local_history"
 	localConversationRoute         = "local_history"
 	localConversationProtocol      = "local-history"
-	localConversationAuditRevision = "integrity-v2"
+	localConversationAuditRevision = "integrity-v3"
 	localConversationSeenLimit     = 1024
 )
 
@@ -32,9 +32,14 @@ type localConversationSeenState struct {
 }
 
 type localConversationSyntheticMessage struct {
-	Role      string                      `json:"role"`
-	Content   string                      `json:"content"`
-	ToolCalls []localConversationToolCall `json:"tool_calls,omitempty"`
+	Role       string                      `json:"role"`
+	Event      string                      `json:"event,omitempty"`
+	Content    string                      `json:"content"`
+	ToolCalls  []localConversationToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string                      `json:"tool_call_id,omitempty"`
+	ToolName   string                      `json:"tool_name,omitempty"`
+	IsError    bool                        `json:"is_error,omitempty"`
+	Truncated  bool                        `json:"truncated,omitempty"`
 }
 
 type localConversationToolCall struct {
@@ -411,7 +416,9 @@ func marshalLocalConversationBody(
 	}
 	for index, message := range messages {
 		converted := localConversationSyntheticMessage{
-			Role: message.Role, Content: message.Content,
+			Role: message.Role, Event: message.Event, Content: message.Content,
+			ToolCallID: message.ToolUseID, ToolName: message.ToolName,
+			IsError: message.IsError, Truncated: message.Truncated,
 		}
 		if len(message.ToolCallDetails) > 0 {
 			for callIndex, detail := range message.ToolCallDetails {
@@ -599,6 +606,9 @@ func (p *Proxy) queueLocalConversationReport(
 		RequestID:           requestID,
 		FlowID:              flowID,
 		ChatSessionID:       chatSessionID,
+		ProviderSessionID:   snapshot.SessionID,
+		CaptureSource:       telemetry.CaptureSourceLocalHistory,
+		ObservedAt:          time.Now().UTC(),
 		TargetScheme:        "local",
 		TargetHost:          host,
 		Destination:         "local-app-data",

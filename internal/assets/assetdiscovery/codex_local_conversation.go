@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -101,6 +103,7 @@ type codexSessionBuilder struct {
 	visibleDropped   bool
 	callNames        map[string]string
 	callIDs          map[string]bool
+	seenOccurrences  map[string]bool
 	userCount        int
 	assistantCount   int
 	toolCalls        int
@@ -109,15 +112,38 @@ type codexSessionBuilder struct {
 
 func newCodexSessionBuilder() *codexSessionBuilder {
 	return &codexSessionBuilder{
-		callNames: make(map[string]string),
-		callIDs:   make(map[string]bool),
+		callNames:       make(map[string]string),
+		callIDs:         make(map[string]bool),
+		seenOccurrences: make(map[string]bool),
 	}
 }
 
 func (builder *codexSessionBuilder) add(
 	message telemetry.AIMessagePreview,
+	occurrence string,
 	visible, user, assistant bool,
 ) {
+	occurrence = strings.TrimSpace(occurrence)
+	if occurrence != "" {
+		// JSONL snapshots may replay the same record. Use its stable source
+		// occurrence rather than message text so a user legitimately sending
+		// the same phrase twice (for example "继续") retains both messages.
+		// Hash the complete identity so the long-lived seen map never retains
+		// full message or tool bodies from a large transcript file.
+		digest := sha256.New()
+		for _, field := range []string{
+			occurrence, message.Role, message.Event, message.ToolUseID,
+		} {
+			_, _ = io.WriteString(digest, field)
+			_, _ = digest.Write([]byte{0})
+		}
+		_, _ = io.WriteString(digest, message.Content)
+		key := string(digest.Sum(nil))
+		if builder.seenOccurrences[key] {
+			return
+		}
+		builder.seenOccurrences[key] = true
+	}
 	var dropped bool
 	builder.analysisMessages, dropped = appendCodexMessage(
 		builder.analysisMessages, message,
@@ -145,13 +171,6 @@ func appendCodexMessage(
 	messages []telemetry.AIMessagePreview,
 	message telemetry.AIMessagePreview,
 ) ([]telemetry.AIMessagePreview, bool) {
-	if len(messages) > 0 {
-		previous := messages[len(messages)-1]
-		if previous.Role == message.Role && previous.Event == message.Event &&
-			previous.Content == message.Content {
-			return messages, false
-		}
-	}
 	messages = append(messages, message)
 	dropped := false
 	if len(messages) > maxCodexSessionMessages {
@@ -365,7 +384,11 @@ func parseCodexSessionFileWithIssues(
 				}
 			}
 		case "response_item":
-			parseCodexResponseItem(builder, event.Payload)
+			occurrence := strings.TrimSpace(event.Timestamp)
+			if occurrence == "" {
+				occurrence = fmt.Sprintf("line:%d", lineNumber)
+			}
+			parseCodexResponseItem(builder, event.Payload, occurrence)
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -413,7 +436,11 @@ func parseCodexSessionFileWithIssues(
 	}, true
 }
 
-func parseCodexResponseItem(builder *codexSessionBuilder, raw json.RawMessage) {
+func parseCodexResponseItem(
+	builder *codexSessionBuilder,
+	raw json.RawMessage,
+	occurrence string,
+) {
 	var payload struct {
 		Type      string          `json:"type"`
 		Role      string          `json:"role"`
@@ -440,7 +467,7 @@ func parseCodexResponseItem(builder *codexSessionBuilder, raw json.RawMessage) {
 			!isCodexInternalUserContext(role, content)
 		builder.add(telemetry.AIMessagePreview{
 			Role: role, Content: content,
-		}, visible, role == "user", role == "assistant")
+		}, occurrence, visible, role == "user", role == "assistant")
 	case "reasoning":
 		content := codexContentText(payload.Content)
 		if content == "" {
@@ -451,7 +478,7 @@ func parseCodexResponseItem(builder *codexSessionBuilder, raw json.RawMessage) {
 		}
 		builder.add(telemetry.AIMessagePreview{
 			Role: "assistant", Event: "reasoning", Content: content,
-		}, true, false, false)
+		}, occurrence, true, false, false)
 	case "function_call", "custom_tool_call":
 		callID := strings.TrimSpace(payload.CallID)
 		if callID != "" && builder.callIDs[callID] {
@@ -477,7 +504,7 @@ func parseCodexResponseItem(builder *codexSessionBuilder, raw json.RawMessage) {
 			ToolName: name, ToolUseID: callID,
 			ToolCalls:       nonEmptyDeepSeekStrings(name),
 			ToolCallDetails: []telemetry.AIToolCallDetail{call},
-		}, true, false, false)
+		}, occurrence, true, false, false)
 	case "function_call_output", "custom_tool_call_output":
 		callID := strings.TrimSpace(payload.CallID)
 		content := codexContentText(payload.Output)
@@ -488,7 +515,7 @@ func parseCodexResponseItem(builder *codexSessionBuilder, raw json.RawMessage) {
 			Role: "tool", Event: "tool_result", Content: content,
 			ToolName: builder.callNames[callID], ToolUseID: callID,
 			IsError: payload.IsError,
-		}, true, false, false)
+		}, occurrence, true, false, false)
 	}
 }
 

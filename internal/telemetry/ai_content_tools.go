@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+	"unicode/utf8"
 
 	"agentic-agent/internal/sessionproto"
 	"agentic-agent/internal/streamparse"
@@ -48,7 +49,7 @@ func collectMessageToolCallDetails(message map[string]any) []AIToolCallDetail {
 			}
 			call.ID = cleanPreviewText(call.ID, maxAIToolIDChars)
 			call.Name = cleanPreviewText(call.Name, maxAIToolNameChars)
-			call.Arguments = cleanPreviewText(call.Arguments, maxAIToolArgumentsChars)
+			call.Arguments, call.Truncated = cleanToolArguments(call.Arguments)
 			if call.ID == "" && call.Name == "" && call.Arguments == "" {
 				continue
 			}
@@ -156,12 +157,13 @@ func structuredContentBlockMessages(content any, role string) ([]AIMessagePrevie
 			}
 			call.ID = cleanPreviewText(call.ID, maxAIToolIDChars)
 			call.Name = cleanPreviewText(call.Name, maxAIToolNameChars)
-			call.Arguments = cleanPreviewText(call.Arguments, maxAIToolArgumentsChars)
+			call.Arguments, call.Truncated = cleanToolArguments(call.Arguments)
 			result = append(result, AIMessagePreview{
 				Role: "assistant", Event: "tool_use",
 				Content: call.Arguments, ToolName: call.Name, ToolUseID: call.ID,
 				ToolCalls:       nonEmptyStrings(call.Name),
 				ToolCallDetails: []AIToolCallDetail{call},
+				Truncated:       call.Truncated,
 			})
 		case "tool_result", "function_result", "tool_output":
 			flushText()
@@ -222,14 +224,28 @@ func linkAIToolMessageNames(messages []AIMessagePreview) {
 	}
 }
 
+func cleanToolArguments(value string) (string, bool) {
+	cleaned := cleanPreviewText(value, 0)
+	if utf8.RuneCountInString(cleaned) <= maxAIToolArgumentsChars {
+		return cleaned, false
+	}
+	return truncatePreviewRunes(cleaned, maxAIToolArgumentsChars), true
+}
+
 func responseToolMessagesFromBody(body []byte) []AIMessagePreview {
 	hasTools := containsFoldASCII(body, []byte("tool_calls")) ||
 		containsFoldASCII(body, []byte("tool_use")) ||
 		containsFoldASCII(body, []byte(`"function_call"`)) ||
 		containsFoldASCII(body, []byte(`"custom_tool_call"`)) ||
-		containsFoldASCII(body, []byte(`"tool_result"`))
+		containsFoldASCII(body, []byte(`"tool_result"`)) ||
+		containsFoldASCII(body, []byte(`"functionCall"`)) ||
+		containsFoldASCII(body, []byte(`"functionResponse"`))
+	hasReasoning := containsFoldASCII(body, []byte(`"reasoning_content"`)) ||
+		containsFoldASCII(body, []byte(`"reasoning"`)) ||
+		containsFoldASCII(body, []byte(`"thinking"`)) ||
+		containsFoldASCII(body, []byte(`"thought"`))
 	looksLikeSSE := sessionproto.LooksLikeSSE(body)
-	if !hasTools && !looksLikeSSE {
+	if !hasTools && !hasReasoning && !looksLikeSSE {
 		return nil
 	}
 	headers := map[string][]string{}

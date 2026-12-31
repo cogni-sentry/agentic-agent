@@ -18,18 +18,472 @@ import (
 	"testing"
 	"time"
 
+	"agentic-agent/internal/aimatchbridge"
 	"agentic-agent/internal/aitraffic"
 	"agentic-agent/internal/pki"
 	"agentic-agent/internal/protocol"
 	"agentic-agent/internal/telemetry"
 )
 
+func TestLocalMITMWebSocketAuditsOnlyCompleteLogicalRequests(t *testing.T) {
+	request, err := http.NewRequest(
+		http.MethodGet,
+		"https://ws.example.test/socket",
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forwarded := &localMITMForwardContext{
+		flowID: "flow-ws",
+		host:   "ws.example.test",
+		classification: aitraffic.Result{
+			Class:    aitraffic.ClassAI,
+			Provider: "synthetic-provider",
+			Protocol: "websocket",
+		},
+	}
+	proxy := &Proxy{}
+	tracker := newLocalMITMWebSocketAuditTracker()
+	if got := tracker.ObserveRequest(
+		[]byte(`{"type":"input_text.delta","delta":"partial"}`), false,
+	); len(got) != 0 || !tracker.requestPending() ||
+		forwarded.webSocketAuditSequence.Load() != 0 {
+		t.Fatalf("partial request emitted: output=%#v pending=%t", got, tracker.requestPending())
+	}
+	payload := []byte(
+		`{"messages":[{"role":"user","content":"repeat me"}]}`,
+	)
+	var reports []protocol.AIAuditReport
+	for _, requestPayload := range [][]byte{payload, payload} {
+		completed := tracker.ObserveRequest(requestPayload, false)
+		if len(completed) != 1 || tracker.requestPending() {
+			t.Fatalf("complete request aggregation = %#v pending=%t", completed, tracker.requestPending())
+		}
+		reports = append(reports, proxy.localMITMWebSocketAuditReport(
+			request, forwarded, protocol.AIAuditPhaseRequest,
+			completed[0].Body, false,
+		))
+	}
+	seen := make(map[string]bool, len(reports))
+	for index, report := range reports {
+		if report.RequestID == "" ||
+			report.ReportID != report.RequestID+":"+report.Phase {
+			t.Fatalf("report[%d] identity = %#v", index, report)
+		}
+		if report.FlowID != forwarded.flowID ||
+			report.ResponseTruncated ||
+			seen[report.RequestID] || seen[report.ReportID] {
+			t.Fatalf("report[%d] identity is duplicated or inconsistent: %#v", index, report)
+		}
+		seen[report.RequestID] = true
+		seen[report.ReportID] = true
+	}
+	if reports[0].RequestID != "flow-ws:ws:1" ||
+		reports[1].RequestID != "flow-ws:ws:2" {
+		t.Fatalf("sequential identities = %#v", reports)
+	}
+}
+
+type localMITMWebSocketCaptureTransport struct {
+	reports chan protocol.AIAuditReport
+}
+
+func (transport *localMITMWebSocketCaptureTransport) RoundTrip(
+	request *http.Request,
+) (*http.Response, error) {
+	var report protocol.AIAuditReport
+	if err := json.NewDecoder(request.Body).Decode(&report); err != nil {
+		return nil, err
+	}
+	transport.reports <- report
+	body, _ := json.Marshal(protocol.AIAuditDecisionResponse{
+		Decision: protocol.AIAuditDecisionAllow,
+		ReportID: report.ReportID,
+	})
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(bytes.NewReader(body)),
+		Request:    request,
+	}, nil
+}
+
+type localMITMWebSocketFailingWriter struct{}
+
+func (writer localMITMWebSocketFailingWriter) Read([]byte) (int, error) {
+	return 0, io.EOF
+}
+
+func (writer localMITMWebSocketFailingWriter) Write([]byte) (int, error) {
+	return 0, io.ErrClosedPipe
+}
+
+func (writer localMITMWebSocketFailingWriter) Close() error {
+	return nil
+}
+
+func TestLocalMITMWebSocketBufferedReplayFailureReportsMissingResponseGap(
+	t *testing.T,
+) {
+	transport := &localMITMWebSocketCaptureTransport{
+		reports: make(chan protocol.AIAuditReport, 2),
+	}
+	proxy := &Proxy{
+		config:                  Config{},
+		healthURL:               "https://gateway.test/healthz",
+		gatewayForwardTransport: transport,
+	}
+	proxy.SetReady(true)
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"https://ws.example.test/socket",
+		nil,
+	)
+	request.Header.Set(protocol.HeaderChatSessionID, "provider-session-replay")
+	classification := aitraffic.Result{
+		Class:      aitraffic.ClassAI,
+		Confidence: aitraffic.ConfidenceConfirmed,
+		Provider:   "synthetic-provider",
+		Protocol:   "websocket",
+	}
+	forwarded := &localMITMForwardContext{
+		request:          request,
+		flowID:           "flow-ws-replay-failure",
+		host:             "ws.example.test",
+		scheme:           "https",
+		target:           "ws.example.test:443",
+		inspectWebSocket: true,
+		classification:   classification,
+	}
+	client, peer := net.Pipe()
+	defer peer.Close()
+	payload := []byte(`{"messages":[{"role":"user","content":"complete request"}]}`)
+	proxy.migrateLocalMITMWebSocket(
+		context.Background(),
+		client,
+		localMITMWebSocketFailingWriter{},
+		nil,
+		nil,
+		nil,
+		[][]byte{webSocketTestFrame(0x1, true, payload, false)},
+		nil,
+		localMITMConnection{},
+		forwarded,
+		classification,
+		localMITMWebSocketInspection{
+			classification: classification,
+			complete:       true,
+			payload:        payload,
+			fromClient:     true,
+			opcode:         0x1,
+		},
+	)
+
+	reports := make([]protocol.AIAuditReport, 0, 2)
+	deadline := time.After(5 * time.Second)
+	for len(reports) < 2 {
+		select {
+		case report := <-transport.reports:
+			reports = append(reports, report)
+		case <-deadline:
+			t.Fatalf("buffered replay failure reports = %#v", reports)
+		}
+	}
+	if reports[0].Phase != protocol.AIAuditPhaseRequest ||
+		reports[1].Phase != protocol.AIAuditPhaseResponse ||
+		reports[0].RequestID == "" ||
+		reports[0].RequestID != reports[1].RequestID ||
+		!reports[1].ResponseTruncated ||
+		!reports[1].ResponseSemanticIncomplete ||
+		string(reports[1].ResponseBody) != `{"messages":[]}` {
+		t.Fatalf("buffered replay request/gap = %#v", reports)
+	}
+}
+
+func TestLocalMITMWebSocketStreamingResponseEmitsOnlyAfterCompletion(t *testing.T) {
+	forwarded := &localMITMForwardContext{flowID: "flow-ws-stream"}
+	tracker := newLocalMITMWebSocketAuditTracker()
+	frames := []string{
+		`{"type":"response.created","response":{"id":"resp-1","status":"in_progress"}}`,
+		`{"type":"response.output_text.delta","response_id":"resp-1","delta":"server "}`,
+		`{"type":"response.output_text.delta","response_id":"resp-1","delta":"greeting"}`,
+	}
+	for index, frame := range frames {
+		if got := tracker.ObserveResponse([]byte(frame), false); len(got) != 0 {
+			t.Fatalf("frame %d emitted a partial response: %#v", index, got)
+		}
+		if !tracker.responsePending() ||
+			forwarded.webSocketAuditSequence.Load() != 0 {
+			t.Fatalf("frame %d allocated an audit identity before completion", index)
+		}
+	}
+	completed := tracker.ObserveResponse(
+		[]byte(`{"type":"response.completed","response":{"id":"resp-1","status":"completed"}}`),
+		false,
+	)
+	if len(completed) != 1 ||
+		!strings.Contains(string(completed[0].Body), "server greeting") ||
+		tracker.responsePending() ||
+		forwarded.webSocketAuditSequence.Load() != 0 {
+		t.Fatalf("completed response = %#v pending=%t sequence=%d",
+			completed, tracker.responsePending(),
+			forwarded.webSocketAuditSequence.Load())
+	}
+}
+
+func TestLocalMITMWebSocketRequestAndResponseShareLogicalExchangeID(t *testing.T) {
+	request, err := http.NewRequest(
+		http.MethodGet,
+		"https://ws.example.test/socket",
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forwarded := &localMITMForwardContext{
+		flowID: "flow-ws-pair",
+		host:   "ws.example.test",
+		classification: aitraffic.Result{
+			Class:    aitraffic.ClassAI,
+			Provider: "synthetic-provider",
+			Protocol: "websocket",
+		},
+	}
+	tracker := newLocalMITMWebSocketAuditTracker()
+	requests := tracker.ObserveRequest(
+		[]byte(`{"messages":[{"role":"user","content":"hello"}]}`), false,
+	)
+	if len(requests) != 1 {
+		t.Fatalf("requests = %#v", requests)
+	}
+	requestExchangeID := tracker.BindRequest(forwarded, requests[0].RequestID)
+	if !tracker.responsePending() {
+		t.Fatal("complete request without a response did not remain pending")
+	}
+
+	var responses []aimatchbridge.CanonicalWebSocketResponse
+	for _, payload := range []string{
+		`{"type":"response.output_text.delta","response_id":"resp-pair","delta":"hello"}`,
+		`{"type":"response.completed","response":{"id":"resp-pair","status":"completed"}}`,
+	} {
+		responses = append(
+			responses, tracker.ObserveResponse([]byte(payload), false)...,
+		)
+	}
+	if len(responses) != 1 {
+		t.Fatalf("responses = %#v", responses)
+	}
+	responseExchangeID := tracker.BindResponse(
+		forwarded, responses[0].ResponseID,
+	)
+	if requestExchangeID != responseExchangeID ||
+		forwarded.webSocketAuditSequence.Load() != 1 {
+		t.Fatalf(
+			"request/response exchange IDs differ: request=%q response=%q sequence=%d",
+			requestExchangeID, responseExchangeID,
+			forwarded.webSocketAuditSequence.Load(),
+		)
+	}
+	if tracker.responsePending() {
+		t.Fatal("pairing the completed response left an outstanding exchange")
+	}
+	proxy := &Proxy{}
+	requestReport := proxy.localMITMWebSocketAuditReportWithExchangeID(
+		request, forwarded, protocol.AIAuditPhaseRequest,
+		requests[0].Body, false, requestExchangeID,
+	)
+	responseReport := proxy.localMITMWebSocketAuditReportWithExchangeID(
+		request, forwarded, protocol.AIAuditPhaseResponse,
+		responses[0].Body, false, responseExchangeID,
+	)
+	if requestReport.RequestID != responseReport.RequestID ||
+		requestReport.ReportID != requestExchangeID+":request" ||
+		responseReport.ReportID != requestExchangeID+":response" {
+		t.Fatalf(
+			"paired reports request=%#v response=%#v",
+			requestReport, responseReport,
+		)
+	}
+}
+
+func TestLocalMITMWebSocketConcurrentResponsesUseTheirRequestedExchangeID(t *testing.T) {
+	forwarded := &localMITMForwardContext{
+		flowID: "flow-ws-concurrent",
+		host:   "ws.example.test",
+		classification: aitraffic.Result{
+			Class:    aitraffic.ClassAI,
+			Provider: "synthetic-provider",
+			Protocol: "websocket",
+		},
+	}
+	tracker := newLocalMITMWebSocketAuditTracker()
+	requests := []struct {
+		payload string
+		want    string
+	}{
+		{
+			payload: `{"request_id":"req-a","messages":[{"role":"user","content":"a"}]}`,
+			want:    "req-a",
+		},
+		{
+			payload: `{"request_id":"req-b","messages":[{"role":"user","content":"b"}]}`,
+			want:    "req-b",
+		},
+	}
+	for index, request := range requests {
+		completed := tracker.ObserveRequest([]byte(request.payload), false)
+		if len(completed) != 1 || completed[0].RequestID != request.want {
+			t.Fatalf("request[%d] = %#v", index, completed)
+		}
+		tracker.BindRequest(forwarded, completed[0].RequestID)
+	}
+	exchanges := make(map[string]string)
+	for _, responseID := range []string{"req-b", "req-a"} {
+		var responses []aimatchbridge.CanonicalWebSocketResponse
+		for _, payload := range []string{
+			`{"type":"response.output_text.delta","response_id":"` + responseID + `","delta":"answer"}`,
+			`{"type":"response.completed","response":{"id":"` + responseID + `","status":"completed"}}`,
+		} {
+			responses = append(
+				responses, tracker.ObserveResponse([]byte(payload), false)...,
+			)
+		}
+		if len(responses) != 1 {
+			t.Fatalf("response %q = %#v", responseID, responses)
+		}
+		exchanges[responseID] = tracker.BindResponse(
+			forwarded, responses[0].ResponseID,
+		)
+	}
+	if exchanges["req-a"] == exchanges["req-b"] ||
+		exchanges["req-a"] == "" || exchanges["req-b"] == "" ||
+		forwarded.webSocketAuditSequence.Load() != 2 {
+		t.Fatalf("concurrent exchange IDs = %#v sequence=%d",
+			exchanges, forwarded.webSocketAuditSequence.Load())
+	}
+	if tracker.responsePending() {
+		t.Fatal("concurrent responses left pending exchanges")
+	}
+}
+
+func TestLocalMITMWebSocketMissingResponseProducesGapForPendingRequest(t *testing.T) {
+	forwarded := &localMITMForwardContext{flowID: "flow-ws-missing-response"}
+	tracker := newLocalMITMWebSocketAuditTracker()
+	requests := tracker.ObserveRequest(
+		[]byte(`{"messages":[{"role":"user","content":"hello"}]}`),
+		false,
+	)
+	if len(requests) != 1 {
+		t.Fatalf("requests = %#v", requests)
+	}
+	exchangeID := tracker.BindRequest(forwarded, requests[0].RequestID)
+	if exchangeID == "" || !tracker.HasPending() ||
+		!tracker.responsePending() {
+		t.Fatalf("complete request without response pending=%t exchange=%q",
+			tracker.HasPending(), exchangeID)
+	}
+	gaps := tracker.takePendingResponseGaps(forwarded)
+	if len(gaps) != 1 || gaps[0] != exchangeID ||
+		tracker.HasPending() || tracker.responsePending() {
+		t.Fatalf("response gaps = %#v pending=%t exchange=%q",
+			gaps, tracker.HasPending(), exchangeID)
+	}
+}
+
+func TestLocalMITMWebSocketPendingExchangeOverflowBecomesSingleGap(t *testing.T) {
+	forwarded := &localMITMForwardContext{flowID: "flow-ws-pending-overflow"}
+	tracker := newLocalMITMWebSocketAuditTracker()
+	tracker.overflow = true
+	if !tracker.HasPending() || !tracker.responsePending() ||
+		tracker.BindRequest(forwarded, "request-after-overflow") != "" ||
+		tracker.BindResponse(forwarded, "response-after-overflow") != "" {
+		t.Fatalf("overflow tracker pending=%t response=%t",
+			tracker.HasPending(), tracker.responsePending())
+	}
+	gaps := tracker.takePendingResponseGaps(forwarded)
+	if len(gaps) != 1 || gaps[0] == "" ||
+		tracker.HasPending() || tracker.responsePending() {
+		t.Fatalf("overflow gaps = %#v pending=%t response=%t",
+			gaps, tracker.HasPending(), tracker.responsePending())
+	}
+}
+
+func TestLocalMITMWebSocketConcurrentUnknownResponsesAreNotFIFOPaired(t *testing.T) {
+	forwarded := &localMITMForwardContext{flowID: "flow-ws-unknown-responses"}
+	tracker := newLocalMITMWebSocketAuditTracker()
+	firstRequest := tracker.ObserveRequest(
+		[]byte(`{"request_id":"req-a","messages":[{"role":"user","content":"a"}]}`),
+		false,
+	)
+	secondRequest := tracker.ObserveRequest(
+		[]byte(`{"request_id":"req-b","messages":[{"role":"user","content":"b"}]}`),
+		false,
+	)
+	if len(firstRequest) != 1 || len(secondRequest) != 1 {
+		t.Fatalf("requests first=%#v second=%#v", firstRequest, secondRequest)
+	}
+	firstID := tracker.BindRequest(forwarded, firstRequest[0].RequestID)
+	secondID := tracker.BindRequest(forwarded, secondRequest[0].RequestID)
+
+	unpairedIDs := []string{
+		tracker.BindResponse(forwarded, "server-generated-a"),
+		tracker.BindResponse(forwarded, "server-generated-b"),
+	}
+	for _, id := range unpairedIDs {
+		if id != "" {
+			t.Fatalf("ambiguous concurrent response was published: %#v requests=%q,%q",
+				unpairedIDs, firstID, secondID)
+		}
+	}
+	gaps := tracker.takePendingResponseGaps(forwarded)
+	if len(gaps) != 2 || gaps[0] != firstID || gaps[1] != secondID {
+		t.Fatalf("remaining pending requests = %#v want %q,%q",
+			gaps, firstID, secondID)
+	}
+}
+
+func TestLocalMITMWebSocketIncompleteStreamCoverageGapOmitsPartialPayload(t *testing.T) {
+	request, err := http.NewRequest(
+		http.MethodGet,
+		"https://ws.example.test/socket",
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forwarded := &localMITMForwardContext{
+		request: request,
+		flowID:  "flow-ws-incomplete",
+		host:    "ws.example.test",
+		classification: aitraffic.Result{
+			Class:    aitraffic.ClassAI,
+			Provider: "synthetic-provider",
+			Protocol: "websocket",
+		},
+	}
+	report := (&Proxy{}).localMITMWebSocketCoverageGapReport(
+		forwarded, protocol.AIAuditPhaseResponse,
+	)
+	if string(report.ResponseBody) != `{"messages":[]}` ||
+		!report.ResponseTruncated ||
+		!report.ResponseSemanticIncomplete ||
+		strings.Contains(string(report.ResponseBody), "partial") {
+		t.Fatalf("coverage gap report leaked partial payload: %#v", report)
+	}
+}
+
 func TestLocalMITMWebSocketReconstructsAIMessageAndAuditsItLocally(t *testing.T) {
 	authority, err := pki.EnsureLocalAuthority(t.TempDir(), "websocket-e2e")
 	if err != nil {
 		t.Fatal(err)
 	}
-	originResponse := []byte(`{"role":"assistant","content":"server greeting"}`)
+	originResponseFrames := [][]byte{
+		[]byte(`{"type":"response.created","response":{"id":"resp-ws","status":"in_progress"}}`),
+		[]byte(`{"type":"response.output_text.delta","response_id":"resp-ws","item_id":"msg-ws","delta":"server "}`),
+		[]byte(`{"type":"response.output_text.delta","response_id":"resp-ws","item_id":"msg-ws","delta":"greeting"}`),
+		[]byte(`{"type":"response.completed","response":{"id":"resp-ws","status":"completed"}}`),
+	}
 	originMessages := make(chan string, 1)
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(
 		writer http.ResponseWriter,
@@ -60,9 +514,11 @@ func TestLocalMITMWebSocketReconstructsAIMessageAndAuditsItLocally(t *testing.T)
 				continue
 			}
 			originMessages <- string(message)
-			_, _ = connection.Write(
-				webSocketTestFrame(0x1, true, originResponse, false),
-			)
+			for _, responseFrame := range originResponseFrames {
+				_, _ = connection.Write(
+					webSocketTestFrame(0x1, true, responseFrame, false),
+				)
+			}
 		}
 	}))
 	defer origin.Close()
@@ -167,8 +623,10 @@ func TestLocalMITMWebSocketReconstructsAIMessageAndAuditsItLocally(t *testing.T)
 	); err != nil {
 		t.Fatal(err)
 	}
+	var requestReport protocol.AIAuditReport
 	select {
 	case report := <-gatewayReports:
+		requestReport = report
 		if report.Phase != protocol.AIAuditPhaseRequest ||
 			string(report.RequestBody) != string(aiMessage) {
 			t.Fatalf("Gateway audit report = %+v", report)
@@ -184,21 +642,31 @@ func TestLocalMITMWebSocketReconstructsAIMessageAndAuditsItLocally(t *testing.T)
 	case <-time.After(3 * time.Second):
 		t.Fatal("local origin did not receive the AI WebSocket message")
 	}
-	echo, err := aitraffic.ReadWebSocketFrame(clientConnection, 1<<20)
-	if err != nil {
-		t.Fatal(err)
+	for index, expected := range originResponseFrames {
+		frame, err := aitraffic.ReadWebSocketFrame(clientConnection, 1<<20)
+		if err != nil {
+			t.Fatalf("read response frame %d: %v", index, err)
+		}
+		if string(frame.Payload) != string(expected) {
+			t.Fatalf("response frame %d = %q", index, frame.Payload)
+		}
 	}
-	if string(echo.Payload) != string(originResponse) {
-		t.Fatalf("echo = %q", echo.Payload)
-	}
+	var responseReport protocol.AIAuditReport
 	select {
 	case report := <-gatewayReports:
+		responseReport = report
 		if report.Phase != protocol.AIAuditPhaseResponse ||
-			!strings.Contains(string(report.ResponseBody), "server greeting") {
+			!strings.Contains(string(report.ResponseBody), "server greeting") ||
+			report.ResponseSemanticIncomplete {
 			t.Fatalf("Gateway response audit report = %+v", report)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Gateway did not receive the WebSocket response audit report")
+	}
+	select {
+	case report := <-gatewayReports:
+		t.Fatalf("streaming response emitted more than one audit report: %+v", report)
+	case <-time.After(250 * time.Millisecond):
 	}
 	sessions := store.QuerySessions(telemetry.SessionQuery{PageSize: 100}).Items
 	var session *telemetry.Session
@@ -214,11 +682,27 @@ func TestLocalMITMWebSocketReconstructsAIMessageAndAuditsItLocally(t *testing.T)
 	}
 	if session.Route != "local_ai_gateway" ||
 		session.LocalRoute != "local_ai_gateway" ||
+		session.ChatSessionID == "" ||
 		session.AIContent == nil ||
 		session.AIContent.Model != "deepseek-chat" ||
 		!strings.Contains(session.AIContent.RequestPreview, "hello") ||
 		session.AIContent.RequestStructure == nil {
 		t.Fatalf("migrated WebSocket AI session = %#v", session)
+	}
+	if requestReport.ChatSessionID != session.ChatSessionID ||
+		responseReport.ChatSessionID != session.ChatSessionID {
+		t.Fatalf(
+			"WebSocket session identity request=%q response=%q stored=%q",
+			requestReport.ChatSessionID,
+			responseReport.ChatSessionID,
+			session.ChatSessionID,
+		)
+	}
+	if requestReport.RequestID != responseReport.RequestID {
+		t.Fatalf(
+			"WebSocket request/response were not paired: request=%q response=%q",
+			requestReport.RequestID, responseReport.RequestID,
+		)
 	}
 }
 

@@ -77,7 +77,10 @@ func TestLocalConversationFeedsMitmSecurityAndPlatformAudit(t *testing.T) {
 	if first[0].AIProvider != "workbuddy" ||
 		first[0].AIProtocol != "local-workbuddy" ||
 		first[0].TargetScheme != "local" ||
-		first[0].TargetHost != "www.workbuddy.cn" {
+		first[0].TargetHost != "www.workbuddy.cn" ||
+		first[0].CaptureSource != telemetry.CaptureSourceLocalHistory ||
+		first[0].ProviderSessionID != snapshot.SessionID ||
+		first[0].ObservedAt.IsZero() {
 		t.Fatalf("report source metadata = %+v", first[0])
 	}
 	mu.Lock()
@@ -138,6 +141,37 @@ func TestLocalConversationFeedsMitmSecurityAndPlatformAudit(t *testing.T) {
 		second[0].RequestID == first[0].RequestID ||
 		second[0].ChatSessionID != first[0].ChatSessionID {
 		t.Fatalf("updated exchange identity = %+v", second[0])
+	}
+}
+
+func TestLocalConversationSyntheticReportPreservesMessageSemantics(t *testing.T) {
+	body, err := marshalLocalConversationBody("local-model", []telemetry.AIMessagePreview{
+		{Role: "assistant", Event: "reasoning", Content: "private reasoning"},
+		{Role: "assistant", Event: "tool_use", ToolName: "exec_command",
+			ToolUseID: "call-1", ToolCallDetails: []telemetry.AIToolCallDetail{{
+				ID: "call-1", Name: "exec_command", Arguments: `{"cmd":"pwd"}`,
+			}}},
+		{Role: "tool", Event: "tool_result", ToolName: "exec_command",
+			ToolUseID: "call-1", IsError: true, Content: "failed", Truncated: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded localConversationRequestBody
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Messages) != 3 ||
+		decoded.Messages[0].Event != "reasoning" ||
+		decoded.Messages[1].Event != "tool_use" ||
+		len(decoded.Messages[1].ToolCalls) != 1 ||
+		decoded.Messages[1].ToolCalls[0].ID != "call-1" ||
+		decoded.Messages[2].Event != "tool_result" ||
+		decoded.Messages[2].ToolCallID != "call-1" ||
+		decoded.Messages[2].ToolName != "exec_command" ||
+		!decoded.Messages[2].IsError ||
+		!decoded.Messages[2].Truncated {
+		t.Fatalf("synthetic semantic report = %#v", decoded.Messages)
 	}
 }
 

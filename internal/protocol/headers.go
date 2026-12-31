@@ -3,6 +3,7 @@ package protocol
 const (
 	CaptureModeManagedProxyFull = "managed_proxy_full"
 	CaptureModeNetworkSample    = "network_sample"
+	CaptureModeLocalHistory     = "local_history"
 
 	// NetworkWideAppID identifies traffic admitted by network-wide capture
 	// rather than by a per-application selection.

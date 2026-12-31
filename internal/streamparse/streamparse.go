@@ -6,6 +6,7 @@ import (
 	"compress/flate"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"sort"
@@ -18,10 +19,10 @@ import (
 	"agentic-agent/internal/sessionproto"
 )
 
-// Complete AI captures are bounded by capture storage and quotas, not by the
-// former inspection frame budget. A fixed parser limit would turn a complete
-// stream into a partial audit.
-const maxDecodedFrameBytes = 1<<63 - 1
+// Inline protocol messages are bounded before reaching the parser, and
+// compressed WebSocket frames must obey the same hard decoded-size limit so a
+// small permessage-deflate payload cannot expand without bound in memory.
+const maxDecodedFrameBytes = 16 << 20
 
 type Message struct {
 	Direction string `json:"direction"`
@@ -34,6 +35,7 @@ type Message struct {
 	ToolName  string `json:"tool_name,omitempty"`
 	ToolUseID string `json:"tool_use_id,omitempty"`
 	IsError   bool   `json:"is_error,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 type Result struct {
@@ -144,7 +146,7 @@ func usageFromPayloads(requestBody []byte, responseBody []byte, messages []Messa
 	applyUsageFromJSON(requestBody, &usage, false)
 	applyUsageFromJSON(responseBody, &usage, true)
 	if sessionproto.LooksLikeSSE(responseBody) {
-		for _, event := range sessionproto.ParseSSEEvents(responseBody) {
+		for _, event := range sessionproto.ParseSSEEvents(normalizeSSEBody(responseBody)) {
 			data := strings.TrimSpace(event.Data)
 			if data == "" || data == "[DONE]" {
 				continue
@@ -410,6 +412,7 @@ func analyzeSSE(requestBody, responseBody []byte) Result {
 	toolUses := make(map[int64]*sseToolUseState)
 	openAIToolUses := make(map[int64]*sseToolUseState)
 	responsesToolUses := make(map[int64]*sseToolUseState)
+	responseBody = normalizeSSEBody(responseBody)
 	scanner := bufio.NewScanner(bytes.NewReader(responseBody))
 	scanner.Buffer(make([]byte, 64<<10), maxDecodedFrameBytes)
 	eventName := "message"
@@ -498,20 +501,46 @@ func analyzeSSE(requestBody, responseBody []byte) Result {
 			eventName = "message"
 			return
 		}
-		text := sseEventText(eventName, data)
-		if text != "" {
-			role := sseRole(eventName, data)
-			result.Messages = append(result.Messages, Message{
-				Direction: "response",
-				Role:      role,
-				Kind:      "sse",
-				Event:     eventName,
-				Text:      text,
-				Bytes:     len(data),
-			})
-			if role == "assistant" {
-				result.Response = mergeAssistantStreamText(result.Response, text, false)
+		messages := sseEventMessages(eventName, data)
+		finalResponsesSnapshot := isFinalResponsesSnapshotEvent(eventName, event)
+		if finalResponsesSnapshot && len(messages) > 0 {
+			// response.completed/done is the authoritative final output for
+			// each text family it contains. Replace only the families present
+			// in the snapshot so a provider that omits reasoning from its final
+			// envelope does not erase the streamed reasoning item.
+			replaceReasoning, replaceVisible := false, false
+			for _, message := range messages {
+				if sseMessageIsReasoning(message) {
+					replaceReasoning = true
+				} else if strings.EqualFold(message.Role, "assistant") {
+					replaceVisible = true
+				}
 			}
+			kept := result.Messages[:0]
+			for _, message := range result.Messages {
+				if message.Direction == "response" &&
+					strings.EqualFold(message.Role, "assistant") &&
+					strings.EqualFold(message.Kind, "sse") {
+					if (sseMessageIsReasoning(message) && replaceReasoning) ||
+						(!sseMessageIsReasoning(message) && replaceVisible) {
+						continue
+					}
+				}
+				kept = append(kept, message)
+			}
+			result.Messages = kept
+		}
+		for _, message := range messages {
+			result.Messages = append(result.Messages, message)
+			if !finalResponsesSnapshot &&
+				message.Role == "assistant" && !sseMessageIsReasoning(message) {
+				result.Response = mergeAssistantStreamText(
+					result.Response, message.Text, sseMessageIsSnapshot(message),
+				)
+			}
+		}
+		if finalResponsesSnapshot {
+			result.Response = joinRoleText(result.Messages, "assistant")
 		}
 		dataLines = nil
 		eventName = "message"
@@ -560,6 +589,12 @@ func analyzeSSE(requestBody, responseBody []byte) Result {
 		result.Response = joinRoleText(result.Messages, "assistant")
 	}
 	return result
+}
+
+func normalizeSSEBody(body []byte) []byte {
+	body = bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
+	body = bytes.ReplaceAll(body, []byte("\r\n"), []byte("\n"))
+	return bytes.ReplaceAll(body, []byte("\r"), []byte("\n"))
 }
 
 func sseCompletionEvent(eventName, data string) string {
@@ -789,6 +824,19 @@ func appendSSEToolUse(result *Result, state *sseToolUseState) {
 		return
 	}
 	text := prettyToolInput(state.inputJSON.String())
+	for _, existing := range result.Messages {
+		if existing.Role != "tool" ||
+			!strings.EqualFold(existing.Event, "tool_use") {
+			continue
+		}
+		if state.id != "" && existing.ToolUseID == state.id {
+			return
+		}
+		if state.id == "" &&
+			existing.ToolName == state.name && existing.Text == text {
+			return
+		}
+	}
 	result.Messages = append(result.Messages, Message{
 		Direction: "response",
 		Role:      "tool",
@@ -805,80 +853,214 @@ func appendSSEToolUse(result *Result, state *sseToolUseState) {
 	result.Response += text
 }
 
-func sseEventText(eventName, data string) string {
-	if strings.TrimSpace(data) == "[DONE]" {
-		return ""
+func sseEventMessages(eventName, data string) []Message {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" || trimmed == "[DONE]" {
+		return nil
+	}
+	message := func(role, event, text string) Message {
+		return Message{
+			Direction: "response",
+			Role:      role,
+			Kind:      "sse",
+			Event:     event,
+			Text:      boundedTextFragment(text),
+			Bytes:     len(data),
+		}
+	}
+	reasoning := func(event, text string) Message {
+		return message("assistant", event, text)
+	}
+	visible := func(event, text string) Message {
+		return message("assistant", event, text)
 	}
 	var event map[string]any
 	if json.Unmarshal([]byte(data), &event) != nil {
-		return boundedText(data)
+		return []Message{visible(eventName, boundedText(data))}
 	}
-	eventType := strings.ToLower(stringValue(event["type"]))
+	eventType := strings.ToLower(strings.TrimSpace(stringValue(event["type"])))
+	if eventType == "" && strings.HasPrefix(strings.ToLower(eventName), "response.") {
+		eventType = strings.ToLower(strings.TrimSpace(eventName))
+	}
 	switch eventType {
 	case "response.output_text.delta", "response.refusal.delta":
-		return boundedTextFragment(stringValue(event["delta"]))
-	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
-		return boundedTextFragment(stringValue(event["delta"]))
+		return nonEmptySSEMessages(visible(eventType, stringValue(event["delta"])))
 	case "response.output_text.done", "response.refusal.done":
-		return boundedTextFragment(firstNonEmptyValue(event["text"], event["refusal"]))
+		return nonEmptySSEMessages(visible(
+			eventType, firstNonEmptyValue(event["text"], event["refusal"]),
+		))
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+		return nonEmptySSEMessages(reasoning(eventType, stringValue(event["delta"])))
+	case "response.reasoning_summary_text.done", "response.reasoning_text.done":
+		return nonEmptySSEMessages(reasoning(
+			eventType, firstNonEmptyValue(event["text"], event["delta"]),
+		))
 	case "response.completed", "response.done":
-		if text := responsesResponseSnapshotText(event); text != "" {
-			return text
-		}
+		return responsesResponseSnapshotMessages(event, eventType, visible, reasoning)
 	}
-	var choiceText strings.Builder
-	for _, choice := range openAIChoices(event) {
-		for _, key := range []string{"delta", "message"} {
-			container, ok := choice[key].(map[string]any)
-			if !ok {
-				continue
+
+	choices := openAIChoices(event)
+	if len(choices) > 0 {
+		var messages []Message
+		for _, choice := range choices {
+			for _, key := range []string{"delta", "message"} {
+				container, ok := choice[key].(map[string]any)
+				if !ok {
+					continue
+				}
+				reasoningText := sseFragmentText(container["reasoning_content"])
+				if reasoningText == "" {
+					reasoningText = sseFragmentText(container["reasoning"])
+				}
+				if reasoningText != "" {
+					messages = append(messages, reasoning("reasoning", reasoningText))
+				}
+				if text := sseFragmentText(container["content"]); text != "" {
+					messages = append(messages, visible("message", text))
+				}
 			}
-			appendText(&choiceText, stringValue(container["content"]))
-			appendText(&choiceText, stringValue(container["reasoning_content"]))
-			appendText(&choiceText, stringValue(container["reasoning"]))
+			if text := stringValue(choice["text"]); strings.TrimSpace(text) != "" {
+				messages = append(messages, visible("message", text))
+			}
 		}
-		appendText(&choiceText, stringValue(choice["text"]))
+		return messages
 	}
-	if choiceText.Len() > 0 {
-		return boundedTextFragment(choiceText.String())
+
+	if messages, handled := geminiSSEMessages(event); handled {
+		return messages
 	}
-	if text := geminiSSEText(event); text != "" {
-		return text
-	}
+
 	switch strings.ToUpper(eventName) {
 	case "FULL_MSG_NOTIFY", "SSE_ACK", "SSE_HEARTBEAT", "SSE_REPLY_END":
-		return ""
+		return nil
 	case "STREAM_MSG_NOTIFY", "STREAM_CHUNK", "CHUNK_DELTA":
-		return boundedText(doubaoSSEText(event))
+		return nonEmptySSEMessages(visible(eventName, doubaoSSEText(event)))
 	}
-	var text strings.Builder
-	appendText(&text, deepseekSSEText(event))
-	appendText(&text, nestedString(event, "delta", "text"))
-	appendText(&text, nestedString(event, "delta", "thinking"))
-	appendText(&text, nestedString(event, "content_block", "text"))
-	appendText(&text, nestedString(event, "content_block", "thinking"))
-	appendText(&text, nestedString(event, "delta", "content"))
-	appendText(&text, nestedString(event, "message", "content"))
-	return boundedTextFragment(text.String())
+
+	var messages []Message
+	if text := deepseekSSEText(event); text != "" {
+		messages = append(messages, visible(eventName, text))
+	}
+	if delta, ok := event["delta"].(map[string]any); ok {
+		if text := sseFragmentText(firstNonNilValue(delta["thinking"], delta["reasoning"])); text != "" {
+			messages = append(messages, reasoning("reasoning", text))
+		}
+		if text := sseFragmentText(delta["text"]); text != "" {
+			messages = append(messages, visible(eventName, text))
+		}
+		if text := sseFragmentText(delta["content"]); text != "" {
+			messages = append(messages, visible(eventName, text))
+		}
+	}
+	if block, ok := event["content_block"].(map[string]any); ok {
+		blockType := strings.ToLower(strings.TrimSpace(stringValue(block["type"])))
+		if blockType == "thinking" || blockType == "reasoning" {
+			if text := fullContentText(firstNonNilValue(
+				block["thinking"], block["reasoning"], block["text"],
+			)); text != "" {
+				messages = append(messages, reasoning("reasoning", text))
+			}
+		} else if text := fullContentText(block["text"]); text != "" {
+			messages = append(messages, visible(eventName, text))
+		}
+	}
+	if text := nestedString(event, "message", "content"); text != "" {
+		messages = append(messages, visible(eventName, text))
+	}
+	return messages
 }
 
-func responsesResponseSnapshotText(event map[string]any) string {
+func sseFragmentText(value any) string {
+	if text, ok := value.(string); ok {
+		return text
+	}
+	return fullContentText(value)
+}
+
+func firstNonNilValue(values ...any) any {
+	for _, value := range values {
+		if value != nil {
+			return value
+		}
+	}
+	return nil
+}
+
+func nonEmptySSEMessages(messages ...Message) []Message {
+	result := make([]Message, 0, len(messages))
+	for _, message := range messages {
+		if message.Text != "" {
+			result = append(result, message)
+		}
+	}
+	return result
+}
+
+func isFinalResponsesSnapshotEvent(
+	eventName string,
+	event map[string]any,
+) bool {
+	eventType := ""
+	if event != nil {
+		eventType = strings.ToLower(strings.TrimSpace(stringValue(event["type"])))
+	}
+	if eventType == "" {
+		eventType = strings.ToLower(strings.TrimSpace(eventName))
+	}
+	return eventType == "response.completed" || eventType == "response.done"
+}
+
+func sseMessageIsReasoning(message Message) bool {
+	event := strings.ToLower(strings.TrimSpace(message.Event))
+	return event == "reasoning" || event == "thinking" ||
+		strings.Contains(event, "reasoning")
+}
+
+func sseMessageIsSnapshot(message Message) bool {
+	switch strings.ToLower(strings.TrimSpace(message.Event)) {
+	case "response.completed", "response.done",
+		"response.output_text.done", "response.refusal.done":
+		return true
+	default:
+		return false
+	}
+}
+
+func responsesResponseSnapshotMessages(
+	event map[string]any,
+	eventType string,
+	visible func(string, string) Message,
+	reasoning func(string, string) Message,
+) []Message {
 	response, ok := event["response"].(map[string]any)
 	if !ok {
-		return ""
+		return nil
 	}
 	output, ok := response["output"].([]any)
 	if !ok {
-		return ""
+		return nil
 	}
-	var text strings.Builder
+	result := make([]Message, 0, len(output))
 	for _, rawItem := range output {
 		item, ok := rawItem.(map[string]any)
 		if !ok {
 			continue
 		}
 		switch strings.ToLower(stringValue(item["type"])) {
+		case "reasoning":
+			var text strings.Builder
+			for _, key := range []string{"summary", "content", "reasoning", "text"} {
+				if value := fullContentText(item[key]); value != "" {
+					appendText(&text, value)
+				}
+			}
+			if snapshot := boundedTextFragment(text.String()); snapshot != "" {
+				result = append(result, reasoning(
+					"response.reasoning_text.done", snapshot,
+				))
+			}
 		case "message":
+			var text strings.Builder
 			blocks, _ := item["content"].([]any)
 			for _, rawBlock := range blocks {
 				block, ok := rawBlock.(map[string]any)
@@ -887,25 +1069,29 @@ func responsesResponseSnapshotText(event map[string]any) string {
 				}
 				appendText(&text, firstNonEmptyValue(block["text"], block["refusal"]))
 			}
-		case "reasoning":
-			summaries, _ := item["summary"].([]any)
-			for _, rawSummary := range summaries {
-				summary, ok := rawSummary.(map[string]any)
-				if ok {
-					appendText(&text, stringValue(summary["text"]))
-				}
+			if snapshot := boundedTextFragment(text.String()); snapshot != "" {
+				result = append(result, visible(eventType, snapshot))
 			}
+		case "function_call", "custom_tool_call":
+			arguments := firstNonEmptyValue(item["arguments"], item["input"])
+			text := prettyToolInput(fullJSONText(arguments))
+			result = append(result, Message{
+				Direction: "response", Role: "tool", Kind: "sse",
+				Event: "tool_use", Text: text, Bytes: len(text),
+				ToolName:  firstNonEmptyValue(item["name"]),
+				ToolUseID: firstNonEmptyValue(item["call_id"], item["id"]),
+			})
 		}
 	}
-	return boundedTextFragment(text.String())
+	return result
 }
 
-func geminiSSEText(event map[string]any) string {
+func geminiSSEMessages(event map[string]any) ([]Message, bool) {
 	candidates, ok := event["candidates"].([]any)
 	if !ok {
-		return ""
+		return nil, false
 	}
-	var text strings.Builder
+	var messages []Message
 	for _, child := range candidates {
 		candidate, ok := child.(map[string]any)
 		if !ok {
@@ -915,25 +1101,108 @@ func geminiSSEText(event map[string]any) string {
 		if !ok {
 			continue
 		}
-		appendText(&text, geminiPartsText(content["parts"]))
+		parts, _ := content["parts"].([]any)
+		role := normalizeRole(stringValue(content["role"]))
+		if role == "" {
+			role = "assistant"
+		}
+		for _, rawPart := range parts {
+			part, ok := rawPart.(map[string]any)
+			if !ok {
+				continue
+			}
+			if message, ok := geminiPartMessage(part, "response", "sse", role); ok {
+				message.Bytes = len(geminiTraceValue(part))
+				messages = append(messages, message)
+			}
+		}
 	}
-	return boundedTextFragment(text.String())
+	return messages, true
 }
 
-func geminiPartsText(value any) string {
-	parts, ok := value.([]any)
-	if !ok {
+func geminiTraceValue(value map[string]any) string {
+	encoded, err := json.Marshal(value)
+	if err != nil {
 		return ""
 	}
-	var text strings.Builder
-	for _, child := range parts {
-		part, ok := child.(map[string]any)
-		if !ok {
-			continue
-		}
-		appendText(&text, stringValue(part["text"]))
+	return string(encoded)
+}
+
+func geminiPartMessage(
+	part map[string]any,
+	direction, kind, defaultRole string,
+) (Message, bool) {
+	if raw, exists := part["functionCall"]; exists {
+		call, _ := raw.(map[string]any)
+		text := prettyToolInput(fullJSONText(firstNonNilValue(
+			call["args"], call["arguments"], part["args"], part["arguments"],
+		)))
+		return Message{
+			Direction: direction, Role: "tool", Kind: kind,
+			Event: "tool_use", Text: text, Bytes: len(text),
+			ToolName:  firstNonEmptyValue(call["name"], part["name"]),
+			ToolUseID: firstNonEmptyValue(call["id"], part["id"], call["call_id"]),
+		}, true
 	}
-	return text.String()
+	if raw, exists := part["function_call"]; exists {
+		call, _ := raw.(map[string]any)
+		text := prettyToolInput(fullJSONText(firstNonNilValue(
+			call["args"], call["arguments"], part["args"], part["arguments"],
+		)))
+		return Message{
+			Direction: direction, Role: "tool", Kind: kind,
+			Event: "tool_use", Text: text, Bytes: len(text),
+			ToolName:  firstNonEmptyValue(call["name"], part["name"]),
+			ToolUseID: firstNonEmptyValue(call["id"], part["id"], call["call_id"]),
+		}, true
+	}
+	if raw, exists := part["functionResponse"]; exists {
+		response, _ := raw.(map[string]any)
+		text := prettyToolInput(fullJSONText(firstNonNilValue(
+			response["response"], response["result"], part["response"], part["result"],
+		)))
+		return Message{
+			Direction: direction, Role: "tool", Kind: kind,
+			Event: "tool_result", Text: text, Bytes: len(text),
+			ToolName:  firstNonEmptyValue(response["name"], part["name"]),
+			ToolUseID: firstNonEmptyValue(response["id"], part["id"], response["call_id"]),
+			IsError:   boolValue(response["is_error"]),
+		}, true
+	}
+	if raw, exists := part["function_response"]; exists {
+		response, _ := raw.(map[string]any)
+		text := prettyToolInput(fullJSONText(firstNonNilValue(
+			response["response"], response["result"], part["response"], part["result"],
+		)))
+		return Message{
+			Direction: direction, Role: "tool", Kind: kind,
+			Event: "tool_result", Text: text, Bytes: len(text),
+			ToolName:  firstNonEmptyValue(response["name"], part["name"]),
+			ToolUseID: firstNonEmptyValue(response["id"], part["id"], response["call_id"]),
+			IsError:   boolValue(response["is_error"]),
+		}, true
+	}
+	partType := strings.ToLower(strings.TrimSpace(stringValue(part["type"])))
+	if boolValue(part["thought"]) || partType == "thinking" || partType == "reasoning" {
+		text := fullContentText(firstNonNilValue(
+			part["thinking"], part["reasoning"], part["text"],
+		))
+		if text == "" {
+			return Message{}, false
+		}
+		return Message{
+			Direction: direction, Role: "assistant", Kind: kind,
+			Event: "reasoning", Text: text, Bytes: len(text),
+		}, true
+	}
+	text := sseFragmentText(firstNonNilValue(part["text"], part["content"]))
+	if text == "" {
+		return Message{}, false
+	}
+	return Message{
+		Direction: direction, Role: defaultRole, Kind: kind,
+		Event: "message", Text: text, Bytes: len(text),
+	}, true
 }
 
 func doubaoFullMessageText(event map[string]any) string {
@@ -1514,7 +1783,7 @@ func conversationFromJSON(body []byte, direction, kind string) []Message {
 	}
 	var result []Message
 	collectConversation(value, direction, kind, &result, 0)
-	return deduplicateMessages(result)
+	return result
 }
 
 func collectConversation(value any, direction, kind string, result *[]Message, depth int) {
@@ -1551,6 +1820,18 @@ func collectConversation(value any, direction, kind string, result *[]Message, d
 					Bytes:     len(text),
 				})
 			}
+		}
+	}
+	if child, ok := typed["instructions"]; ok {
+		if text := fullContentText(child); text != "" {
+			*result = append(*result, Message{
+				Direction: direction,
+				Role:      "system",
+				Kind:      kind,
+				Event:     "instructions",
+				Text:      text,
+				Bytes:     len(text),
+			})
 		}
 	}
 	for _, key := range []string{"messages", "input", "contents"} {
@@ -1689,10 +1970,20 @@ func appendConversationList(messages []any, direction, kind string, result *[]Me
 
 func appendConversationMessage(message map[string]any, direction, kind string, result *[]Message) {
 	role := normalizeRole(stringValue(message["role"]))
-	if text := fullContentText(message["reasoning_content"]); text != "" {
+	explicitEvent := strings.ToLower(strings.TrimSpace(stringValue(message["event"])))
+	truncated := boolValue(message["truncated"])
+	reasoningText := fullContentText(message["reasoning_content"])
+	if reasoningText == "" {
+		reasoningText = fullContentText(message["reasoning"])
+	}
+	if reasoningText == "" && explicitEvent == "reasoning" {
+		reasoningText = fullContentText(message["content"])
+	}
+	if reasoningText != "" {
 		*result = append(*result, Message{
 			Direction: direction, Role: "assistant", Kind: kind,
-			Event: "reasoning", Text: text, Bytes: len(text),
+			Event: "reasoning", Text: reasoningText, Bytes: len(reasoningText),
+			Truncated: truncated,
 		})
 	}
 	var toolCalls []Message
@@ -1709,6 +2000,7 @@ func appendConversationMessage(message map[string]any, direction, kind string, r
 				Event: "tool_use", Text: text, Bytes: len(text),
 				ToolName:  stringValue(function["name"]),
 				ToolUseID: stringValue(call["id"]),
+				Truncated: truncated,
 			})
 		}
 	}
@@ -1717,12 +2009,13 @@ func appendConversationMessage(message map[string]any, direction, kind string, r
 		toolCalls = append(toolCalls, Message{
 			Direction: direction, Role: "tool", Kind: kind,
 			Event: "tool_use", Text: text, Bytes: len(text),
-			ToolName: stringValue(function["name"]),
+			ToolName: stringValue(function["name"]), Truncated: truncated,
 		})
 	}
 	content := message["content"]
 	if role == "tool" {
-		if toolCallID := strings.TrimSpace(stringValue(message["tool_call_id"])); toolCallID != "" {
+		toolCallID := strings.TrimSpace(stringValue(message["tool_call_id"]))
+		if toolCallID != "" || explicitEvent == "tool_result" {
 			if text := fullContentText(content); text != "" {
 				*result = append(*result, Message{
 					Direction: direction,
@@ -1731,8 +2024,12 @@ func appendConversationMessage(message map[string]any, direction, kind string, r
 					Event:     "tool_result",
 					Text:      text,
 					Bytes:     len(text),
+					ToolName: firstNonEmptyValue(
+						message["tool_name"], message["name"],
+					),
 					ToolUseID: toolCallID,
 					IsError:   boolValue(message["is_error"]),
+					Truncated: truncated,
 				})
 			}
 			return
@@ -1747,16 +2044,25 @@ func appendConversationMessage(message map[string]any, direction, kind string, r
 	if role == "" {
 		role = "user"
 	}
+	if explicitEvent == "reasoning" {
+		*result = append(*result, toolCalls...)
+		return
+	}
 	blocks, ok := content.([]any)
 	if !ok {
 		if text := fullContentText(content); text != "" {
+			event := "message"
+			if explicitEvent != "" {
+				event = explicitEvent
+			}
 			*result = append(*result, Message{
 				Direction: direction,
 				Role:      role,
 				Kind:      kind,
-				Event:     "message",
+				Event:     event,
 				Text:      text,
 				Bytes:     len(text),
+				Truncated: truncated,
 			})
 		}
 		*result = append(*result, toolCalls...)
@@ -1780,6 +2086,7 @@ func appendConversationMessage(message map[string]any, direction, kind string, r
 			Event:     "message",
 			Text:      text,
 			Bytes:     len(text),
+			Truncated: truncated,
 		})
 	}
 	for _, item := range blocks {
@@ -1787,7 +2094,84 @@ func appendConversationMessage(message map[string]any, direction, kind string, r
 		if !ok {
 			continue
 		}
+		if functionCall, ok := block["functionCall"].(map[string]any); ok {
+			flushText()
+			text := prettyToolInput(fullJSONText(firstNonNilValue(
+				functionCall["args"], functionCall["arguments"],
+			)))
+			*result = append(*result, Message{
+				Direction: direction, Role: "tool", Kind: kind,
+				Event: "tool_use", Text: text, Bytes: len(text),
+				ToolName:  firstNonEmptyValue(functionCall["name"], block["name"]),
+				ToolUseID: firstNonEmptyValue(functionCall["id"], block["id"]),
+				Truncated: truncated,
+			})
+			continue
+		}
+		if functionCall, ok := block["function_call"].(map[string]any); ok {
+			flushText()
+			text := prettyToolInput(fullJSONText(firstNonNilValue(
+				functionCall["args"], functionCall["arguments"],
+				block["args"], block["arguments"],
+			)))
+			*result = append(*result, Message{
+				Direction: direction, Role: "tool", Kind: kind,
+				Event: "tool_use", Text: text, Bytes: len(text),
+				ToolName: firstNonEmptyValue(functionCall["name"], block["name"]),
+				ToolUseID: firstNonEmptyValue(
+					functionCall["id"], block["id"], block["call_id"],
+				),
+				Truncated: truncated,
+			})
+			continue
+		}
+		if functionResponse, ok := block["functionResponse"].(map[string]any); ok {
+			flushText()
+			text := prettyToolInput(fullJSONText(firstNonNilValue(
+				functionResponse["response"], functionResponse["result"],
+			)))
+			*result = append(*result, Message{
+				Direction: direction, Role: "tool", Kind: kind,
+				Event: "tool_result", Text: text, Bytes: len(text),
+				ToolName:  firstNonEmptyValue(functionResponse["name"], block["name"]),
+				ToolUseID: firstNonEmptyValue(functionResponse["id"], block["id"]),
+				IsError:   boolValue(functionResponse["is_error"]),
+				Truncated: truncated,
+			})
+			continue
+		}
+		if functionResponse, ok := block["function_response"].(map[string]any); ok {
+			flushText()
+			text := prettyToolInput(fullJSONText(firstNonNilValue(
+				functionResponse["response"], functionResponse["result"],
+			)))
+			*result = append(*result, Message{
+				Direction: direction, Role: "tool", Kind: kind,
+				Event: "tool_result", Text: text, Bytes: len(text),
+				ToolName: firstNonEmptyValue(functionResponse["name"], block["name"]),
+				ToolUseID: firstNonEmptyValue(
+					functionResponse["id"], block["id"], functionResponse["call_id"],
+				),
+				IsError:   boolValue(functionResponse["is_error"]),
+				Truncated: truncated,
+			})
+			continue
+		}
 		blockType := strings.ToLower(stringValue(block["type"]))
+		if boolValue(block["thought"]) || blockType == "thinking" || blockType == "reasoning" {
+			flushText()
+			text := fullContentText(firstNonNilValue(
+				block["thinking"], block["reasoning"], block["text"], block["content"],
+			))
+			if text != "" {
+				*result = append(*result, Message{
+					Direction: direction, Role: "assistant", Kind: kind,
+					Event: "reasoning", Text: text, Bytes: len(text),
+					Truncated: truncated,
+				})
+			}
+			continue
+		}
 		switch blockType {
 		case "tool_use":
 			flushText()
@@ -1801,6 +2185,7 @@ func appendConversationMessage(message map[string]any, direction, kind string, r
 				Bytes:     len(text),
 				ToolName:  stringValue(block["name"]),
 				ToolUseID: stringValue(block["id"]),
+				Truncated: truncated,
 			})
 		case "tool_result":
 			flushText()
@@ -1817,6 +2202,7 @@ func appendConversationMessage(message map[string]any, direction, kind string, r
 				Bytes:     len(text),
 				ToolUseID: stringValue(block["tool_use_id"]),
 				IsError:   boolValue(block["is_error"]),
+				Truncated: truncated,
 			})
 		case "function_result":
 			flushText()
@@ -1828,10 +2214,17 @@ func appendConversationMessage(message map[string]any, direction, kind string, r
 					Event:     "function_result",
 					Text:      text,
 					Bytes:     len(text),
+					Truncated: truncated,
 				})
 			}
-		default:
+		case "text", "input_text", "output_text", "":
 			if text := fullContentText(block); text != "" {
+				textParts = append(textParts, text)
+			}
+		default:
+			if text := fullContentText(firstNonNilValue(
+				block["text"], block["content"],
+			)); text != "" {
 				textParts = append(textParts, text)
 			}
 		}
@@ -1950,7 +2343,7 @@ func joinRoleText(messages []Message, role string) string {
 	var parts []string
 	previous := ""
 	for _, message := range messages {
-		if message.Role != role {
+		if message.Role != role || sseMessageIsReasoning(message) {
 			continue
 		}
 		text := message.Text
@@ -2156,7 +2549,14 @@ func inflatePayload(payload []byte) ([]byte, error) {
 	compressed = append(compressed, 0x00, 0x00, 0xff, 0xff)
 	reader := flate.NewReader(bytes.NewReader(compressed))
 	defer reader.Close()
-	return io.ReadAll(io.LimitReader(reader, maxDecodedFrameBytes))
+	decoded, err := io.ReadAll(io.LimitReader(reader, maxDecodedFrameBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(decoded) > maxDecodedFrameBytes {
+		return nil, errors.New("WebSocket frame exceeds decoded size limit")
+	}
+	return decoded, nil
 }
 
 func protobufStrings(data []byte) []string {

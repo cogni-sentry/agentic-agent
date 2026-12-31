@@ -196,8 +196,21 @@ func decodeCapturedAIResponse(
 	raw []byte,
 	contentEncoding string,
 ) ([]byte, bool, bool) {
-	decoded, truncated, err := decodeAIContentBody(
+	return decodeCapturedAIResponseWithLimit(
 		raw, contentEncoding, localMITMResponseDecodeBytes,
+	)
+}
+
+// decodeCapturedAIResponseWithLimit decodes an already received body copy.
+// Classification uses the small prefix limit, while complete capture and
+// analysis may use the larger bounded limit once a request is known to be AI.
+func decodeCapturedAIResponseWithLimit(
+	raw []byte,
+	contentEncoding string,
+	limit int64,
+) ([]byte, bool, bool) {
+	decoded, truncated, err := decodeAIContentBody(
+		raw, contentEncoding, limit,
 	)
 	if err != nil {
 		return nil, false, false

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"agentic-agent/internal/aicapture"
+	"agentic-agent/internal/aitraffic"
 	"agentic-agent/internal/protocol"
 	"agentic-agent/internal/telemetry"
 )
@@ -75,6 +76,89 @@ func TestDeliveredAIReportSurvivesFailureAndRecoversWithoutChangingIdentity(t *t
 	pending, err = captureStore.ListPending(aiAuditOutboxKind)
 	if err != nil || len(pending) != 0 {
 		t.Fatalf("delivered outbox was not removed: pending=%d err=%v", len(pending), err)
+	}
+}
+
+func TestAIOutboxKeepsDistinctLogicalWebSocketExchangesFromOneConnection(t *testing.T) {
+	root := t.TempDir()
+	db, err := telemetry.OpenSQLite(
+		filepath.Join(root, "guard.db"),
+		telemetry.SQLiteOptions{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
+	if err := store.AttachSQLite(db); err != nil {
+		t.Fatal(err)
+	}
+	proxy := &Proxy{config: Config{Telemetry: store}}
+	request, err := http.NewRequest(
+		http.MethodGet,
+		"https://ws.example.test/socket",
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forwarded := &localMITMForwardContext{
+		flowID: "flow-ws-outbox",
+		host:   "ws.example.test",
+		classification: aitraffic.Result{
+			Class:    aitraffic.ClassAI,
+			Provider: "synthetic-provider",
+			Protocol: "websocket",
+		},
+	}
+	payload := []byte(
+		`{"messages":[{"role":"user","content":"repeat me"}]}`,
+	)
+	reports := []protocol.AIAuditReport{
+		proxy.localMITMWebSocketAuditReport(
+			request, forwarded, protocol.AIAuditPhaseRequest, payload, false,
+		),
+		proxy.localMITMWebSocketAuditReport(
+			request, forwarded, protocol.AIAuditPhaseRequest, payload, false,
+		),
+		proxy.localMITMWebSocketAuditReport(
+			request, forwarded, protocol.AIAuditPhaseResponse, payload, false,
+		),
+	}
+	for _, report := range reports {
+		if err := proxy.persistAIAuditOutbox(report); err != nil {
+			t.Fatalf("persist %q: %v", report.ReportID, err)
+		}
+	}
+	// Replaying the same event must refresh the same durable identity rather
+	// than creating a duplicate entry.
+	if err := proxy.persistAIAuditOutbox(reports[0]); err != nil {
+		t.Fatalf("replay first report: %v", err)
+	}
+	captureStore, err := proxy.localAICaptureStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := captureStore.ListPending(aiAuditOutboxKind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != len(reports) {
+		t.Fatalf("pending outbox entries = %d, want %d", len(pending), len(reports))
+	}
+	seen := make(map[string]bool, len(pending))
+	for _, document := range pending {
+		var entry aiAuditOutboxEntry
+		if err := json.Unmarshal(document.Data, &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry.Report.ReportID == "" ||
+			entry.Report.ReportID !=
+				entry.Report.RequestID+":"+entry.Report.Phase ||
+			seen[entry.Report.ReportID] {
+			t.Fatalf("persisted report identity = %#v", entry.Report)
+		}
+		seen[entry.Report.ReportID] = true
 	}
 }
 

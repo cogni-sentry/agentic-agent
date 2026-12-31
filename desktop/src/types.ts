@@ -93,6 +93,7 @@ export type AIMessagePreview = {
     id?: string;
     name?: string;
     arguments?: string;
+    truncated?: boolean;
   }>;
   truncated?: boolean;
 };

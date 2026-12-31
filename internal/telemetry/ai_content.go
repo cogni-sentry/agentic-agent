@@ -64,6 +64,7 @@ type AIToolCallDetail struct {
 	ID        string `json:"id,omitempty"`
 	Name      string `json:"name,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 type AIContentStructure struct {
@@ -280,23 +281,42 @@ func rawRequestStructureFromDecoded(decoded map[string]any) *AIContentStructure 
 	}
 	attachRequestProtocol(structure, decoded)
 	var messages []AIMessagePreview
+	for _, field := range []struct {
+		key   string
+		role  string
+		event string
+	}{
+		{key: "instructions", role: "system", event: "instructions"},
+		{key: "system", role: "system", event: "system"},
+		{key: "developer", role: "developer", event: "developer"},
+		{key: "systemInstruction", role: "system", event: "systemInstruction"},
+		{key: "system_instruction", role: "system", event: "system_instruction"},
+	} {
+		if text := systemInstructionPreviewText(decoded[field.key]); text != "" {
+			messages = append(messages, AIMessagePreview{
+				Role: field.role, Event: field.event, Content: text,
+			})
+		}
+	}
+	var conversation []AIMessagePreview
 	switch {
 	case decoded["messages"] != nil:
-		messages = messagesFromArray(decoded["messages"], -1)
+		conversation = messagesFromArray(decoded["messages"], -1)
 	case decoded["input"] != nil:
-		messages = responseInputMessages(decoded["input"], -1)
-		if len(messages) == 0 {
+		conversation = responseInputMessages(decoded["input"], -1)
+		if len(conversation) == 0 {
 			if input, ok := decoded["input"].(map[string]any); ok {
 				if nested := input["messages"]; nested != nil {
-					messages = messagesFromArray(nested, -1)
+					conversation = messagesFromArray(nested, -1)
 				}
 			}
 		}
 	case decoded["contents"] != nil:
-		messages = geminiContentMessages(decoded["contents"], -1)
+		conversation = geminiContentMessages(decoded["contents"], -1)
 	case decoded["role"] != nil:
-		messages = messagesFromArray([]any{decoded}, -1)
+		conversation = messagesFromArray([]any{decoded}, -1)
 	}
+	messages = append(messages, conversation...)
 	structure.Messages = retainRawMessages(messages)
 	if len(structure.Messages) == 0 && len(structure.Tools) == 0 {
 		switch {
@@ -516,7 +536,11 @@ func cloneAIMessagePreviewForStorage(message AIMessagePreview) AIMessagePreview 
 	for index, call := range copied.ToolCallDetails {
 		copied.ToolCallDetails[index].ID = cleanPreviewText(call.ID, 128)
 		copied.ToolCallDetails[index].Name = cleanPreviewText(call.Name, 96)
-		copied.ToolCallDetails[index].Arguments = cleanPreviewText(call.Arguments, 4096)
+		copied.ToolCallDetails[index].Arguments, copied.ToolCallDetails[index].Truncated =
+			cleanToolArguments(call.Arguments)
+		copied.ToolCallDetails[index].Truncated =
+			copied.ToolCallDetails[index].Truncated || call.Truncated
+		copied.Truncated = copied.Truncated || copied.ToolCallDetails[index].Truncated
 	}
 	return copied
 }
@@ -1878,6 +1902,17 @@ func messagesFromArray(value any, limit int) []AIMessagePreview {
 	return result
 }
 
+func systemInstructionPreviewText(value any) string {
+	if object, ok := value.(map[string]any); ok {
+		for _, key := range []string{"text", "content", "parts"} {
+			if text := contentText(object[key], 0); text != "" {
+				return text
+			}
+		}
+	}
+	return contentText(value, 0)
+}
+
 func responseInputMessages(value any, limit int) []AIMessagePreview {
 	if text, ok := value.(string); ok {
 		return []AIMessagePreview{{Role: "user", Content: text}}
@@ -1903,6 +1938,20 @@ func responseInputMessages(value any, limit int) []AIMessagePreview {
 		role = normalizeAIMessageRole(role)
 		kind, _ := item["type"].(string)
 		switch strings.ToLower(strings.TrimSpace(kind)) {
+		case "reasoning":
+			content := ""
+			for _, key := range []string{"summary", "content", "reasoning", "text"} {
+				if content = contentText(item[key], 0); content != "" {
+					break
+				}
+			}
+			if content == "" {
+				continue
+			}
+			result = append(result, AIMessagePreview{
+				Role: "assistant", Event: "reasoning", Content: content,
+			})
+			continue
 		case "function_call", "custom_tool_call":
 			call := AIToolCallDetail{
 				ID:   firstNonEmptyText(item["call_id"], item["id"]),
@@ -1913,12 +1962,13 @@ func responseInputMessages(value any, limit int) []AIMessagePreview {
 			}
 			call.ID = cleanPreviewText(call.ID, maxAIToolIDChars)
 			call.Name = cleanPreviewText(call.Name, maxAIToolNameChars)
-			call.Arguments = cleanPreviewText(call.Arguments, maxAIToolArgumentsChars)
+			call.Arguments, call.Truncated = cleanToolArguments(call.Arguments)
 			result = append(result, AIMessagePreview{
 				Role: "assistant", Event: "tool_use",
 				ToolName: call.Name, ToolUseID: call.ID,
 				ToolCalls:       nonEmptyStrings(call.Name),
 				ToolCallDetails: []AIToolCallDetail{call},
+				Truncated:       call.Truncated,
 			})
 			continue
 		case "function_call_output", "custom_tool_call_output":
@@ -1983,10 +2033,15 @@ func geminiContentMessages(value any, limit int) []AIMessagePreview {
 	if !ok {
 		return nil
 	}
-	result := make([]AIMessagePreview, 0, max(0, min(len(items), limit)))
+	result := make([]AIMessagePreview, 0, len(items))
+	appendPreview := func(preview AIMessagePreview) {
+		if limit <= 0 || len(result) < limit {
+			result = append(result, preview)
+		}
+	}
 	for _, raw := range items {
 		item, ok := raw.(map[string]any)
-		if !ok || limit > 0 && len(result) >= limit {
+		if !ok {
 			continue
 		}
 		role, _ := item["role"].(string)
@@ -1994,13 +2049,91 @@ func geminiContentMessages(value any, limit int) []AIMessagePreview {
 		if role == "" {
 			role = "user"
 		}
-		content := contentText(item["parts"], 0)
-		if content == "" {
-			continue
+		parts, _ := item["parts"].([]any)
+		for _, rawPart := range parts {
+			part, ok := rawPart.(map[string]any)
+			if !ok {
+				continue
+			}
+			for _, preview := range geminiPartPreviews(part, role) {
+				appendPreview(preview)
+			}
 		}
-		result = append(result, AIMessagePreview{Role: role, Content: content})
 	}
 	return result
+}
+
+func geminiPartPreviews(
+	part map[string]any,
+	defaultRole string,
+) []AIMessagePreview {
+	for _, key := range []string{"functionCall", "function_call"} {
+		call, ok := part[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		arguments := encodedToolArguments(firstNonNilValue(
+			call["args"], call["arguments"], part["args"], part["arguments"],
+		))
+		detail := AIToolCallDetail{
+			ID: cleanPreviewText(firstNonEmptyText(
+				call["id"], part["id"], call["call_id"],
+			), maxAIToolIDChars),
+			Name: cleanPreviewText(firstNonEmptyText(
+				call["name"], part["name"], "tool_call",
+			), maxAIToolNameChars),
+		}
+		detail.Arguments, detail.Truncated = cleanToolArguments(arguments)
+		return []AIMessagePreview{{
+			Role:            "assistant",
+			Event:           "tool_use",
+			Content:         detail.Arguments,
+			ToolName:        detail.Name,
+			ToolUseID:       detail.ID,
+			ToolCalls:       nonEmptyStrings(detail.Name),
+			ToolCallDetails: []AIToolCallDetail{detail},
+			Truncated:       detail.Truncated,
+		}}
+	}
+	for _, key := range []string{"functionResponse", "function_response"} {
+		response, ok := part[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		text := encodedToolArguments(firstNonNilValue(
+			response["response"], response["result"],
+			part["response"], part["result"],
+		))
+		return []AIMessagePreview{{
+			Role:     "tool",
+			Event:    "tool_result",
+			Content:  text,
+			ToolName: firstNonEmptyText(response["name"], part["name"]),
+			ToolUseID: firstNonEmptyText(
+				response["id"], part["id"], response["call_id"],
+			),
+			IsError: boolValue(response["is_error"]),
+		}}
+	}
+	partType := strings.ToLower(strings.TrimSpace(firstNonEmptyText(
+		part["type"],
+	)))
+	if boolValue(part["thought"]) || partType == "thinking" || partType == "reasoning" {
+		text := contentText(firstNonNilValue(
+			part["thinking"], part["reasoning"], part["text"],
+		), 0)
+		if text == "" {
+			return nil
+		}
+		return []AIMessagePreview{{
+			Role: "assistant", Event: "reasoning", Content: text,
+		}}
+	}
+	text := contentText(firstNonNilValue(part["text"], part["content"]), 0)
+	if text == "" {
+		return nil
+	}
+	return []AIMessagePreview{{Role: defaultRole, Content: text}}
 }
 
 func normalizeAIMessageRole(value string) string {
@@ -2042,7 +2175,6 @@ func boundedMessages(messages []AIMessagePreview) []AIMessagePreview {
 		message.ToolName = cleanPreviewText(message.ToolName, maxAIToolNameChars)
 		message.ToolUseID = cleanPreviewText(message.ToolUseID, maxAIToolIDChars)
 		message.Content = content
-		message.Truncated = false
 		for index := range message.ToolCalls {
 			message.ToolCalls[index] = cleanPreviewText(message.ToolCalls[index], maxAIToolNameChars)
 		}
@@ -2053,9 +2185,14 @@ func boundedMessages(messages []AIMessagePreview) []AIMessagePreview {
 			message.ToolCallDetails[index].Name = cleanPreviewText(
 				message.ToolCallDetails[index].Name, maxAIToolNameChars,
 			)
-			message.ToolCallDetails[index].Arguments = cleanPreviewText(
-				message.ToolCallDetails[index].Arguments, maxAIToolArgumentsChars,
+			arguments, truncated := cleanToolArguments(
+				message.ToolCallDetails[index].Arguments,
 			)
+			message.ToolCallDetails[index].Arguments = arguments
+			message.ToolCallDetails[index].Truncated =
+				message.ToolCallDetails[index].Truncated || truncated
+			message.Truncated = message.Truncated ||
+				message.ToolCallDetails[index].Truncated
 		}
 		if message.Content == "" && len(message.ToolCalls) == 0 &&
 			len(message.ToolCallDetails) == 0 && message.ToolName == "" {

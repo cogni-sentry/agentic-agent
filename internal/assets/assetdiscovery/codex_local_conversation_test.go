@@ -2,12 +2,15 @@ package assetdiscovery
 
 import (
 	"context"
+	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"agentic-agent/internal/telemetry"
 )
 
 func TestCodexLocalConversationNormalizesMessagesAndToolTimeline(t *testing.T) {
@@ -95,6 +98,41 @@ func TestCodexLocalConversationNormalizesMessagesAndToolTimeline(t *testing.T) {
 	}
 }
 
+func TestCodexLocalConversationKeepsRepeatedNaturalMessagesByOccurrence(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(
+		home, ".codex", "sessions", "2026", "12", "30",
+		"rollout-repeat.jsonl",
+	)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lines := []string{
+		`{"timestamp":"2026-12-30T01:00:00Z","type":"session_meta","payload":{"id":"codex-repeat"}}`,
+		`{"timestamp":"2026-12-30T01:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"继续"}]}}`,
+		`{"timestamp":"2026-12-30T01:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"继续"}]}}`,
+		// A replayed snapshot carries the same source timestamp and must not
+		// add a third occurrence.
+		`{"timestamp":"2026-12-30T01:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"继续"}]}}`,
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result, ok := parseCodexSessionFile(context.Background(), path)
+	if !ok {
+		t.Fatal("repeated-message Codex session was not parsed")
+	}
+	if result.Session.UserMessages != 2 {
+		t.Fatalf("user messages = %d, want 2", result.Session.UserMessages)
+	}
+	if len(result.Session.Content.Messages) != 2 {
+		t.Fatalf("display messages = %#v", result.Session.Content.Messages)
+	}
+	if len(result.Analysis) != 2 {
+		t.Fatalf("analysis messages = %#v", result.Analysis)
+	}
+}
+
 func TestMonitoredLocalConversationsExcludeStableCodexTranscripts(t *testing.T) {
 	home := t.TempDir()
 	path := filepath.Join(home, ".codex", "sessions", "2026", "12", "22", "rollout-monitor.jsonl")
@@ -177,5 +215,22 @@ func TestCodexLocalConversationMarksAnalysisWindowTruncation(t *testing.T) {
 	if !result.AnalysisTruncated || !result.Session.Truncated {
 		t.Fatalf("long transcript was reported complete: analysis=%v display=%v",
 			result.AnalysisTruncated, result.Session.Truncated)
+	}
+}
+
+func TestCodexOccurrenceCacheDoesNotRetainFullMessageBodies(t *testing.T) {
+	builder := newCodexSessionBuilder()
+	content := strings.Repeat("sensitive-message-body-", 10_000)
+	builder.add(
+		telemetry.AIMessagePreview{Role: "user", Content: content},
+		"record-1", true, true, false,
+	)
+	if len(builder.seenOccurrences) != 1 {
+		t.Fatalf("occurrence cache size = %d", len(builder.seenOccurrences))
+	}
+	for key := range builder.seenOccurrences {
+		if len(key) != sha256.Size || strings.Contains(key, "sensitive-message-body") {
+			t.Fatalf("occurrence cache retained unbounded message body: key length=%d", len(key))
+		}
 	}
 }

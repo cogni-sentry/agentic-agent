@@ -157,3 +157,75 @@ func TestWorkBuddyContentBlocksRetainStructuredToolCallDetails(t *testing.T) {
 		t.Fatalf("tool detail = %#v", details[0])
 	}
 }
+
+func TestWorkBuddyKeepsDistinctRepeatedMessagesAndDeduplicatesReplayByID(t *testing.T) {
+	home := t.TempDir()
+	sessionID := "synthetic-workbuddy-repeat-session"
+	path := filepath.Join(
+		home, ".workbuddy", "projects", "synthetic-project", sessionID+".jsonl",
+	)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	created := time.Date(2026, 12, 20, 6, 0, 0, 0, time.UTC)
+	lines := []map[string]any{
+		{
+			"type": "message", "id": "user-1", "sessionId": sessionID,
+			"role": "user", "timestamp": created.UnixMilli(), "content": "继续",
+		},
+		{
+			"type": "message", "id": "user-2", "sessionId": sessionID,
+			"role": "user", "timestamp": created.Add(time.Second).UnixMilli(), "content": "继续",
+		},
+		{
+			"type": "message", "id": "assistant-1", "sessionId": sessionID,
+			"role": "assistant", "status": "completed",
+			"timestamp": created.Add(2 * time.Second).UnixMilli(),
+			"content":   "已继续",
+		},
+		{
+			"type": "message", "id": "assistant-2", "sessionId": sessionID,
+			"role": "assistant", "status": "completed",
+			"timestamp": created.Add(3 * time.Second).UnixMilli(),
+			"content":   "已继续",
+		},
+		// A replayed snapshot of the first record has the same stable message
+		// ID and must remain one occurrence.
+		{
+			"type": "message", "id": "user-1", "sessionId": sessionID,
+			"role": "user", "timestamp": created.UnixMilli(), "content": "继续",
+		},
+	}
+	var encoded strings.Builder
+	for _, line := range lines {
+		raw, err := json.Marshal(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded.Write(raw)
+		encoded.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(encoded.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	records := (workBuddyLocalConversationAdapter{}).discoverForOS(
+		context.Background(), []string{home}, "darwin",
+	)
+	if len(records) != 1 {
+		t.Fatalf("records = %#v", records)
+	}
+	record := records[0]
+	if len(record.Analysis) != 4 ||
+		len(record.Session.Content.Messages) != 4 ||
+		record.Session.UserMessages != 2 ||
+		record.Session.AssistantMessages != 2 {
+		t.Fatalf("repeat semantics = analysis:%#v visible:%#v session:%#v",
+			record.Analysis, record.Session.Content.Messages, record.Session)
+	}
+	if record.Session.Content.Messages[0].Content != "继续" ||
+		record.Session.Content.Messages[1].Content != "继续" ||
+		record.Session.Content.Messages[2].Content != "已继续" ||
+		record.Session.Content.Messages[3].Content != "已继续" {
+		t.Fatalf("message order = %#v", record.Session.Content.Messages)
+	}
+}

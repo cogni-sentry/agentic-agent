@@ -301,8 +301,18 @@ func TestAnalyzeResponsesSSEPreservesResponseFunctionCalls(t *testing.T) {
 	if !strings.Contains(call.Text, `"cmd": "pwd"`) {
 		t.Fatalf("response function arguments = %q", call.Text)
 	}
-	if !strings.Contains(result.Response, "需要检查服务") {
-		t.Fatalf("reasoning was not preserved: %q", result.Response)
+	foundReasoning := false
+	for _, message := range result.Messages {
+		if message.Role == "assistant" &&
+			strings.Contains(strings.ToLower(message.Event), "reasoning") &&
+			message.Text == "需要检查服务" {
+			foundReasoning = true
+			break
+		}
+	}
+	if !foundReasoning || strings.Contains(result.Response, "需要检查服务") {
+		t.Fatalf("reasoning was not kept separate: response=%q messages=%#v",
+			result.Response, result.Messages)
 	}
 }
 

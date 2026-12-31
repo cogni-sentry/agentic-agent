@@ -229,7 +229,8 @@ func (p *Proxy) publishLocalAICaptureStream(
 		}
 		nextPath := next.Name()
 		generated = append(generated, nextPath)
-		decodeErr := decodeAICaptureFile(currentPath, encoding, next)
+		limit := aiCaptureDecodeLimit(currentPath)
+		decodeErr := decodeAICaptureFile(currentPath, encoding, next, limit)
 		closeErr := next.Close()
 		if decodeErr != nil {
 			return aicapture.Capture{}, nil, decodeErr
@@ -253,11 +254,64 @@ func (p *Proxy) publishLocalAICaptureStream(
 		return aicapture.Capture{}, nil, err
 	}
 	defer published.Close()
-	preview, _ := io.ReadAll(io.LimitReader(published, localMITMResponseSampleBytes))
+	// A compressed body that is tiny on the wire can expand to several MiB.
+	// Keep that bounded decoded copy available to local structure analysis,
+	// persistence and reporting. Uncompressed bodies already have a verified
+	// capture file; only return a bounded preview so concurrent responses do
+	// not each allocate up to 8 MiB merely because an encoding header was not
+	// present.
+	readLimit := int64(localMITMResponseSampleBytes)
+	if !plainLocalMITMContentEncoding(contentEncoding) &&
+		capture.Bytes <= localMITMRequestCaptureBytes {
+		readLimit = capture.Bytes
+	}
+	preview, _ := io.ReadAll(io.LimitReader(published, readLimit))
 	return capture, preview, nil
 }
 
-func decodeAICaptureFile(path, encoding string, destination io.Writer) error {
+func aiCaptureDecodeLimit(path string) int64 {
+	info, err := os.Stat(path)
+	if err != nil || info.Size() <= 0 {
+		return localMITMRequestCaptureBytes
+	}
+	// Bound both output size and expansion ratio. The floor avoids rejecting
+	// ordinary small JSON bodies with highly repetitive fields; the absolute
+	// ceiling keeps every layer within the complete-capture inspection budget.
+	ratioLimit := info.Size() * 256
+	if ratioLimit < 8<<20 {
+		ratioLimit = 8 << 20
+	}
+	const maxDecodedCaptureBytes int64 = 16 << 20
+	if ratioLimit < maxDecodedCaptureBytes {
+		return ratioLimit
+	}
+	return maxDecodedCaptureBytes
+}
+
+type aiCaptureHardLimitWriter struct {
+	destination io.Writer
+	remaining   int64
+}
+
+func (writer *aiCaptureHardLimitWriter) Write(data []byte) (int, error) {
+	if int64(len(data)) > writer.remaining {
+		return 0, newAIContentDecodeError(
+			aiDecodeLimit,
+			"",
+			fmt.Errorf("decoded AI capture exceeds the configured output limit"),
+		)
+	}
+	written, err := writer.destination.Write(data)
+	writer.remaining -= int64(written)
+	return written, err
+}
+
+func decodeAICaptureFile(
+	path,
+	encoding string,
+	destination io.Writer,
+	limit int64,
+) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return err
@@ -304,7 +358,19 @@ func decodeAICaptureFile(path, encoding string, destination io.Writer) error {
 	if closer != nil {
 		defer closer.Close()
 	}
-	if _, err := io.Copy(destination, reader); err != nil {
+	limited := &aiCaptureHardLimitWriter{
+		destination: destination,
+		remaining:   limit,
+	}
+	if _, err := io.Copy(limited, reader); err != nil {
+		var decodeErr *aiContentDecodeError
+		if errors.As(err, &decodeErr) {
+			return newAIContentDecodeError(
+				aiDecodeLimit,
+				encoding,
+				decodeErr.cause,
+			)
+		}
 		if errors.Is(err, io.ErrUnexpectedEOF) {
 			return fmt.Errorf("AI capture compression ended before EOF: %w", err)
 		}

@@ -99,11 +99,17 @@ func fromStreamMessages(
 		Complete: sourceComplete, CaptureReason: incompleteReason,
 	}
 	for _, message := range canonicalStreamMessages(messages, string(direction)) {
+		if message.Truncated {
+			capture.Complete = false
+			if capture.CaptureReason == "" {
+				capture.CaptureReason = "message_truncated"
+			}
+		}
 		capture.Units = append(capture.Units, aimatch.Unit{
 			ID:   fmt.Sprintf("%s:unit-%d", captureID, len(capture.Units)+1),
 			Kind: auditUnitKind(message.Event),
 			Role: strings.ToLower(strings.TrimSpace(message.Role)),
-			Text: message.Text, Complete: true,
+			Text: message.Text, Complete: !message.Truncated,
 		})
 	}
 	if len(capture.Units) == 0 && sourceComplete {
@@ -141,6 +147,7 @@ func canonicalStreamMessages(
 	direction string,
 ) []streamparse.Message {
 	result := make([]streamparse.Message, 0, len(messages))
+	resultSnapshots := make([]bool, 0, len(messages))
 	for _, message := range messages {
 		if message.Direction != direction ||
 			strings.TrimSpace(message.Role) == "" {
@@ -168,19 +175,43 @@ func canonicalStreamMessages(
 				normalizedEvent = "reasoning"
 			}
 		}
+		snapshot := sseSnapshotEvent(event)
 		if direction == string(aimatch.DirectionResponse) &&
 			strings.EqualFold(candidate.Role, "assistant") &&
+			candidate.Kind == "sse" && snapshot &&
+			normalizedEvent != "" {
+			keptMessages := result[:0]
+			keptSnapshots := resultSnapshots[:0]
+			for index, previous := range result {
+				if strings.EqualFold(previous.Role, "assistant") &&
+					previous.ToolName == "" && previous.ToolUseID == "" &&
+					streamTextFamily(strings.ToLower(previous.Event)) == textFamily &&
+					!resultSnapshots[index] {
+					continue
+				}
+				keptMessages = append(keptMessages, previous)
+				keptSnapshots = append(keptSnapshots, resultSnapshots[index])
+			}
+			result = keptMessages
+			resultSnapshots = keptSnapshots
+		}
+		if direction == string(aimatch.DirectionResponse) &&
+			strings.EqualFold(candidate.Role, "assistant") &&
+			candidate.Kind == "sse" &&
 			textualStreamEvent(event) && len(result) > 0 {
 			previous := &result[len(result)-1]
 			if strings.EqualFold(previous.Role, "assistant") &&
 				previous.ToolName == "" && previous.ToolUseID == "" &&
 				textualStreamEvent(strings.ToLower(previous.Event)) &&
-				streamTextFamily(strings.ToLower(previous.Event)) == textFamily {
+				streamTextFamily(strings.ToLower(previous.Event)) == textFamily &&
+				!(snapshot && resultSnapshots[len(resultSnapshots)-1]) {
 				previous.Text = mergeStreamContent(
 					previous.Text, candidate.Text,
-					sseSnapshotEvent(event),
+					snapshot,
 				)
 				previous.Event = normalizedEvent
+				resultSnapshots[len(resultSnapshots)-1] =
+					resultSnapshots[len(resultSnapshots)-1] || snapshot
 				continue
 			}
 		}
@@ -188,17 +219,10 @@ func canonicalStreamMessages(
 			textualStreamEvent(event) {
 			candidate.Event = normalizedEvent
 		}
-		if len(result) > 0 {
-			previous := result[len(result)-1]
-			if previous.Role == candidate.Role &&
-				previous.Event == candidate.Event &&
-				previous.ToolName == candidate.ToolName &&
-				previous.ToolUseID == candidate.ToolUseID &&
-				previous.Text == candidate.Text {
-				continue
-			}
-		}
 		result = append(result, candidate)
+		resultSnapshots = append(
+			resultSnapshots, snapshot,
+		)
 	}
 	return result
 }
@@ -243,12 +267,14 @@ func streamTextFamily(event string) string {
 }
 
 func sseSnapshotEvent(event string) bool {
+	event = strings.ToLower(strings.TrimSpace(event))
 	switch event {
 	case "response.completed", "response.done",
 		"response.output_text.done", "response.refusal.done":
 		return true
 	default:
-		return false
+		return strings.HasPrefix(event, "response.reasoning") &&
+			strings.HasSuffix(event, ".done")
 	}
 }
 

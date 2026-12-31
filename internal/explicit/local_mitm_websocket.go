@@ -4,14 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"agentic-agent/internal/aimatch"
@@ -25,6 +26,7 @@ import (
 const (
 	localWebSocketRelayFrameBytes = 1 << 20
 	localWebSocketContinueIdle    = 100 * time.Millisecond
+	localWebSocketPendingExchange = 1024
 )
 
 type localMITMWebSocketFrameEvent struct {
@@ -34,23 +36,23 @@ type localMITMWebSocketFrameEvent struct {
 
 type localMITMCountingReader struct {
 	reader io.Reader
-	bytes  int64
+	bytes  atomic.Int64
 }
 
 func (reader *localMITMCountingReader) Read(buffer []byte) (int, error) {
 	count, err := reader.reader.Read(buffer)
-	reader.bytes += int64(count)
+	reader.bytes.Add(int64(count))
 	return count, err
 }
 
 type localMITMCountingReadWriteCloser struct {
 	io.ReadWriteCloser
-	readBytes int64
+	readBytes atomic.Int64
 }
 
 func (connection *localMITMCountingReadWriteCloser) Read(buffer []byte) (int, error) {
 	count, err := connection.ReadWriteCloser.Read(buffer)
-	connection.readBytes += int64(count)
+	connection.readBytes.Add(int64(count))
 	return count, err
 }
 
@@ -96,6 +98,7 @@ func (p *Proxy) relayLocalMITMUpgrade(
 			readLocalMITMWebSocketFrames(upstream),
 			meta,
 			forwarded,
+			nil,
 		)
 		return
 	}
@@ -109,7 +112,7 @@ func (p *Proxy) relayLocalMITMUpgrade(
 			meta,
 			forwarded,
 			time.Since(started),
-			clientInput.bytes+upstreamInput.readBytes,
+			clientInput.bytes.Load()+upstreamInput.readBytes.Load(),
 		)
 		return
 	}
@@ -129,7 +132,7 @@ func (p *Proxy) relayLocalMITMUpgrade(
 		meta,
 		forwarded,
 		time.Since(started),
-		clientInput.bytes+upstreamInput.readBytes,
+		clientInput.bytes.Load()+upstreamInput.readBytes.Load(),
 	)
 }
 
@@ -197,6 +200,217 @@ func localMITMUpgradeHost(response *http.Response) string {
 	return response.Request.URL.Host
 }
 
+// localMITMWebSocketAuditTracker carries application-level aggregation across
+// the initial classification sample and the continuing bidirectional relay.
+// Report identities are allocated only when a logical request or completed
+// response is emitted, never for individual WebSocket frames or deltas.
+type localMITMWebSocketAuditTracker struct {
+	requests  *aimatchbridge.WebSocketRequestAggregator
+	responses *aimatchbridge.WebSocketResponseAggregator
+	mu        sync.Mutex
+	pending   []localMITMWebSocketPendingExchange
+	byRequest map[string]string
+	overflow  bool
+}
+
+type localMITMWebSocketPendingExchange struct {
+	exchangeID        string
+	providerRequestID string
+}
+
+func newLocalMITMWebSocketAuditTracker() *localMITMWebSocketAuditTracker {
+	return &localMITMWebSocketAuditTracker{
+		requests:  aimatchbridge.NewWebSocketRequestAggregator(),
+		responses: aimatchbridge.NewWebSocketResponseAggregator(),
+		byRequest: make(map[string]string),
+	}
+}
+
+func (tracker *localMITMWebSocketAuditTracker) ObserveRequest(
+	payload []byte,
+	truncated bool,
+) []aimatchbridge.CanonicalWebSocketRequest {
+	if tracker == nil || tracker.requests == nil {
+		return nil
+	}
+	if truncated {
+		tracker.requests.MarkIncomplete()
+		return nil
+	}
+	return tracker.requests.Observe(payload)
+}
+
+func (tracker *localMITMWebSocketAuditTracker) ObserveResponse(
+	payload []byte,
+	truncated bool,
+) []aimatchbridge.CanonicalWebSocketResponse {
+	if tracker == nil || tracker.responses == nil {
+		return nil
+	}
+	if truncated {
+		tracker.responses.ObserveTruncated(payload)
+		return nil
+	}
+	return tracker.responses.Observe(payload)
+}
+
+func (tracker *localMITMWebSocketAuditTracker) HasPending() bool {
+	return tracker != nil &&
+		((tracker.requests != nil && tracker.requests.Pending()) ||
+			tracker.responsePending())
+}
+
+func (tracker *localMITMWebSocketAuditTracker) requestPending() bool {
+	return tracker != nil && tracker.requests != nil &&
+		tracker.requests.Pending()
+}
+
+func (tracker *localMITMWebSocketAuditTracker) responsePending() bool {
+	if tracker == nil {
+		return false
+	}
+	if tracker.responses != nil && tracker.responses.Pending() {
+		return true
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	return tracker.overflow || len(tracker.pending) > 0
+}
+
+func (tracker *localMITMWebSocketAuditTracker) takePendingResponseGaps(
+	forwarded *localMITMForwardContext,
+) []string {
+	if tracker == nil {
+		return nil
+	}
+	tracker.mu.Lock()
+	overflow := tracker.overflow
+	ids := make([]string, 0, len(tracker.pending))
+	for _, pending := range tracker.pending {
+		ids = append(ids, pending.exchangeID)
+	}
+	tracker.pending = nil
+	tracker.byRequest = make(map[string]string)
+	tracker.overflow = false
+	tracker.mu.Unlock()
+	if overflow {
+		ids = append(ids, forwarded.nextLocalMITMWebSocketAuditExchangeID())
+	}
+
+	responseCount := 0
+	if tracker.responses != nil {
+		responseCount = tracker.responses.PendingCount()
+	}
+	for len(ids) < responseCount {
+		ids = append(ids, forwarded.nextLocalMITMWebSocketAuditExchangeID())
+	}
+	if len(ids) == 0 && responseCount > 0 {
+		ids = append(ids, forwarded.nextLocalMITMWebSocketAuditExchangeID())
+	}
+	return ids
+}
+
+// BindRequest assigns one logical exchange identity when a complete request
+// is emitted. Complete responses reuse that identity instead of allocating a
+// second ID from the WebSocket frame sequence.
+func (tracker *localMITMWebSocketAuditTracker) BindRequest(
+	forwarded *localMITMForwardContext,
+	providerRequestID string,
+) string {
+	if forwarded == nil {
+		return ""
+	}
+	exchangeID := forwarded.nextLocalMITMWebSocketAuditExchangeID()
+	if tracker == nil || exchangeID == "" {
+		return exchangeID
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if tracker.overflow {
+		return ""
+	}
+	if len(tracker.pending) >= localWebSocketPendingExchange {
+		tracker.overflow = true
+		return ""
+	}
+	if tracker.byRequest == nil {
+		tracker.byRequest = make(map[string]string)
+	}
+	pending := localMITMWebSocketPendingExchange{exchangeID: exchangeID}
+	if providerRequestID = strings.TrimSpace(providerRequestID); providerRequestID != "" {
+		tracker.byRequest[providerRequestID] = exchangeID
+		if !strings.HasPrefix(providerRequestID, "standalone:") &&
+			!strings.HasPrefix(providerRequestID, "reconstructed:") {
+			pending.providerRequestID = providerRequestID
+		}
+	}
+	tracker.pending = append(tracker.pending, pending)
+	return exchangeID
+}
+
+func (tracker *localMITMWebSocketAuditTracker) BindResponse(
+	forwarded *localMITMForwardContext,
+	providerResponseID string,
+) string {
+	if forwarded == nil {
+		return ""
+	}
+	if tracker == nil {
+		return forwarded.nextLocalMITMWebSocketAuditExchangeID()
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if tracker.overflow {
+		return ""
+	}
+	if tracker.byRequest == nil {
+		tracker.byRequest = make(map[string]string)
+	}
+	providerResponseID = strings.TrimSpace(providerResponseID)
+	if providerResponseID != "" {
+		if exchangeID, ok := tracker.byRequest[providerResponseID]; ok {
+			delete(tracker.byRequest, providerResponseID)
+			tracker.removePending(exchangeID)
+			return exchangeID
+		}
+	}
+	if len(tracker.pending) == 1 &&
+		(providerResponseID == "" ||
+			tracker.pending[0].providerRequestID == "") {
+		exchangeID := tracker.pending[0].exchangeID
+		tracker.pending = tracker.pending[1:]
+		for key, value := range tracker.byRequest {
+			if value == exchangeID {
+				delete(tracker.byRequest, key)
+			}
+		}
+		return exchangeID
+	}
+	if len(tracker.pending) > 0 {
+		// A response that cannot be matched to one of the requests still in
+		// flight must not be published as an independent, misleading exchange.
+		// Closing the connection emits empty coverage gaps for the pending
+		// requests, without exposing the ambiguous partial association.
+		return ""
+	}
+	// No request is pending. This response is response-only and may receive a
+	// fresh identity without risking a false request/response association.
+	return forwarded.nextLocalMITMWebSocketAuditExchangeID()
+}
+
+func (tracker *localMITMWebSocketAuditTracker) removePending(
+	exchangeID string,
+) {
+	for index, candidate := range tracker.pending {
+		if candidate.exchangeID == exchangeID {
+			tracker.pending = append(
+				tracker.pending[:index], tracker.pending[index+1:]...,
+			)
+			return
+		}
+	}
+}
+
 func (p *Proxy) relayAuditedLocalMITMWebSocket(
 	ctx context.Context,
 	client net.Conn,
@@ -205,10 +419,14 @@ func (p *Proxy) relayAuditedLocalMITMWebSocket(
 	upstreamFrames <-chan localMITMWebSocketFrameEvent,
 	meta localMITMConnection,
 	forwarded *localMITMForwardContext,
+	tracker *localMITMWebSocketAuditTracker,
 ) {
 	clientMessages := &aitraffic.WebSocketMessageReconstructor{}
 	upstreamMessages := &aitraffic.WebSocketMessageReconstructor{}
-	responseAssembler := aimatchbridge.NewWebSocketResponseAggregator()
+	if tracker == nil {
+		tracker = newLocalMITMWebSocketAuditTracker()
+	}
+	defer p.queueIncompleteLocalMITMWebSocketAudits(forwarded, tracker)
 	var clientBuffered [][]byte
 	var upstreamBuffered [][]byte
 	var requestStructure *telemetry.AIContentStructure
@@ -229,6 +447,7 @@ func (p *Proxy) relayAuditedLocalMITMWebSocket(
 		phase string,
 		payload []byte,
 		truncated bool,
+		exchangeID string,
 	) bool {
 		if len(payload) == 0 {
 			return true
@@ -237,13 +456,14 @@ func (p *Proxy) relayAuditedLocalMITMWebSocket(
 		if request == nil {
 			return true
 		}
-		outcome := p.auditLocalMITMWebSocketMessage(
+		outcome := p.auditLocalMITMWebSocketMessageWithExchangeID(
 			ctx,
 			request,
 			forwarded,
 			phase,
 			payload,
 			truncated,
+			exchangeID,
 		)
 		if !outcome.blocked() {
 			return true
@@ -290,9 +510,23 @@ func (p *Proxy) relayAuditedLocalMITMWebSocket(
 			if !inspection.complete {
 				continue
 			}
-			if inspection.classification.Class == aitraffic.ClassAI &&
-				!auditMessage(protocol.AIAuditPhaseRequest, inspection.payload, inspection.truncated) {
-				return
+			for _, complete := range tracker.ObserveRequest(
+				inspection.payload, inspection.truncated,
+			) {
+				exchangeID := tracker.BindRequest(
+					forwarded, complete.RequestID,
+				)
+				if exchangeID == "" {
+					continue
+				}
+				if !auditMessage(
+					protocol.AIAuditPhaseRequest,
+					complete.Body,
+					false,
+					exchangeID,
+				) {
+					return
+				}
 			}
 			if p.config.Telemetry != nil {
 				p.recordLocalMITMWebSocketContent(
@@ -329,10 +563,20 @@ func (p *Proxy) relayAuditedLocalMITMWebSocket(
 			if !message.complete {
 				continue
 			}
-			if !message.stop && !message.truncated {
-				for _, complete := range responseAssembler.Observe(message.payload) {
-					outcome := p.auditLocalMITMCanonicalWebSocketResponse(
-						ctx, forwarded.request, forwarded, complete,
+			if message.stop {
+				tracker.responses.MarkIncomplete()
+			} else {
+				for _, complete := range tracker.ObserveResponse(
+					message.payload, message.truncated,
+				) {
+					exchangeID := tracker.BindResponse(
+						forwarded, complete.ResponseID,
+					)
+					if exchangeID == "" {
+						continue
+					}
+					outcome := p.auditLocalMITMCanonicalWebSocketResponseWithExchangeID(
+						ctx, forwarded.request, forwarded, complete, exchangeID,
 					)
 					if outcome.blocked() {
 						_ = client.Close()
@@ -360,6 +604,64 @@ func (p *Proxy) relayAuditedLocalMITMWebSocket(
 	}
 }
 
+func (p *Proxy) queueIncompleteLocalMITMWebSocketAudits(
+	forwarded *localMITMForwardContext,
+	tracker *localMITMWebSocketAuditTracker,
+) {
+	if p == nil || forwarded == nil || forwarded.request == nil ||
+		tracker == nil || !tracker.HasPending() {
+		return
+	}
+	if tracker.requestPending() {
+		report := p.localMITMWebSocketCoverageGapReportWithExchangeID(
+			forwarded, protocol.AIAuditPhaseRequest,
+			forwarded.nextLocalMITMWebSocketAuditExchangeID(),
+		)
+		p.queueLocalAIAudit(forwarded.request, report)
+	}
+	if tracker.responsePending() {
+		for _, exchangeID := range tracker.takePendingResponseGaps(forwarded) {
+			report := p.localMITMWebSocketCoverageGapReportWithExchangeID(
+				forwarded, protocol.AIAuditPhaseResponse, exchangeID,
+			)
+			p.queueLocalAIAudit(forwarded.request, report)
+		}
+	}
+}
+
+func (p *Proxy) localMITMWebSocketCoverageGapReport(
+	forwarded *localMITMForwardContext,
+	phase string,
+) protocol.AIAuditReport {
+	return p.localMITMWebSocketCoverageGapReportWithExchangeID(
+		forwarded, phase,
+		forwarded.nextLocalMITMWebSocketAuditExchangeID(),
+	)
+}
+
+func (p *Proxy) localMITMWebSocketCoverageGapReportWithExchangeID(
+	forwarded *localMITMForwardContext,
+	phase string,
+	exchangeID string,
+) protocol.AIAuditReport {
+	report := p.localMITMWebSocketAuditReportWithExchangeID(
+		forwarded.request,
+		forwarded,
+		phase,
+		[]byte(`{"messages":[]}`),
+		true,
+		exchangeID,
+	)
+	if phase == protocol.AIAuditPhaseResponse {
+		report.ResponseSemanticIncomplete = true
+		report.ResponseStatusCode = http.StatusOK
+		report.ResponseHeaders = map[string][]string{
+			"Content-Type": {"application/json"},
+		}
+	}
+	return report
+}
+
 func (p *Proxy) auditLocalMITMWebSocketMessage(
 	ctx context.Context,
 	request *http.Request,
@@ -368,6 +670,52 @@ func (p *Proxy) auditLocalMITMWebSocketMessage(
 	payload []byte,
 	truncated bool,
 ) localAIAuditOutcome {
+	return p.auditLocalMITMWebSocketMessageWithExchangeID(
+		ctx, request, forwarded, phase, payload, truncated,
+		forwarded.nextLocalMITMWebSocketAuditExchangeID(),
+	)
+}
+
+func (p *Proxy) auditLocalMITMWebSocketMessageWithExchangeID(
+	ctx context.Context,
+	request *http.Request,
+	forwarded *localMITMForwardContext,
+	phase string,
+	payload []byte,
+	truncated bool,
+	exchangeID string,
+) localAIAuditOutcome {
+	report := p.localMITMWebSocketAuditReportWithExchangeID(
+		request, forwarded, phase, payload, truncated, exchangeID,
+	)
+	if !p.localAIAuditWaitEnabled() {
+		p.queueLocalAIAudit(request, report)
+		return localAIAuditOutcome{Decision: protocol.AIAuditDecisionAllow}
+	}
+	return p.submitLocalAIAudit(ctx, request, report)
+}
+
+func (p *Proxy) localMITMWebSocketAuditReport(
+	request *http.Request,
+	forwarded *localMITMForwardContext,
+	phase string,
+	payload []byte,
+	truncated bool,
+) protocol.AIAuditReport {
+	return p.localMITMWebSocketAuditReportWithExchangeID(
+		request, forwarded, phase, payload, truncated,
+		forwarded.nextLocalMITMWebSocketAuditExchangeID(),
+	)
+}
+
+func (p *Proxy) localMITMWebSocketAuditReportWithExchangeID(
+	request *http.Request,
+	forwarded *localMITMForwardContext,
+	phase string,
+	payload []byte,
+	truncated bool,
+	exchangeID string,
+) protocol.AIAuditReport {
 	classification := forwarded.classification
 	provider := strings.TrimSpace(classification.Provider)
 	if provider == "" {
@@ -377,21 +725,30 @@ func (p *Proxy) auditLocalMITMWebSocketMessage(
 	if aiProtocol == "" {
 		aiProtocol = "websocket"
 	}
+	chatSessionID := p.localMITMWebSocketChatSessionID(
+		request, forwarded, payload,
+	)
+	if exchangeID == "" {
+		exchangeID = forwarded.nextLocalMITMWebSocketAuditExchangeID()
+	}
 	report := protocol.AIAuditReport{
-		Version:        1,
-		Phase:          phase,
-		ReportID:       forwarded.flowID + ":" + phase,
-		RequestID:      forwarded.flowID,
-		FlowID:         forwarded.flowID,
-		ChatSessionID:  strings.TrimSpace(request.Header.Get(protocol.HeaderChatSessionID)),
-		TargetScheme:   forwarded.scheme,
-		TargetHost:     forwarded.host,
-		Destination:    forwarded.target,
-		Method:         request.Method,
-		URL:            request.URL.RequestURI(),
-		AIProvider:     provider,
-		AIProtocol:     aiProtocol,
-		RequestHeaders: localAIAuditHeaders(request.Header),
+		Version:           1,
+		Phase:             phase,
+		ReportID:          exchangeID + ":" + phase,
+		RequestID:         exchangeID,
+		FlowID:            forwardedFlowID(forwarded),
+		ChatSessionID:     chatSessionID,
+		ProviderSessionID: chatSessionID,
+		CaptureSource:     "websocket",
+		ObservedAt:        time.Now().UTC(),
+		TargetScheme:      forwarded.scheme,
+		TargetHost:        forwarded.host,
+		Destination:       forwarded.target,
+		Method:            request.Method,
+		URL:               request.URL.RequestURI(),
+		AIProvider:        provider,
+		AIProtocol:        aiProtocol,
+		RequestHeaders:    localAIAuditHeaders(request.Header),
 	}
 	if phase == protocol.AIAuditPhaseRequest {
 		report.RequestBody = append([]byte(nil), payload...)
@@ -404,11 +761,74 @@ func (p *Proxy) auditLocalMITMWebSocketMessage(
 		report.ResponseBodyBytes = int64(len(payload))
 		report.ResponseTruncated = truncated
 	}
-	if !p.localAIAuditWaitEnabled() {
-		p.queueLocalAIAudit(request, report)
-		return localAIAuditOutcome{Decision: protocol.AIAuditDecisionAllow}
+	return report
+}
+
+func (forwarded *localMITMForwardContext) nextLocalMITMWebSocketAuditExchangeID() string {
+	if forwarded == nil {
+		return ""
 	}
-	return p.submitLocalAIAudit(ctx, request, report)
+	flowID := strings.TrimSpace(forwarded.flowID)
+	if flowID == "" {
+		return ""
+	}
+	return flowID + ":ws:" + strconv.FormatUint(
+		forwarded.webSocketAuditSequence.Add(1), 10,
+	)
+}
+
+// WebSocket AI conversations commonly expose their stable provider identity
+// in the first JSON message rather than in the HTTP upgrade headers. Resolve
+// that identity before creating either request or response audit reports and
+// keep it on the shared request so reconnects and later frames converge on the
+// same logical session.
+func (p *Proxy) localMITMWebSocketChatSessionID(
+	request *http.Request,
+	forwarded *localMITMForwardContext,
+	payload []byte,
+) string {
+	if request == nil {
+		return ""
+	}
+	existing := strings.TrimSpace(
+		request.Header.Get(protocol.HeaderChatSessionID),
+	)
+	if existing != "" && !strings.HasPrefix(existing, "ai-session-") {
+		return existing
+	}
+	sessionID := telemetry.RequestSessionID(payload)
+	if sessionID == "" {
+		sessionID = telemetry.ResponseSessionID(payload)
+	}
+	// Keep an existing message-derived placeholder until a frame actually
+	// supplies a provider-authoritative identity. Once it does, replace the
+	// placeholder everywhere so reconnecting clients converge on one session.
+	if sessionID == "" && existing != "" {
+		return existing
+	}
+	if sessionID == "" {
+		host := ""
+		process := telemetry.ProcessInfo{}
+		if forwarded != nil {
+			host = forwarded.host
+			process = forwarded.process
+		}
+		sessionID = deriveAIChatSessionID(
+			request,
+			host,
+			payload,
+			p.aiChatSessionIdentity(request, process),
+		)
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return ""
+	}
+	request.Header.Set(protocol.HeaderChatSessionID, sessionID)
+	if p != nil && p.config.Telemetry != nil && forwarded != nil {
+		p.config.Telemetry.SetChatSessionID(forwarded.flowID, sessionID)
+	}
+	return sessionID
 }
 
 func (p *Proxy) auditLocalMITMCanonicalWebSocketResponse(
@@ -417,10 +837,24 @@ func (p *Proxy) auditLocalMITMCanonicalWebSocketResponse(
 	forwarded *localMITMForwardContext,
 	complete aimatchbridge.CanonicalWebSocketResponse,
 ) localAIAuditOutcome {
+	return p.auditLocalMITMCanonicalWebSocketResponseWithExchangeID(
+		ctx, request, forwarded, complete,
+		forwarded.nextLocalMITMWebSocketAuditExchangeID(),
+	)
+}
+
+func (p *Proxy) auditLocalMITMCanonicalWebSocketResponseWithExchangeID(
+	ctx context.Context,
+	request *http.Request,
+	forwarded *localMITMForwardContext,
+	complete aimatchbridge.CanonicalWebSocketResponse,
+	exchangeID string,
+) localAIAuditOutcome {
 	flowID := strings.TrimSpace(forwarded.flowID)
-	sum := sha256.Sum256([]byte(complete.ResponseID))
-	exchangeID := flowID + ":ws:" + hex.EncodeToString(sum[:8])
-	captureID := exchangeID + ":response"
+	if exchangeID == "" {
+		exchangeID = forwarded.nextLocalMITMWebSocketAuditExchangeID()
+	}
+	captureID := exchangeID + ":" + protocol.AIAuditPhaseResponse
 	headers := map[string][]string{"Content-Type": {"application/json"}}
 	result := localAIReportRegexResult(
 		captureID, aimatch.DirectionResponse,
@@ -433,13 +867,19 @@ func (p *Proxy) auditLocalMITMCanonicalWebSocketResponse(
 	if p.config.Telemetry != nil {
 		p.config.Telemetry.SetAIResponseMatch(flowID, &result)
 	}
+	chatSessionID := p.localMITMWebSocketChatSessionID(
+		request, forwarded, complete.Body,
+	)
 	report := protocol.AIAuditReport{
 		Version:            1,
 		Phase:              protocol.AIAuditPhaseResponse,
 		ReportID:           captureID,
 		RequestID:          exchangeID,
 		FlowID:             flowID,
-		ChatSessionID:      strings.TrimSpace(request.Header.Get(protocol.HeaderChatSessionID)),
+		ChatSessionID:      chatSessionID,
+		ProviderSessionID:  chatSessionID,
+		CaptureSource:      "websocket",
+		ObservedAt:         time.Now().UTC(),
 		TargetScheme:       forwarded.scheme,
 		TargetHost:         forwarded.host,
 		Destination:        forwarded.target,
@@ -886,18 +1326,59 @@ func (p *Proxy) migrateLocalMITMWebSocket(
 	if request == nil {
 		return false
 	}
-	phase := protocol.AIAuditPhaseRequest
-	if !inspection.fromClient {
-		phase = protocol.AIAuditPhaseResponse
-	}
-	outcome := p.auditLocalMITMWebSocketMessage(
-		ctx,
-		request,
-		forwarded,
-		phase,
-		inspection.payload,
-		inspection.truncated,
+	p.localMITMWebSocketChatSessionID(
+		request, forwarded, inspection.payload,
 	)
+	tracker := newLocalMITMWebSocketAuditTracker()
+	// The initial classification sample may already have emitted a complete
+	// request. Every early return below (including a buffered-replay write
+	// failure before relay begins) still owes that request a response outcome,
+	// so the migration stage owns the same idempotent gap cleanup as the relay.
+	// Handing the tracker to relay first empties it there; this defer then
+	// becomes a no-op.
+	defer p.queueIncompleteLocalMITMWebSocketAudits(forwarded, tracker)
+	var outcome localAIAuditOutcome
+	if inspection.fromClient {
+		for _, complete := range tracker.ObserveRequest(
+			inspection.payload, inspection.truncated,
+		) {
+			exchangeID := tracker.BindRequest(
+				forwarded, complete.RequestID,
+			)
+			if exchangeID == "" {
+				continue
+			}
+			outcome = p.auditLocalMITMWebSocketMessageWithExchangeID(
+				ctx,
+				request,
+				forwarded,
+				protocol.AIAuditPhaseRequest,
+				complete.Body,
+				false,
+				exchangeID,
+			)
+			if outcome.blocked() {
+				break
+			}
+		}
+	} else {
+		for _, complete := range tracker.ObserveResponse(
+			inspection.payload, inspection.truncated,
+		) {
+			exchangeID := tracker.BindResponse(
+				forwarded, complete.ResponseID,
+			)
+			if exchangeID == "" {
+				continue
+			}
+			outcome = p.auditLocalMITMCanonicalWebSocketResponseWithExchangeID(
+				ctx, request, forwarded, complete, exchangeID,
+			)
+			if outcome.blocked() {
+				break
+			}
+		}
+	}
 	if outcome.blocked() {
 		if p.config.Telemetry != nil {
 			p.config.Telemetry.End(
@@ -931,6 +1412,16 @@ func (p *Proxy) migrateLocalMITMWebSocket(
 			classification.Evidence,
 			"local_ai_gateway",
 		)
+		if chatSessionID := strings.TrimSpace(
+			request.Header.Get(protocol.HeaderChatSessionID),
+		); chatSessionID != "" {
+			// SetChatSessionID intentionally rejects non-AI sessions. The
+			// audit call above resolves identity before classification is
+			// persisted, so apply it again once the session is known AI.
+			p.config.Telemetry.SetChatSessionID(
+				forwarded.flowID, chatSessionID,
+			)
+		}
 		p.config.Telemetry.UpdateRoute(forwarded.flowID, "local_ai_gateway")
 		if inspection.fromClient {
 			analysis := telemetry.AnalyzeRequestContent(inspection.payload)
@@ -991,6 +1482,7 @@ func (p *Proxy) migrateLocalMITMWebSocket(
 		directFrames,
 		meta,
 		forwarded,
+		tracker,
 	)
 	return true
 }

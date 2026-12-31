@@ -33,6 +33,7 @@ import (
 	"agentic-agent/internal/proxypolicy"
 	"agentic-agent/internal/sessionproto"
 	"agentic-agent/internal/streamio"
+	"agentic-agent/internal/streamparse"
 	"agentic-agent/internal/telemetry"
 )
 
@@ -473,6 +474,7 @@ func (reader *localMITMOriginCancelReadCloser) Close() error {
 type localMITMForwardContext struct {
 	request          *http.Request
 	classification   aitraffic.Result
+	process          telemetry.ProcessInfo
 	flowID           string
 	route            string
 	host             string
@@ -480,6 +482,11 @@ type localMITMForwardContext struct {
 	scheme           string
 	classifier       *localMITMSessionClassifier
 	inspectWebSocket bool
+	// WebSocket AI sessions may contain many independent logical requests or
+	// responses on one upgraded connection. Allocate an exchange identity only
+	// after a complete logical message has been rebuilt, so offline outbox keys
+	// and online audit jobs cannot overwrite one another.
+	webSocketAuditSequence atomic.Uint64
 }
 
 type originalUpstreamProxyContextKey struct{}
@@ -921,6 +928,7 @@ func (p *Proxy) serveLocalMITMHTTP1(
 		}
 		forwarded := &localMITMForwardContext{
 			request: request.Clone(context.WithoutCancel(ctx)),
+			process: meta.process,
 		}
 		if strings.EqualFold(request.Header.Get("Upgrade"), "websocket") {
 			forwarded.request.Body = nil
@@ -1323,6 +1331,24 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 	}()
 	if classification.Class == aitraffic.ClassAI {
 		sessionIdentity = p.aiChatSessionIdentity(request, meta.process)
+		// The initial one-MiB decode is deliberately only a classification
+		// sample. Once the request is confirmed AI and its wire body is
+		// complete, decode the whole bounded body before structure analysis or
+		// reporting. A decoded body beyond the hard limit remains explicitly
+		// truncated instead of being presented as complete.
+		if sampleComplete && inspectionDecoded && inspectionTruncated {
+			if decoded, decodedTruncated, ok := decodeCapturedAIResponseWithLimit(
+				sample,
+				request.Header.Get("Content-Encoding"),
+				localMITMRequestCaptureBytes,
+			); ok {
+				inspectionBody = decoded
+				inspectionTruncated = decodedTruncated
+			} else {
+				inspectionDecoded = false
+				inspectionTruncated = true
+			}
+		}
 		if sampleComplete && incrementPlan == nil {
 			requestContent = telemetry.AnalyzeRequestContent(inspectionBody)
 			requestContent.Truncated = requestContent.Truncated || inspectionTruncated
@@ -1469,6 +1495,7 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 	var requestAuditMessageCount int
 	var requestAuditDeltaStateKey string
 	var requestAuditCaptureID string
+	requestCaptureDecoded := false
 	var requestAuditCaptureFile string
 	var requestAuditCaptureSHA256 string
 	var requestAuditCaptureBytes int64
@@ -1514,6 +1541,12 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				requestAnalysisTruncated = decodedTruncated
 				requestAnalysisDecoded = true
 			}
+		}
+		if requestAnalysisTruncated {
+			// A complete compressed wire body can still exceed the decoded
+			// analysis/capture limit. Report that as a coverage gap rather than
+			// presenting the decoded prefix as a complete session.
+			requestAuditTruncated = true
 		}
 		if !incrementPending && !requestAuditTruncated {
 			if incrementInspection == nil &&
@@ -1679,7 +1712,7 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				p.markAIRequestMessagesAnalyzed(*incrementPlan)
 			}
 		}
-		if requestAuditTruncated && captureErr == nil {
+		if requestAuditTruncated && captureErr == nil && !sampleComplete {
 			restoredBody, capturedRequest, captured, captureErr :=
 				p.captureCompleteRequestBody(
 					request.Body, flowID+":request",
@@ -1815,6 +1848,12 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				}
 			}
 		}
+		if requestAuditTruncated && sampleComplete {
+			// There is no un-read wire tail to capture. Either decoding hit the
+			// hard bound or the format cannot be decoded completely; the report
+			// below carries an explicit truncated/coverage-gap state.
+			requestAuditBody = nil
+		}
 		if captureErr != nil && requestAuditCaptureID == "" {
 			requestAuditBody = nil
 			requestAuditTruncated = true
@@ -1844,13 +1883,24 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				}
 			}
 		}
+		requestCaptureBody := requestAuditBody
+		requestCaptureNeedsDecodedCopy := false
+		if incrementPlan == nil && requestAnalysisDecoded &&
+			!requestAnalysisTruncated &&
+			!plainLocalMITMContentEncoding(request.Header.Get("Content-Encoding")) {
+			// Compressed complete requests are transported as the verified
+			// decoded body. This allows local structure analysis, rules and the
+			// management platform to consume the same complete content.
+			requestCaptureBody = requestAnalysisBody
+			requestCaptureNeedsDecodedCopy = true
+		}
 		if requestAuditCaptureID == "" &&
 			!requestAuditTruncated &&
-			len(requestAuditBody) > localAIAuditInlineBodyBytes &&
-			(strings.TrimSpace(request.Header.Get("Content-Encoding")) == "" ||
-				strings.EqualFold(strings.TrimSpace(request.Header.Get("Content-Encoding")), "identity")) {
+			len(requestCaptureBody) > localAIAuditInlineBodyBytes &&
+			(requestCaptureNeedsDecodedCopy ||
+				plainLocalMITMContentEncoding(request.Header.Get("Content-Encoding"))) {
 			capturedRequest, captureErr := p.writeLocalAICapture(
-				flowID+":request", bytes.NewReader(requestAuditBody),
+				flowID+":request", bytes.NewReader(requestCaptureBody),
 			)
 			if captureErr != nil {
 				log.Printf(
@@ -1860,10 +1910,12 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 			} else {
 				requestAuditBody = nil
 				requestAuditTruncated = false
+				requestAuditBytes = capturedRequest.Bytes
 				requestAuditCaptureID = capturedRequest.ID
 				requestAuditCaptureFile = capturedRequest.Path
 				requestAuditCaptureSHA256 = capturedRequest.SHA256
 				requestAuditCaptureBytes = capturedRequest.Bytes
+				requestCaptureDecoded = requestCaptureNeedsDecodedCopy
 			}
 		}
 		report := localAIAuditReport(
@@ -1887,6 +1939,12 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 		report.RequestCaptureFile = requestAuditCaptureFile
 		report.RequestCaptureSHA256 = requestAuditCaptureSHA256
 		report.RequestCaptureBytes = requestAuditCaptureBytes
+		if requestCaptureDecoded {
+			delete(report.RequestHeaders, "Content-Encoding")
+			report.RequestHeaders["Content-Length"] = []string{
+				strconv.FormatInt(requestAuditCaptureBytes, 10),
+			}
+		}
 		if requestRegexResult != nil && requestRegexResult.ContentSHA256 != "" {
 			report.AIRegexResults = append(report.AIRegexResults, *requestRegexResult)
 		}
@@ -2077,6 +2135,22 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 			responseCaptureFile = responseCapture.Path
 			responseCaptureSHA256 = responseCapture.SHA256
 		}
+		semanticIncomplete := false
+		if decodedResponse && responseCaptured && captureErr == nil {
+			if responseCaptureID != "" {
+				semanticIncomplete = !localMITMResponseCaptureSemanticallyComplete(
+					responseCaptureFile,
+					response.Header.Get("Content-Type"),
+					response.StatusCode,
+				)
+			} else {
+				semanticIncomplete = !localMITMResponseSemanticallyComplete(
+					responseAuditBody,
+					response.Header.Get("Content-Type"),
+					response.StatusCode,
+				)
+			}
+		}
 		if captureErr != nil {
 			log.Printf(
 				"local AI response complete capture failed host=%q: %v; no partial response will be reported",
@@ -2132,18 +2206,23 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 			reason = "response_capture_error"
 		} else if !decodedResponse {
 			reason = "response_decode_unavailable"
+		} else if semanticIncomplete {
+			reason = "response_semantic_incomplete"
 		} else if responseTruncated {
 			reason = "response_capture_truncated"
 		}
 		analysisBody := responseAuditBody
 		analysisFile := ""
-		analysisComplete := decodedResponse && !responseTruncated && captureErr == nil
+		analysisComplete := decodedResponse && !responseTruncated &&
+			!semanticIncomplete && captureErr == nil
 		if responseCaptured {
 			if responseCaptureID != "" {
 				analysisFile = responseCapture.Path
 			}
-			analysisComplete = true
-			reason = ""
+			analysisComplete = decodedResponse && captureErr == nil && !semanticIncomplete
+			if analysisComplete {
+				reason = ""
+			}
 		}
 		var responseLedgerMessages []telemetry.AIConversationMessage
 		if decodedResponse && incrementInspection != nil {
@@ -2215,7 +2294,8 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 			responseAuditBytes = responseCapture.Bytes
 		}
 		report.ResponseBodyBytes = responseAuditBytes
-		report.ResponseTruncated = responseTruncated
+		report.ResponseTruncated = responseTruncated || semanticIncomplete
+		report.ResponseSemanticIncomplete = semanticIncomplete
 		if len(responseLedgerMessages) > 0 {
 			report.LocalStateKey = responseLedgerMessages[0].StateKey
 			for _, message := range responseLedgerMessages {
@@ -2265,13 +2345,15 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				body := []byte(nil)
 				decoded := false
 				truncated := true
+				semanticIncomplete := false
 				responseCaptureID := ""
 				responseCaptureFile := ""
 				responseCaptureSHA256 := ""
 				analysisBody := body
 				analysisFile := ""
 				analysisComplete := false
-				if captureComplete && totalBytes > int64(localAIAuditInlineBodyBytes) {
+				captureFailureReason := "response_decode_unavailable"
+				if captureComplete {
 					capture, previewBody, captureErr := p.publishLocalAICaptureStream(
 						flowID+":response", rawCapturePath, contentEncoding,
 					)
@@ -2280,30 +2362,54 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 						body = previewBody
 						decoded = true
 						truncated = capture.Bytes > int64(len(previewBody))
-						responseCaptureID = capture.ID
-						responseCaptureFile = capture.Path
-						responseCaptureSHA256 = capture.SHA256
 						totalBytes = capture.Bytes
-						analysisFile = capture.Path
+						if capture.Bytes > int64(localAIAuditInlineBodyBytes) {
+							responseCaptureID = capture.ID
+							responseCaptureFile = capture.Path
+							responseCaptureSHA256 = capture.SHA256
+							analysisFile = capture.Path
+						} else {
+							// Small decoded bodies travel inline and need no
+							// durable capture file after this point.
+							_ = os.Remove(capture.Path)
+						}
+						// The decoded copy or verified capture file is complete;
+						// only the bounded local preview may be truncated.
 						analysisComplete = true
 					} else {
+						captureFailureReason = localAIDecodeFailureReason(
+							"response", captureErr,
+						)
 						log.Printf(
 							"publish complete AI response capture flow=%q failed: %v; no partial response will be reported",
 							flowID, captureErr,
 						)
 					}
-				} else if captureComplete {
-					_ = os.Remove(rawCapturePath)
-					var decodedTruncated bool
-					body, decodedTruncated, decoded = decodeCapturedAIResponse(raw, contentEncoding)
-					truncated = decodedTruncated
-					if !decoded {
-						body = append([]byte(nil), raw...)
-					}
-					analysisBody = body
-					analysisComplete = decoded && !truncated
 				} else if rawCapturePath != "" {
 					_ = os.Remove(rawCapturePath)
+				}
+				analysisBody = body
+				if decoded && captureComplete {
+					if analysisFile != "" {
+						semanticIncomplete = !localMITMResponseCaptureSemanticallyComplete(
+							analysisFile,
+							response.Header.Get("Content-Type"),
+							response.StatusCode,
+						)
+					} else {
+						semanticIncomplete = !localMITMResponseSemanticallyComplete(
+							body,
+							response.Header.Get("Content-Type"),
+							response.StatusCode,
+						)
+					}
+				}
+				if semanticIncomplete {
+					// A clean TCP/HTTP EOF is not proof that a streaming model
+					// response completed. Keep this distinct from a bounded
+					// preview: the capture can be byte-complete while the
+					// provider event stream is semantically incomplete.
+					analysisComplete = false
 				}
 				var responseLedgerMessages []telemetry.AIConversationMessage
 				if captureComplete && decoded && incrementInspection != nil {
@@ -2339,7 +2445,7 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 							flowID,
 							preview,
 							structure,
-							truncated,
+							truncated || semanticIncomplete,
 							telemetry.AIUpstreamError(body),
 						)
 						responseSessionID := telemetry.ResponseSessionID(body)
@@ -2358,7 +2464,9 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				}
 				reason := ""
 				if !decoded {
-					reason = "response_decode_unavailable"
+					reason = captureFailureReason
+				} else if semanticIncomplete {
+					reason = "response_semantic_incomplete"
 				} else if !analysisComplete {
 					reason = "response_capture_truncated"
 				}
@@ -2387,7 +2495,7 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 						delete(analysisHeaders, "Content-Encoding")
 					}
 					responseMatchSHA256 := ""
-					if decoded && !truncated {
+					if decoded && analysisComplete {
 						responseMatchSHA256 = localContentSHA256(analysisBody)
 					}
 					result = localAIReportRegexResult(
@@ -2458,8 +2566,14 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				if totalBytes < 0 {
 					totalBytes = int64(len(raw))
 				}
+				if decoded {
+					report.ResponseHeaders["Content-Length"] = []string{
+						strconv.FormatInt(totalBytes, 10),
+					}
+				}
 				report.ResponseBodyBytes = totalBytes
-				report.ResponseTruncated = truncated
+				report.ResponseTruncated = truncated || semanticIncomplete
+				report.ResponseSemanticIncomplete = semanticIncomplete
 				if len(responseLedgerMessages) > 0 {
 					report.LocalStateKey = responseLedgerMessages[0].StateKey
 					for _, message := range responseLedgerMessages {
@@ -2490,7 +2604,11 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 			},
 		)
 	}
-	if p.config.Telemetry != nil {
+	deferResponseEnd := response != nil &&
+		response.Body != nil &&
+		response.Body != http.NoBody &&
+		response.StatusCode != http.StatusSwitchingProtocols
+	if p.config.Telemetry != nil && !deferResponseEnd {
 		p.config.Telemetry.End(flowID, telemetry.EndOptions{
 			State: "closed", Route: route, StatusCode: response.StatusCode,
 			RequestBytes:  requestBytes,
@@ -2524,6 +2642,25 @@ func (p *Proxy) forwardLocalMITMRequestWithContext(
 				)
 			},
 		}
+	}
+	if deferResponseEnd {
+		response.Body = newLocalMITMResponseLifecycle(
+			response.Body,
+			func(responseBytes int64) {
+				if p.config.Telemetry == nil {
+					return
+				}
+				p.config.Telemetry.UpdateResponseBytes(flowID, responseBytes)
+				p.config.Telemetry.End(flowID, telemetry.EndOptions{
+					State:         "closed",
+					Route:         route,
+					StatusCode:    response.StatusCode,
+					RequestBytes:  requestBytes,
+					ResponseBytes: responseBytes,
+					Latency:       time.Since(started),
+				})
+			},
+		)
 	}
 	return response, request.Close, nil
 }
@@ -2641,6 +2778,49 @@ func newLocalMITMResponseCounter(
 	onDone func(int64),
 ) io.ReadCloser {
 	return &localMITMResponseCounter{body: body, onDone: onDone}
+}
+
+// localMITMResponseLifecycle keeps the session active until the response body
+// actually reaches EOF or is closed by the client. Marking long SSE sessions
+// closed immediately after receiving headers made still-running model calls
+// look finished and exposed them to terminal retention/reporting decisions.
+type localMITMResponseLifecycle struct {
+	body   io.ReadCloser
+	bytes  atomic.Int64
+	once   sync.Once
+	onDone func(int64)
+}
+
+func newLocalMITMResponseLifecycle(
+	body io.ReadCloser,
+	onDone func(int64),
+) io.ReadCloser {
+	return &localMITMResponseLifecycle{body: body, onDone: onDone}
+}
+
+func (reader *localMITMResponseLifecycle) Read(buffer []byte) (int, error) {
+	count, err := reader.body.Read(buffer)
+	if count > 0 {
+		reader.bytes.Add(int64(count))
+	}
+	if err != nil {
+		reader.finish()
+	}
+	return count, err
+}
+
+func (reader *localMITMResponseLifecycle) Close() error {
+	err := reader.body.Close()
+	reader.finish()
+	return err
+}
+
+func (reader *localMITMResponseLifecycle) finish() {
+	reader.once.Do(func() {
+		if reader.onDone != nil {
+			reader.onDone(reader.bytes.Load())
+		}
+	})
 }
 
 func (reader *localMITMResponseCounter) Read(buffer []byte) (int, error) {
@@ -2798,7 +2978,61 @@ func shouldCaptureAIResponse(contentType, contentEncoding string) bool {
 	contentType = strings.ToLower(contentType)
 	return strings.Contains(contentType, "json") ||
 		strings.Contains(contentType, "text/event-stream") ||
-		strings.HasPrefix(contentType, "text/")
+		strings.HasPrefix(contentType, "text/") ||
+		strings.TrimSpace(contentType) == "" ||
+		strings.Contains(contentType, "application/octet-stream")
+}
+
+func localMITMResponseSemanticallyComplete(
+	body []byte,
+	contentType string,
+	_ int,
+) bool {
+	if !localMITMLooksLikeSSE(body, contentType) {
+		return true
+	}
+	return streamparse.EventStreamComplete(bytes.NewReader(body))
+}
+
+func localMITMResponseCaptureSemanticallyComplete(
+	path string,
+	contentType string,
+	statusCode int,
+) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	if strings.Contains(
+		strings.ToLower(strings.TrimSpace(contentType)),
+		"text/event-stream",
+	) {
+		_, _ = file.Seek(0, io.SeekStart)
+		return streamparse.EventStreamComplete(file)
+	}
+	prefix := make([]byte, 64<<10)
+	count, readErr := file.Read(prefix)
+	if readErr != nil && readErr != io.EOF {
+		return false
+	}
+	if !sessionproto.LooksLikeSSE(prefix[:count]) {
+		return true
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return false
+	}
+	return streamparse.EventStreamComplete(file)
+}
+
+func localMITMLooksLikeSSE(body []byte, contentType string) bool {
+	if strings.Contains(
+		strings.ToLower(strings.TrimSpace(contentType)),
+		"text/event-stream",
+	) {
+		return true
+	}
+	return sessionproto.LooksLikeSSE(body)
 }
 
 func supportedAIResponseEncoding(value string) bool {

@@ -3,6 +3,7 @@ package explicit
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -17,7 +18,7 @@ import (
 	"agentic-agent/internal/telemetry"
 )
 
-func TestPFDecisionDoesNotForceUnproxiedProcessIntoMITM(t *testing.T) {
+func TestPFDecisionKeepsLearnedDirectProcessInBoundedObservation(t *testing.T) {
 	store := learnedPlainStore(t, "browser", "www.baidu.com", "203.0.113.10", 443)
 	decision, confidence, _, ok := store.LearnedTrafficDecision(
 		telemetry.ProcessInfo{
@@ -49,13 +50,20 @@ func TestPFDecisionDoesNotForceUnproxiedProcessIntoMITM(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("PF decision status = %d: %s", recorder.Code, recorder.Body.String())
 	}
-	if !strings.Contains(recorder.Body.String(), `"proxy_enabled":false`) ||
-		!strings.Contains(recorder.Body.String(), `"managed":false`) {
-		t.Fatalf("PF decision = %s", recorder.Body.String())
+	var pfDecision struct {
+		ProxyEnabled bool `json:"proxy_enabled"`
+		Managed      bool `json:"managed"`
+		Block        bool `json:"block"`
+	}
+	if err := json.NewDecoder(recorder.Body).Decode(&pfDecision); err != nil {
+		t.Fatal(err)
+	}
+	if !pfDecision.ProxyEnabled || !pfDecision.Managed || pfDecision.Block {
+		t.Fatalf("PF decision = %#v; want bounded observation without blocking", pfDecision)
 	}
 }
 
-func TestManualDomainRuleCannotForceUnproxiedApplicationIntoMitm(t *testing.T) {
+func TestManualDomainRuleStaysBoundedInNetworkWideObservation(t *testing.T) {
 	now := time.Now().UTC()
 	store := telemetry.NewStore(1, now, "", "", "", "", nil)
 	if err := store.RecordConfirmedNonAIDirectTarget(
@@ -86,21 +94,29 @@ func TestManualDomainRuleCannotForceUnproxiedApplicationIntoMitm(t *testing.T) {
 		}
 		return recorder.Body.String()
 	}
-	if decision := decide(); !strings.Contains(decision, `"proxy_enabled":false`) {
-		t.Fatalf("learned direct decision = %s", decision)
+	assertBoundedObservation := func(stage, raw string) {
+		t.Helper()
+		var decision struct {
+			ProxyEnabled bool `json:"proxy_enabled"`
+			Managed      bool `json:"managed"`
+			Block        bool `json:"block"`
+		}
+		if err := json.Unmarshal([]byte(raw), &decision); err != nil {
+			t.Fatalf("%s decision = %s: %v", stage, raw, err)
+		}
+		if !decision.ProxyEnabled || !decision.Managed || decision.Block {
+			t.Fatalf("%s decision = %#v; want bounded observation without blocking", stage, decision)
+		}
 	}
+	assertBoundedObservation("learned direct", decide())
 	if _, err := store.SetDomainProxy("ai.internal.example", true); err != nil {
 		t.Fatal(err)
 	}
-	if decision := decide(); !strings.Contains(decision, `"proxy_enabled":false`) {
-		t.Fatalf("manual proxy rule forced an unproxied process into MITM: %s", decision)
-	}
+	assertBoundedObservation("manual proxy rule", decide())
 	if _, err := store.SetDomainProxy("ai.internal.example", false); err != nil {
 		t.Fatal(err)
 	}
-	if decision := decide(); !strings.Contains(decision, `"proxy_enabled":false`) {
-		t.Fatalf("manual direct rule still forced MITM: %s", decision)
-	}
+	assertBoundedObservation("manual direct rule", decide())
 }
 
 func TestLearnedDirectDoesNotBypassInitialProtocolProbe(t *testing.T) {

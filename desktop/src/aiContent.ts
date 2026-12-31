@@ -477,7 +477,7 @@ export function aiProtocolBlockLabel(kind?: string): string {
 export function aiRoleLabel(role?: string): string {
   return ({
     system: "系统",
-    developer: "开发者",
+    developer: "系统",
     user: "用户",
     human: "用户",
     assistant: "助手",
