@@ -77,7 +77,7 @@ func (server *Server) handleSessionHistory(
 		maxSessionHistoryPageSize,
 	)
 	if request.URL.Query().Get("preferred") == "response" {
-		if preferred := preferredResponsePage(items, pageSize); preferred > 0 {
+		if preferred := preferredResponsePage(items, id, pageSize); preferred > 0 {
 			page = preferred
 		}
 	}
@@ -122,8 +122,24 @@ func prioritizeSessionConversation(items []telemetry.Session, id string) []telem
 	return append(prioritized, other...)
 }
 
-func preferredResponsePage(items []telemetry.Session, pageSize int) int {
+func preferredResponsePage(items []telemetry.Session, openedID string, pageSize int) int {
+	openedConversation := ""
+	for index := range items {
+		if items[index].ID == openedID {
+			openedConversation = strings.TrimSpace(items[index].ChatSessionID)
+			break
+		}
+	}
 	for index := len(items) - 1; index >= 0; index-- {
+		// An agent group can contain several provider conversations. The
+		// selected conversation is prioritized to the front of the bounded
+		// history, while other conversations remain after it. Searching those
+		// trailing rows can jump to an unrelated old conversation and hide the
+		// tool calls from the conversation the user opened.
+		if openedConversation != "" &&
+			!strings.EqualFold(strings.TrimSpace(items[index].ChatSessionID), openedConversation) {
+			continue
+		}
 		content := items[index].AIContent
 		if content == nil {
 			continue

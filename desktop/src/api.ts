@@ -152,6 +152,34 @@ export async function completeMacOSAccessOnboarding(): Promise<void> {
   return invoke("complete_macos_access_onboarding");
 }
 
+export type BackgroundAlertNotice = {
+  alertId: string;
+  title: string;
+  message: string;
+  severity: "high" | "medium";
+  actionLabel: string;
+};
+
+export async function showBackgroundAlertNotice(notice: BackgroundAlertNotice): Promise<void> {
+  if (!isTauri) return;
+  await invoke("show_alert_notification", { notice });
+}
+
+export async function getBackgroundAlertNotice(): Promise<BackgroundAlertNotice | null> {
+  if (!isTauri) return null;
+  return invoke<BackgroundAlertNotice | null>("get_alert_notification");
+}
+
+export async function dismissBackgroundAlertNotice(): Promise<void> {
+  if (!isTauri) return;
+  await invoke("dismiss_alert_notification");
+}
+
+export async function openAlertFromBackgroundNotice(): Promise<void> {
+  if (!isTauri) return;
+  await invoke("open_alert_from_notification");
+}
+
 export function guardURL(path: string): string {
   return `${guardBaseUrl()}${path}`;
 }

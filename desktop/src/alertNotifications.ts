@@ -76,3 +76,27 @@ export function rememberAlertNotificationIDs(
     ...findings.map(finding => finding.id),
   ]);
 }
+
+export type AlertDeliveryPlan = {
+  alerts: SecurityFinding[];
+  notifiedIDs: string[];
+  target: "none" | "in_app" | "background_window";
+};
+
+// Fresh alerts are delivered in either the main window or the dedicated
+// background notice window. Clicking the notice opens the main application.
+export function planAlertDelivery(
+  findings: readonly SecurityFinding[],
+  notifiedIDs: readonly string[],
+  foreground: boolean,
+): AlertDeliveryPlan {
+  const alerts = unseenAlertFindings(findings, notifiedIDs);
+  if (!alerts.length) {
+    return { alerts: [], notifiedIDs: [...notifiedIDs], target: "none" };
+  }
+  return {
+    alerts,
+    notifiedIDs: rememberAlertNotificationIDs(notifiedIDs, alerts),
+    target: foreground ? "in_app" : "background_window",
+  };
+}

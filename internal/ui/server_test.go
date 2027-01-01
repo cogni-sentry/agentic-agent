@@ -1091,3 +1091,49 @@ func TestSessionHistoryPrefersLatestConnectionWithModelResponse(t *testing.T) {
 		t.Fatalf("preferred response page = %#v status=%d body=%s", page, recorder.Code, recorder.Body.String())
 	}
 }
+
+func TestSessionHistoryPreferredResponseStaysInOpenedConversation(t *testing.T) {
+	store := telemetry.NewStore(1, time.Now(), "", "", "", "", nil)
+	add := func(id, conversation string, withResponse bool) {
+		store.Begin(telemetry.BeginOptions{
+			ID: id, Mode: "local_mitm", Protocol: "https",
+			Host: "api.deepseek.com", Destination: "api.deepseek.com:443",
+			Path: "/responses", Method: http.MethodPost,
+			Process: telemetry.ProcessInfo{Name: "codex", AppID: "com.openai.codex.cli"},
+		})
+		store.SetClassification(id, "ai", "confirmed", "LLM input", nil, "local_ai_fallback")
+		store.SetChatSessionID(id, conversation)
+		store.SetAIContent(id, telemetry.AIContent{Model: "deepseek-flash"})
+		if withResponse {
+			store.RecordAIResponse(
+				id,
+				"completed response",
+				&telemetry.AIContentStructure{
+					Messages: []telemetry.AIMessagePreview{{Role: "assistant", Content: "completed response"}},
+				},
+				false,
+				"",
+			)
+		}
+		store.End(id, telemetry.EndOptions{State: "closed", Route: "local_ai_fallback"})
+	}
+	add("current-with-response", "conversation-current", true)
+	add("other-with-response", "conversation-old", true)
+	add("current-without-response", "conversation-current", false)
+
+	server := NewServer(store, 1, nil)
+	request := httptest.NewRequest(
+		http.MethodGet,
+		"/api/sessions/current-without-response/history?page=1&page_size=1&summary=1&preferred=response",
+		nil,
+	)
+	recorder := httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, request)
+	var page sessionHistoryPage
+	if recorder.Code != http.StatusOK || json.Unmarshal(recorder.Body.Bytes(), &page) != nil ||
+		page.Total != 3 || page.Page != 1 || len(page.Items) != 1 ||
+		page.Items[0].ID != "current-with-response" {
+		t.Fatalf("preferred response escaped opened conversation: %#v status=%d body=%s",
+			page, recorder.Code, recorder.Body.String())
+	}
+}

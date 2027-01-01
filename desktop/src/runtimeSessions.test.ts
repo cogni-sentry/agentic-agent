@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { aggregateAISessions, groupSessionConversations } from "./pages/RuntimePage";
+import {
+  aggregateAISessions,
+  groupSessionConversations,
+  preferredSessionConversationKey,
+} from "./pages/RuntimePage";
 import type { Session } from "./types";
 
 function session(id: string, chatSessionID?: string): Session {
@@ -53,6 +57,17 @@ describe("runtime AI session grouping", () => {
     expect(conversations).toHaveLength(2);
     const conversationA = conversations.find(item => item.key === "conversation:conversation-a");
     expect(conversationA?.connections.map(item => item.id)).toEqual(["older-a", "newer-a"]);
+  });
+
+  it("opens the conversation that owns the selected agent row before cached history settles", () => {
+    const opened = { ...session("opened-turn", "conversation-current"), started_at: "2026-12-18T08:00:00Z" };
+    const conversations = groupSessionConversations([
+      { ...session("cached-older", "conversation-old"), started_at: "2026-12-18T08:00:00Z" },
+      opened,
+    ]);
+
+    expect(preferredSessionConversationKey(opened, conversations))
+      .toBe("conversation:conversation-current");
   });
 
   it("uses the verified provider instead of the shared browser executable as agent identity", () => {

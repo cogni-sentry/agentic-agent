@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   actionableAlertFindings,
   parseAlertNotificationIDs,
+  planAlertDelivery,
   rememberAlertNotificationIDs,
   unseenAlertFindings,
 } from "./alertNotifications";
@@ -51,5 +52,25 @@ describe("alert notifications", () => {
     expect(
       rememberAlertNotificationIDs(["high-1"], [finding("high-1", "high"), finding("medium-1", "medium")]),
     ).toEqual(["high-1", "medium-1"]);
+  });
+
+  it("routes foreground alerts in-app and background alerts to the notice window", () => {
+    const background = planAlertDelivery(findings, ["high-1"], false);
+    expect(background.alerts.map(item => item.id)).toEqual(["medium-1"]);
+    expect(background.notifiedIDs).toEqual(["high-1", "medium-1"]);
+    expect(background.target).toBe("background_window");
+
+    const duplicate = planAlertDelivery(findings, background.notifiedIDs, false);
+    expect(duplicate.alerts).toEqual([]);
+    expect(duplicate.notifiedIDs).toEqual(["high-1", "medium-1"]);
+    expect(duplicate.target).toBe("none");
+
+    const foreground = planAlertDelivery(findings, [], true);
+    expect(foreground.target).toBe("in_app");
+  });
+
+  it("seeds the initial observation as a baseline without alarming on history", () => {
+    const baseline = rememberAlertNotificationIDs([], actionableAlertFindings(findings));
+    expect(unseenAlertFindings(findings, baseline)).toEqual([]);
   });
 });

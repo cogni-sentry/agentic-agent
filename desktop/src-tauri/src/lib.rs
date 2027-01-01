@@ -6,11 +6,13 @@ use std::io::Read;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager,
+    webview::WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, WebviewUrl,
 };
 
 mod lifecycle;
@@ -36,6 +38,23 @@ struct MacOSAccessState {
     pending: bool,
     defer_scan: bool,
 }
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AlertNotice {
+    alert_id: String,
+    title: String,
+    message: String,
+    severity: String,
+    action_label: String,
+}
+
+#[derive(Default)]
+struct AlertNoticeState(Mutex<Option<AlertNotice>>);
+
+const ALERT_WINDOW_LABEL: &str = "alert-notice";
+const ALERT_WINDOW_WIDTH: f64 = 480.0;
+const ALERT_WINDOW_HEIGHT: f64 = 104.0;
 
 #[cfg(target_os = "macos")]
 const MACOS_ACCESS_PENDING_FILE: &str =
@@ -608,6 +627,114 @@ fn prepare_targeted_asset_home(home: &std::path::Path) -> Result<std::path::Path
     Ok(root)
 }
 
+fn alert_window_position(app: &AppHandle) -> (f64, f64) {
+    if let Ok(Some(monitor)) = app.primary_monitor() {
+        let scale = monitor.scale_factor();
+        let area = monitor.work_area();
+        let x = area.position.x as f64 / scale
+            + area.size.width as f64 / scale
+            - ALERT_WINDOW_WIDTH
+            - 16.0;
+        let y = area.position.y as f64 / scale
+            + area.size.height as f64 / scale
+            - ALERT_WINDOW_HEIGHT
+            - 16.0;
+        return (x.max(0.0), y.max(0.0));
+    }
+    (20.0, 20.0)
+}
+
+#[tauri::command]
+fn show_alert_notification(
+    app: AppHandle,
+    state: tauri::State<'_, AlertNoticeState>,
+    notice: AlertNotice,
+) -> Result<(), String> {
+    {
+        let mut stored = state
+            .0
+            .lock()
+            .map_err(|_| "alert notice state is unavailable".to_string())?;
+        *stored = Some(notice.clone());
+    }
+    if let Some(window) = app.get_webview_window(ALERT_WINDOW_LABEL) {
+        app.emit_to(ALERT_WINDOW_LABEL, "agenticguard:alert-notice", notice)
+            .map_err(|error| format!("update background alert notice: {error}"))?;
+        window
+            .show()
+            .map_err(|error| format!("show background alert notice: {error}"))?;
+        return Ok(());
+    }
+
+    let (x, y) = alert_window_position(&app);
+    let window = WebviewWindowBuilder::new(
+        &app,
+        ALERT_WINDOW_LABEL,
+        WebviewUrl::App("index.html?alert-notice=1".into()),
+    )
+    .title("AgenticGuard 告警")
+    .inner_size(ALERT_WINDOW_WIDTH, ALERT_WINDOW_HEIGHT)
+    .position(x, y)
+    .decorations(false)
+    .resizable(false)
+    .always_on_top(true)
+    .visible_on_all_workspaces(true)
+    .skip_taskbar(true)
+    .transparent(true)
+    .focused(false)
+    .focusable(false)
+    .accept_first_mouse(true)
+    .shadow(false)
+    .visible(false)
+    .build()
+    .map_err(|error| format!("create background alert notice: {error}"))?;
+    window
+        .show()
+        .map_err(|error| format!("show background alert notice: {error}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_alert_notification(
+    state: tauri::State<'_, AlertNoticeState>,
+) -> Result<Option<AlertNotice>, String> {
+    let stored = state
+        .0
+        .lock()
+        .map_err(|_| "alert notice state is unavailable".to_string())?;
+    Ok(stored.clone())
+}
+
+#[tauri::command]
+fn dismiss_alert_notification(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(ALERT_WINDOW_LABEL) {
+        window
+            .hide()
+            .map_err(|error| format!("hide background alert notice: {error}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_alert_from_notification(
+    app: AppHandle,
+    state: tauri::State<'_, AlertNoticeState>,
+) -> Result<(), String> {
+    let notice = state
+        .0
+        .lock()
+        .map_err(|_| "alert notice state is unavailable".to_string())?
+        .clone()
+        .ok_or_else(|| "background alert notice is unavailable".to_string())?;
+    if let Some(window) = app.get_webview_window(ALERT_WINDOW_LABEL) {
+        let _ = window.hide();
+    }
+    app.emit_to("main", "agenticguard:open-alert", notice.alert_id)
+        .map_err(|error| format!("open alert from background notice: {error}"))?;
+    show_main_window(&app);
+    Ok(())
+}
+
 #[tauri::command]
 fn macos_access_state() -> MacOSAccessState {
     #[cfg(target_os = "macos")]
@@ -1064,6 +1191,7 @@ pub fn run() {
     }
 
     let app = tauri::Builder::default()
+        .manage(AlertNoticeState::default())
         .plugin(tauri_plugin_single_instance::init(
             |app, _arguments, _working_directory| {
                 show_main_window(app);
@@ -1080,6 +1208,7 @@ pub fn run() {
                 // Closing the window moves the desktop into the menu-bar
                 // background. Only an explicit Quit tears down network state.
                 api.prevent_close();
+                let _ = window.emit("agenticguard:foreground", false);
                 let _ = window.hide();
             }
         })
@@ -1092,6 +1221,10 @@ pub fn run() {
             macos_access_state,
             open_full_disk_access_settings,
             complete_macos_access_onboarding,
+            show_alert_notification,
+            get_alert_notification,
+            dismiss_alert_notification,
+            open_alert_from_notification,
         ])
         .build(tauri::generate_context!())
         .expect("error while building AgenticGuard desktop");
@@ -1141,6 +1274,7 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        let _ = window.emit("agenticguard:foreground", true);
     }
 }
 

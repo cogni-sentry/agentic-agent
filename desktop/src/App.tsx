@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   completeMacOSAccessOnboarding,
   configureUpstream,
+  dismissBackgroundAlertNotice,
   guardErrorMessage,
   guardRequest,
   isTauri,
@@ -9,6 +12,8 @@ import {
   macosAccessState,
   openFullDiskAccessSettings,
   runUserAssetScan,
+  showBackgroundAlertNotice,
+  type BackgroundAlertNotice,
 } from "./api";
 import {
   applyAlertDispositions,
@@ -22,7 +27,7 @@ import {
   readAlertNotificationIDs,
   rememberAlertNotificationIDs,
   saveAlertNotificationIDs,
-  unseenAlertFindings,
+  planAlertDelivery,
 } from "./alertNotifications";
 import { consumerProtectionState, recommendedProtection } from "./consumer";
 import { securityNavigationCount } from "./securityOverview";
@@ -145,6 +150,9 @@ export default function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem("agenticguard-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
   const [locale, setLocaleState] = useState<AppLocale>(() => readLocale());
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [appForeground, setAppForeground] = useState(() => (
+    document.visibilityState === "visible" && document.hasFocus()
+  ));
   const [busy, setBusy] = useState(false);
   const [macOSAccess, setMacOSAccess] = useState({ supported: false, pending: false, deferScan: true });
   const [macOSAccessDialogOpen, setMacOSAccessDialogOpen] = useState(false);
@@ -155,6 +163,8 @@ export default function App() {
   const watchScanRunning = useRef(false);
   const handledUserScanRequest = useRef(0);
   const contentRef = useRef<HTMLDivElement>(null);
+  const activeAlertToast = useRef<{ id: number; notice: BackgroundAlertNotice } | null>(null);
+  const alertBaselineEstablished = useRef(false);
   const visibleSnapshot = useMemo(
     () => snapshot ? applyAlertDispositions(snapshot, alertDispositions) : snapshot,
     [alertDispositions, snapshot],
@@ -172,6 +182,65 @@ export default function App() {
   useEffect(() => {
     saveAlertDispositions(alertDispositions);
   }, [alertDispositions]);
+
+  useEffect(() => {
+    const applyForeground = (foreground: boolean) => {
+      setAppForeground(foreground);
+      if (!foreground) {
+        // Move an alert that was already visible into the dedicated notice
+        // window, then remove the full-window toast so it cannot linger behind
+        // another application.
+        const pending = activeAlertToast.current;
+        activeAlertToast.current = null;
+        setToasts(current => current.filter(toast => toast.tone !== "alert"));
+        if (pending) {
+          void showBackgroundAlertNotice(pending.notice).catch(cause => {
+            console.error("background alert notice failed", cause);
+          });
+        }
+      } else {
+        void dismissBackgroundAlertNotice().catch(cause => {
+          console.error("dismiss background alert notice failed", cause);
+        });
+      }
+    };
+    const syncForeground = () => {
+      applyForeground(document.visibilityState === "visible" && document.hasFocus());
+    };
+    window.addEventListener("focus", syncForeground);
+    window.addEventListener("blur", syncForeground);
+    document.addEventListener("visibilitychange", syncForeground);
+    syncForeground();
+    let active = true;
+    let stopWindowFocus: (() => void) | undefined;
+    let stopLifecycleFocus: (() => void) | undefined;
+    if (isTauri) {
+      const appWindow = getCurrentWindow();
+      void appWindow.isFocused().then(focused => {
+        if (active) applyForeground(focused);
+      });
+      void appWindow.onFocusChanged(event => {
+        if (active) applyForeground(event.payload);
+      }).then(stop => {
+        if (active) stopWindowFocus = stop;
+        else stop();
+      });
+      void listen<boolean>("agenticguard:foreground", event => {
+        if (active) applyForeground(event.payload);
+      }).then(stop => {
+        if (active) stopLifecycleFocus = stop;
+        else stop();
+      });
+    }
+    return () => {
+      active = false;
+      window.removeEventListener("focus", syncForeground);
+      window.removeEventListener("blur", syncForeground);
+      document.removeEventListener("visibilitychange", syncForeground);
+      stopWindowFocus?.();
+      stopLifecycleFocus?.();
+    };
+  }, []);
 
   useEffect(() => {
     const syncDispositions = () => setAlertDispositions(readAlertDispositions());
@@ -450,22 +519,52 @@ export default function App() {
     syncPath("advanced", consumerPage, next);
   };
 
-  const openSecurityAlert = (finding: SecurityFinding) => {
+  const openSecurityAlertID = (alertID: string) => {
     setArea("consumer");
     setConsumerPage("security");
-    setSelectedAlertId(finding.id);
-    syncPath("consumer", "security", advancedPage, finding.id);
+    setSelectedAlertId(alertID);
+    syncPath("consumer", "security", advancedPage, alertID);
+  };
+
+  const openSecurityAlert = (finding: SecurityFinding) => {
+    openSecurityAlertID(finding.id);
   };
 
   useEffect(() => {
+    if (!isTauri) return;
+    let active = true;
+    let stopListening: (() => void) | undefined;
+    void listen<string>("agenticguard:open-alert", event => {
+      if (active) openSecurityAlertID(event.payload);
+    }).then(stop => {
+      if (active) stopListening = stop;
+      else stop();
+    });
+    return () => {
+      active = false;
+      stopListening?.();
+    };
+  }, [advancedPage]);
+
+  useEffect(() => {
     if (!visibleSnapshot) return;
-    const freshAlerts = unseenAlertFindings(
-      actionableAlertFindings(securityCenter(visibleSnapshot).findings),
+    const findings = actionableAlertFindings(securityCenter(visibleSnapshot).findings);
+    if (!alertBaselineEstablished.current) {
+      alertBaselineEstablished.current = true;
+      const baselineIDs = rememberAlertNotificationIDs(notifiedAlertIDs, findings);
+      setNotifiedAlertIDs(baselineIDs);
+      saveAlertNotificationIDs(baselineIDs);
+      return;
+    }
+    const delivery = planAlertDelivery(
+      findings,
       notifiedAlertIDs,
+      appForeground,
     );
+    const freshAlerts = delivery.alerts;
     if (!freshAlerts.length) return;
 
-    const nextNotifiedIDs = rememberAlertNotificationIDs(notifiedAlertIDs, freshAlerts);
+    const nextNotifiedIDs = delivery.notifiedIDs;
     setNotifiedAlertIDs(nextNotifiedIDs);
     saveAlertNotificationIDs(nextNotifiedIDs);
 
@@ -474,23 +573,41 @@ export default function App() {
     const message = freshAlerts.length === 1
       ? primary.title
       : `${primary.title}；另有 ${freshAlerts.length - 1} 条新告警`;
+    const notice: BackgroundAlertNotice = {
+      alertId: primary.id,
+      title: "新告警",
+      message,
+      severity: primary.level === "high" ? "high" : "medium",
+      actionLabel: "查看告警",
+    };
+    if (delivery.target === "background_window") {
+      void showBackgroundAlertNotice(notice).catch(cause => {
+        console.error("background alert notice failed", cause);
+      });
+      return;
+    }
+    activeAlertToast.current = { id: toastID, notice };
     setToasts(current => [
       ...current.filter(item => item.tone !== "alert"),
       {
         id: toastID,
         tone: "alert",
-        title: "新告警",
+        title: notice.title,
         message,
-        severity: primary.level === "high" ? "high" : "medium",
-        actionLabel: "查看告警",
+        severity: notice.severity,
+        actionLabel: notice.actionLabel,
         onAction: () => {
+          activeAlertToast.current = null;
           dismissToast(toastID);
           openSecurityAlert(primary);
         },
       },
     ]);
-    window.setTimeout(() => dismissToast(toastID), 12_000);
-  }, [notifiedAlertIDs, visibleSnapshot]);
+    window.setTimeout(() => {
+      if (activeAlertToast.current?.id === toastID) activeAlertToast.current = null;
+      dismissToast(toastID);
+    }, 12_000);
+  }, [appForeground, notifiedAlertIDs, visibleSnapshot]);
 
   const closeSecurityAlert = () => {
     setSelectedAlertId("");

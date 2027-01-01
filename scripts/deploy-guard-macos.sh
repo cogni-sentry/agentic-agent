@@ -130,22 +130,29 @@ fi
 
 verify_runtime() {
     local attempt
-    for attempt in 1 2 3 4 5 6 7 8 9 10; do
-        if curl --noproxy '*' --silent --fail --max-time 2 "$health_url" >/dev/null 2>&1; then
-            break
+    # Guard can answer /healthz before its first full snapshot finishes
+    # rebuilding after a restart. Keep both checks inside the same bounded
+    # window so a slow but healthy snapshot rebuild does not roll back a
+    # working deployment.
+    for attempt in {1..30}; do
+        if curl --noproxy '*' --silent --fail --max-time 2 "$health_url" >/dev/null 2>&1 &&
+            curl --noproxy '*' --silent --fail --max-time 5 "$snapshot_url" |
+                jq -e '
+                    .guard.ready == true and
+                    .guard.proxy_enabled == true and
+                    .network_intercept.configured == true and
+                    .network_intercept.enabled == true and
+                    .network_intercept.ready == true and
+                    .network_intercept.state == "ready"
+                ' >/dev/null 2>&1; then
+            return 0
         fi
-        sleep 1
+        if [[ "$attempt" -lt 30 ]]; then
+            sleep 1
+        fi
     done
-    curl --noproxy '*' --silent --fail --max-time 2 "$health_url" >/dev/null 2>&1 || return 1
-    curl --noproxy '*' --silent --fail --max-time 5 "$snapshot_url" |
-        jq -e '
-            .guard.ready == true and
-            .guard.proxy_enabled == true and
-            .network_intercept.configured == true and
-            .network_intercept.enabled == true and
-            .network_intercept.ready == true and
-            .network_intercept.state == "ready"
-        ' >/dev/null
+    echo "Guard did not report ready with PF interception active within 30 seconds" >&2
+    return 1
 }
 
 stage_candidate() {
@@ -182,7 +189,15 @@ echo "stopping managed Guard before atomic replacement"
 mv -f "$staged_candidate" "$target"
 
 echo "starting candidate Guard"
-if "$control" start && verify_runtime; then
+if ! "$control" start; then
+    # Management is optional and an unreachable gateway can make the
+    # controller return nonzero after it has already started autonomous local
+    # protection. The runtime check below is the authoritative deployment
+    # gate: keep a candidate only when Guard and PF interception are ready,
+    # otherwise restore the previous binary.
+    echo "controller reported an auxiliary service warning; verifying local protection" >&2
+fi
+if verify_runtime; then
     echo "Guard deployment succeeded"
     echo "previous_sha256=$installed_sha256"
     echo "active_sha256=$actual_sha256"

@@ -777,6 +777,25 @@ type SessionConversationGroup = {
   latestAt: string;
 };
 
+function sessionConversationKey(connection: Session): string {
+  const chatSessionID = (connection.chat_session_id || "").trim();
+  return chatSessionID ? `conversation:${chatSessionID.toLowerCase()}` : `connection:${connection.id}`;
+}
+
+// A cached or stale history page can contain several conversations in a
+// different order from the agent row the user opened. Start with the
+// conversation that owns that row instead of whichever conversation happens
+// to sort first in the cached page.
+export function preferredSessionConversationKey(
+  opened: Session,
+  conversations: SessionConversationGroup[],
+): string {
+  const openedKey = sessionConversationKey(opened);
+  return conversations.some(conversation => conversation.key === openedKey)
+    ? openedKey
+    : conversations[0]?.key || "";
+}
+
 // The list row is one installed agent. Inside its detail, provider chat
 // sessions remain distinct and every turn is ordered by its actual capture
 // time instead of by transport request/response creation order.
@@ -784,7 +803,7 @@ export function groupSessionConversations(connections: Session[]): SessionConver
   const grouped = new Map<string, SessionConversationGroup>();
   for (const connection of connections) {
     const chatSessionID = (connection.chat_session_id || "").trim();
-    const key = chatSessionID ? `conversation:${chatSessionID.toLowerCase()}` : `connection:${connection.id}`;
+    const key = sessionConversationKey(connection);
     const current = grouped.get(key);
     if (current) {
       current.connections.push(connection);
@@ -834,14 +853,16 @@ function SessionDetail({
     () => groupSessionConversations(connections),
     [history?.items, group.primary],
   );
-  const [activeConversationKey, setActiveConversationKey] = useState("");
+  const [activeConversationKey, setActiveConversationKey] = useState(() =>
+    preferredSessionConversationKey(group.primary, conversations),
+  );
   const [activeConnectionID, setActiveConnectionID] = useState("");
   const userSelectedTurn = useRef(false);
   useEffect(() => {
     if (conversations.some(conversation => conversation.key === activeConversationKey)) return;
     userSelectedTurn.current = false;
-    setActiveConversationKey(conversations[0]?.key || "");
-  }, [activeConversationKey, conversations]);
+    setActiveConversationKey(preferredSessionConversationKey(group.primary, conversations));
+  }, [activeConversationKey, conversations, group.primary]);
   const activeConversation = conversations.find(conversation => conversation.key === activeConversationKey)
     || conversations[0];
   useEffect(() => {
